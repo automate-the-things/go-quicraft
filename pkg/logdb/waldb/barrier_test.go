@@ -17,10 +17,15 @@ package waldb
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -1226,9 +1231,16 @@ func TestAtRestProtection_ChaChaBarrierIsEncrypted(t *testing.T) {
 		return db
 	}
 	const marker = "SEALED-USER-COMMAND-CHACHA-4e1f"
+	// The second command is longer than a block, so its frame spans chunks.
+	entries := []logdb.Entry{
+		{Index: 1, Term: 1, Cmd: []byte(marker)},
+		{Index: 2, Term: 1, Cmd: bytes.Repeat([]byte(marker), 80)},
+	}
 	db := open()
-	if err := db.SaveEntries(1, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte(marker)}}); err != nil {
-		t.Fatalf("SaveEntries: %v", err)
+	for _, e := range entries {
+		if err := db.SaveEntries(1, 1, []logdb.Entry{e}); err != nil {
+			t.Fatalf("SaveEntries(%d): %v", e.Index, err)
+		}
 	}
 	if got := db.AtRestProtection(); got != logdb.AtRestBarrierEncrypted {
 		t.Fatalf("AtRestProtection() = %v, want %v", got, logdb.AtRestBarrierEncrypted)
@@ -1245,19 +1257,193 @@ func TestAtRestProtection_ChaChaBarrierIsEncrypted(t *testing.T) {
 	if bytes.Contains(raw, []byte(marker)) {
 		t.Fatalf("the user command appears in cleartext in %s under a ChaCha20-Poly1305 barrier", seg0)
 	}
-	// A sealed frame starts with the epoch and the cipher's identifier.
-	frame := append(binary.BigEndian.AppendUint64(nil, barrier.CurrentEpoch()), byte(seal.AlgChaCha20Poly1305))
-	if !bytes.Contains(raw, frame) {
-		t.Fatalf("%s (%d bytes) holds no frame with the ChaCha20-Poly1305 header % x", seg0, len(raw), frame)
+	// Every frame is opened without the barrier, so a barrier that names
+	// ChaCha20-Poly1305 and seals with another cipher does not pass.
+	sealed := barrier.SealedRootKeyData()
+	key := chachaEpochKey(t, strategy, sealed, cfg.DeploymentID)
+	frames, err := sealedWALFrames(raw, 1024)
+	if err != nil {
+		t.Fatalf("%s: %v", seg0, err)
+	}
+	if len(frames) != len(entries) {
+		t.Fatalf("%s (%d bytes) holds %d sealed frames, want %d", seg0, len(raw), len(frames), len(entries))
+	}
+	for i, frame := range frames {
+		// The frame is bound to its log shard, its segment and its ordinal.
+		position := []byte("QRWAL1")
+		position = binary.BigEndian.AppendUint64(position, 1)
+		position = binary.BigEndian.AppendUint64(position, 0)
+		position = binary.BigEndian.AppendUint64(position, uint64(i))
+		got, err := openChaChaFrame(key, sealed.Epoch, frame, position)
+		if err != nil {
+			t.Fatalf("frame %d of %s: %v", i, seg0, err)
+		}
+		if want := walEntryPayload(1, 1, entries[i]); !bytes.Equal(got, want) {
+			t.Fatalf("frame %d of %s holds % x, want % x", i, seg0, got, want)
+		}
 	}
 
 	db = open()
 	defer func() { _ = db.Close() }()
-	got, err := db.GetEntries(1, 1, 1, 2, 0)
+	got, err := db.GetEntries(1, 1, 1, 3, 0)
 	if err != nil {
 		t.Fatalf("GetEntries after reopen: %v", err)
 	}
-	if len(got) != 1 || string(got[0].Cmd) != marker {
-		t.Fatalf("GetEntries after reopen = %+v, want the one saved command", got)
+	if len(got) != len(entries) {
+		t.Fatalf("GetEntries after reopen returned %d entries, want %d", len(got), len(entries))
 	}
+	for i := range got {
+		if !bytes.Equal(got[i].Cmd, entries[i].Cmd) {
+			t.Fatalf("entry %d after reopen = %q, want %q", i+1, got[i].Cmd, entries[i].Cmd)
+		}
+	}
+}
+
+// chachaEpochKey derives the key of the sealed state's epoch from the root key,
+// without the barrier: HKDF-SHA256 over the salt, with the fixed prefix, the
+// deployment number, the epoch, the algorithm and the key length as info.
+func chachaEpochKey(t *testing.T, strategy seal.SealingStrategy, sealed *seal.SealedRootKey, deploymentID uint64) []byte {
+	t.Helper()
+	rootKey, err := strategy.UnsealRootKey(context.Background(), sealed, seal.Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	const keySize = 32
+	info := []byte("quicraft/barrier/v1/")
+	info = binary.BigEndian.AppendUint64(info, deploymentID)
+	info = binary.BigEndian.AppendUint64(info, sealed.Epoch)
+	info = append(info, byte(seal.AlgChaCha20Poly1305), keySize)
+	key, err := hkdf.Key(sha256.New, rootKey, sealed.Salt, string(info), keySize)
+	if err != nil {
+		t.Fatalf("hkdf.Key: %v", err)
+	}
+	return key
+}
+
+// sealedWALFrames walks a segment file chunk by chunk and returns its sealed
+// frames, each joined from its chunks. Every byte that is not zero padding must
+// belong to a returned frame or to an empty sync mark, so a chunk that does not
+// continue what came before it is an error and never dropped.
+//
+// A sync mark may not stand inside an open frame: segment.Write emits every
+// chunk of a record in one call and never syncs between them, and only a
+// completed Sync appends a mark.
+func sealedWALFrames(raw []byte, blockSize int) ([][]byte, error) {
+	var frames [][]byte
+	var partial []byte
+	// inFrame and not partial != nil: a first chunk may carry no data.
+	inFrame := false
+	for start := 0; start < len(raw); start += blockSize {
+		block := raw[start:min(start+blockSize, len(raw))]
+		for len(bytes.Trim(block, "\x00")) > 0 {
+			data, recordType, _, _, n, err := decodeRecord(block)
+			if err != nil {
+				return nil, fmt.Errorf("the chunk %d bytes before the end of block %d: %w", len(block), start/blockSize, err)
+			}
+			continues := recordType == RecordMiddle || recordType == RecordLast
+			if continues && !inFrame {
+				return nil, fmt.Errorf("a chunk of type %d has no first chunk before it", recordType)
+			}
+			if !continues && inFrame {
+				return nil, fmt.Errorf("a chunk of type %d stands inside an open frame", recordType)
+			}
+			switch recordType {
+			case RecordFull:
+				frames = append(frames, data)
+			case RecordFirst:
+				partial, inFrame = append([]byte{}, data...), true
+			case RecordMiddle:
+				partial = append(partial, data...)
+			case RecordLast:
+				frames = append(frames, append(partial, data...))
+				partial, inFrame = nil, false
+			case RecordSyncMark:
+				if len(data) != 0 {
+					return nil, fmt.Errorf("a sync mark carries %d bytes outside a sealed frame", len(data))
+				}
+			default:
+				return nil, fmt.Errorf("a chunk of type %d is neither part of a sealed frame nor a sync mark", recordType)
+			}
+			block = block[n:]
+		}
+	}
+	if inFrame {
+		return nil, fmt.Errorf("the segment ends inside a frame, after %d bytes of it", len(partial))
+	}
+	return frames, nil
+}
+
+// TestSealedWALFrames_RefusesInvalidChunkOrder gives the walk hand-made chunk
+// sequences. One that a segment cannot hold must be an error: a chunk the walk
+// dropped would be on disk without any test having authenticated it.
+func TestSealedWALFrames_RefusesInvalidChunkOrder(t *testing.T) {
+	type chunk struct {
+		recordType byte
+		data       string
+	}
+	tests := []struct {
+		name    string
+		chunks  []chunk
+		want    []string
+		wantErr string
+	}{
+		{name: "full", chunks: []chunk{{RecordFull, "a"}, {RecordFull, "b"}}, want: []string{"a", "b"}},
+		{name: "first middle last", chunks: []chunk{{RecordFirst, "a"}, {RecordMiddle, "b"}, {RecordLast, "c"}}, want: []string{"abc"}},
+		{name: "empty first", chunks: []chunk{{RecordFirst, ""}, {RecordMiddle, "b"}, {RecordLast, "c"}}, want: []string{"bc"}},
+		{name: "sync mark between frames", chunks: []chunk{{RecordFull, "a"}, {RecordSyncMark, ""}, {RecordFirst, "b"}, {RecordLast, "c"}, {RecordSyncMark, ""}}, want: []string{"a", "bc"}},
+
+		{name: "middle without first", chunks: []chunk{{RecordMiddle, "x"}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 3 has no first chunk"},
+		{name: "last without first", chunks: []chunk{{RecordLast, "x"}, {RecordFull, "a"}}, wantErr: "type 4 has no first chunk"},
+		{name: "middle after a complete frame", chunks: []chunk{{RecordFirst, "a"}, {RecordLast, "b"}, {RecordMiddle, "x"}}, wantErr: "type 3 has no first chunk"},
+		{name: "first inside a frame", chunks: []chunk{{RecordFirst, "x"}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 2 stands inside an open frame"},
+		{name: "first after an empty first", chunks: []chunk{{RecordFirst, ""}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 2 stands inside an open frame"},
+		{name: "full inside a frame", chunks: []chunk{{RecordFirst, "a"}, {RecordFull, "x"}, {RecordLast, "b"}}, wantErr: "type 1 stands inside an open frame"},
+		{name: "sync mark inside a frame", chunks: []chunk{{RecordFirst, "a"}, {RecordSyncMark, ""}, {RecordLast, "b"}}, wantErr: "type 5 stands inside an open frame"},
+		{name: "sync mark with data", chunks: []chunk{{RecordSyncMark, "x"}}, wantErr: "a sync mark carries 1 bytes"},
+		{name: "end after an empty first", chunks: []chunk{{RecordFirst, ""}}, wantErr: "ends inside a frame, after 0 bytes"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Room for two chunks of one byte in a block, so a frame crosses
+			// blocks and each block ends in padding.
+			const blockSize = 2*(recordHeaderSize+1) + 3
+			raw := make([]byte, blockSize*len(tc.chunks))
+			for i, c := range tc.chunks {
+				at := i/2*blockSize + i%2*(recordHeaderSize+len(tc.chunks[i-i%2].data))
+				if _, err := encodeRecord(raw[at:(i/2+1)*blockSize], c.recordType, 0, 0, []byte(c.data)); err != nil {
+					t.Fatalf("encodeRecord(chunk %d): %v", i, err)
+				}
+			}
+			frames, err := sealedWALFrames(raw, blockSize)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("sealedWALFrames = %q, %v; want an error with %q", frames, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sealedWALFrames: %v", err)
+			}
+			got := make([]string, len(frames))
+			for i, frame := range frames {
+				got[i] = string(frame)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("sealedWALFrames = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// walEntryPayload is the plaintext of a record that holds one entry.
+func walEntryPayload(shardID, replicaID uint64, e logdb.Entry) []byte {
+	payload := []byte{payloadTypeEntries}
+	for _, field := range []uint64{
+		shardID, replicaID, e.Index, e.Term, e.Type,
+		e.Key, e.ClientID, e.SeriesID, e.RespondedTo, e.OwnerID,
+	} {
+		payload = binary.LittleEndian.AppendUint64(payload, field)
+	}
+	payload = binary.LittleEndian.AppendUint32(payload, uint32(len(e.Cmd)))
+	return append(payload, e.Cmd...)
 }
