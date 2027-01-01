@@ -1569,8 +1569,9 @@ func TestRelocate_LinkAtEachLevel(t *testing.T) {
 }
 
 // TestRelocate_OldPathThroughNewDirectory: an old path that only passes a link
-// standing in the new directory does not refuse the move, since nothing of the
-// new path depends on the old directory. Directories that nest, by name or on
+// standing in the new directory, or a second name of the new directory, does not
+// refuse the move, since nothing of the new path depends on the old directory.
+// Directories that nest, by name or on
 // disk, and a new path through the old directory are refused. The old directory
 // is the one of the snapshot record, the one of the bootstrap record alone
 // ("split": the snapshot lies in a third directory), or both.
@@ -1610,7 +1611,17 @@ func TestRelocate_OldPathThroughNewDirectory(t *testing.T) {
 		{
 			name: "OldBelowSecondNameOfNew", dirs: []string{"new", "disk/old"},
 			links: [][2]string{{"new/out", "disk"}, {"second", "new"}},
-			old:   "second/out/old", new: "new",
+			old:   "second/out/old", new: "new", accepted: true,
+		},
+		{
+			name: "OldInsideSecondNameOfNew", dirs: []string{"new/real/old"},
+			links: [][2]string{{"second", "new"}},
+			old:   "second/real/old", new: "new",
+		},
+		{
+			name: "OldLeadsIntoNewUnderSecondName", dirs: []string{"disk/real/old"},
+			links: [][2]string{{"second", "disk"}, {"l", "disk/real"}},
+			old:   "l/old", new: "second",
 		},
 		{
 			name: "NewLeadsIntoOld", dirs: []string{"disk/old/inner"},
