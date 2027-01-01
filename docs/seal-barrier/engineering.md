@@ -50,6 +50,7 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 
 ```go
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error)
+func (b *Barrier) RotateTo(ctx context.Context, name string) (uint64, error) // Rotate, with the next epoch's AEAD
 func (b *Barrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, error)
 func (b *Barrier) RegisterInFlightEpoch(epoch uint64)
 func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
@@ -86,7 +87,7 @@ finds the barrier sealed again must call `UnsealedC` again.
 
 The three methods that open the sealed root key take the caller's context and
 pass it to go-enclave's `Sealed.Open`, which may reach a blocking
-provider. `Rotate` and `PurgeEpochsBefore` take one too, as do the `Host`-facing
+provider. `Rotate`, `RotateTo` and `PurgeEpochsBefore` take one too, as do the `Host`-facing
 and snapshot-pool interfaces below; their background callers pass a context
 cancelled when the host's key-rotation loop or the snapshot pool stops. The rotation
 `Unseal` forces when an epoch's invocation budget cannot be recovered runs on
@@ -309,14 +310,15 @@ no-encryption mode, which return earlier.
 per-shard) production code should go through `Host.Close()`, which drains the
 pipeline before sealing so the engine does not take an `ErrBarrierSealed` storm.
 
-### Persist-then-activate (`Rotate`)
+### Persist-then-activate (`Rotate`, `RotateTo`)
 
 Order is load-bearing:
 
 1. Derive the new DEK and AEAD and seal the DEK. Nothing has changed on error.
-2. Clone the sealed state, set `Epoch` and `KnownEpochs`, **re-stamp
-   `StateMAC`** (both fields are covered; a blob MACed over the old values would
-   correctly be rejected by the next `Unseal`), and persist.
+2. Clone the sealed state, set `Epoch`, `KnownEpochs` and, for `RotateTo`, the
+   new entry of `Parameters`, **re-stamp `StateMAC`** (all are covered; a blob
+   MACed over the old values would correctly be rejected by the next `Unseal`),
+   and persist.
 3. Only on a nil return from the persister: commit in memory, infallibly, under
    the held write lock.
 4. Reset the trackers, **last and fail-safe**.
@@ -324,6 +326,12 @@ Order is load-bearing:
 A persister error aborts the rotation entirely: no DEK installed, no
 `knownEpochs` mutation, no tracker reset, no change to `b.sealed`. The old epoch
 stays fully active and `Rotate` returns `(0, *StatePersistError{Op: "rotate"})`.
+
+`RotateTo` is the same code with another AEAD for the new epoch. The commit
+switches the epoch, its cipher, the AEAD its frames name, the plaintext limit and
+a set `Algorithm` under one hold of the write lock, so a frame is written under
+one epoch and its own AEAD from start to end. The invocation count and the nonces
+start anew with the epoch and so belong to its AEAD alone.
 
 **Why the trackers reset last.** They are shared in-place state with no rollback
 API. Resetting before the commit could hand a still-active old key a freshly
@@ -351,7 +359,8 @@ Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed
 (`ErrEpochExhausted`, wrapped) → known-epoch set at `MaxKnownEpochs`
 (`ErrKnownEpochsExhausted`). The epoch check comes first because no purge can
 clear it. All of them come before the root key is opened, so a refused rotation
-derives and persists nothing.
+derives and persists nothing. `RotateTo` checks the name before all of these and
+before it takes the lock.
 
 ### Persist-then-drop (`PurgeEpochsBefore`)
 
@@ -422,7 +431,7 @@ zero-filled ciphertext header decodes to.
 | Operation | Lock | Frequency |
 |---|---|---|
 | `Encrypt` / `Decrypt` | `RLock` after an `atomic.Bool` pre-filter | hot path |
-| `Rotate` | exclusive `Lock`, held across the persister call | rare |
+| `Rotate` / `RotateTo` | exclusive `Lock`, held across the persister call | rare |
 | `PurgeEpochsBefore` | exclusive `Lock`, then `inFlightMu`; both held across the persister call | rare |
 | `Initialize` / `SetSealedRootKey` / `StampSealedStateMAC` | exclusive `Lock` | lifecycle |
 | `Seal` / `Unseal` / `Reset` | exclusive `Lock`; `Reset` then takes `inFlightMu`, in the `PurgeEpochsBefore` order | lifecycle |
@@ -468,12 +477,13 @@ frame whose byte differs from the AEAD of its epoch is refused with
 `ErrDecryptionFailed`. The algorithm is also an HKDF domain separator. Nothing in
 the WAL or a snapshot names it in a form a reader can act on. `Initialize`
 records the choice in `SealedRootKey.Algorithm` and, by name and epoch, in
-`SealedRootKey.Parameters`. Today every epoch of a barrier has the same
-algorithms, because nothing changes them after `Initialize`.
+`SealedRootKey.Parameters`. `RotateTo` gives the next epoch another AEAD and adds
+it to that record. Earlier epochs keep theirs. `Rotate`, the host's scheduled
+rotation and the rotation `Unseal` makes keep the AEAD of the current epoch.
 
 **An unset `BarrierConfig.Algorithm` follows the data.** A new barrier uses
-AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
-that differs from the record is refused by `SetSealedRootKey` with
+AES-256-GCM on every machine, and a loaded one the algorithm recorded for its
+current epoch. A set one that differs from it is refused by `SetSealedRootKey` with
 `*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
 "unrecorded": it loads under the configured algorithm, and is refused with
 `ErrUnsupportedAlgorithm` when none is configured.
@@ -484,9 +494,12 @@ authenticated at that point, so it gives the load and nothing more. `Unseal`
 asks the strategy it is given, and a sealed root key whose field was changed to
 `none` stays sealed.
 
-`Config()` returns the configuration as given, so an unset `Algorithm` reads as
-unset. `Algorithm()` returns the AEAD in force: that of the current epoch after
-`Initialize` or a load, and before both the one a new barrier takes.
+`Config()` returns the configuration as given, with one exception: a successful
+`RotateTo` gives an `Algorithm` that is set the new value, so the barrier loads
+its own state again after a `Seal`. An unset `Algorithm` always reads as unset.
+`Config()` takes no lock, so a persister or a hook may call it. `Algorithm()`
+returns the AEAD of the current epoch after `Initialize` or a load, and before
+both the one a new barrier takes.
 
 ### The record of algorithms
 
@@ -501,8 +514,9 @@ derived, and how the blob itself is authenticated:
 ```
 
 An entry of `epochs` holds from its epoch up to the next entry, so a rotation
-that keeps the algorithms adds none. A purge drops an entry no known epoch uses
-any more. In memory each epoch is derived and opened with its own entry.
+that keeps the algorithms adds none, and a `RotateTo` another AEAD adds one. A
+purge drops an entry no known epoch uses any more. In memory each epoch is
+derived and opened with its own entry.
 
 Names are matched exactly against closed lists in the build:
 
@@ -611,9 +625,9 @@ The primary defence is the KDF's cost, not the backoff.
 | (no error) | an epoch with in-flight references is **skipped** by `PurgeEpochsBefore`, not refused; the caller deregisters and purges again later |
 | `ErrEpochsInFlight` | `Reset` while any epoch holds an in-flight reference |
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
-| `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
-| `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
-| `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
+| `ErrNoStatePersister` | `Rotate` and `RotateTo`, or a purging `PurgeEpochsBefore`, with no persister |
+| `ErrKnownEpochsExhausted` | `Rotate` or `RotateTo` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
+| `ErrEpochExhausted` (wrapped) | `Rotate` or `RotateTo` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
 | `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of the current epoch; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
 | `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version has none, or does not fit the blob's epochs; also from the two stamp functions |
@@ -628,11 +642,11 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrKnownEpochAboveCurrent` | `KnownEpochs` names an epoch above `Epoch` |
 | `ErrInvalidSealedEpoch` / `ErrInvalidSealedSalt` / `ErrInvalidSealedEpochs` | structural validation in `SetSealedRootKey` |
 | `ErrNilSealedData` | operation needs sealed state and there is none |
-| `ErrHardwareMode` | `Rotate`/`PurgeEpochsBefore` in delegated mode, or a non-empty context on an encryptor that has no AAD capability or failed the probe |
+| `ErrHardwareMode` | `Rotate`/`RotateTo`/`PurgeEpochsBefore` in delegated mode, or a non-empty context on an encryptor that has no AAD capability or failed the probe |
 | `ErrNoBarrierEncryptor` | a strategy that must supply an encryptor returned nil |
 | `ErrContextAADUnsupported` | `RequireContextAAD` set and the barrier cannot bind |
 | `ErrAADProbeRoundTrip` / `ErrAADProbeNotBound` | logged, never returned: the behavioural AAD probe failed. The barrier reports `ContextBindingUnsupported`; the caller sees `ErrContextAADUnsupported` when `RequireContextAAD` is set, otherwise `ErrHardwareMode` on the first non-empty context |
-| `ErrUnsupportedAlgorithm` / `ErrAlgorithmNotFIPSApproved` / `ErrFIPSUnavailable` | `BarrierConfig.Validate` failures |
+| `ErrUnsupportedAlgorithm` / `ErrAlgorithmNotFIPSApproved` / `ErrFIPSUnavailable` | `BarrierConfig.Validate` failures; the first two also from `RotateTo`, for a name the build does not have or FIPS mode does not allow |
 | `ErrKDFNotFIPSApproved` / `ErrKDFUnsupportedVersion` / `ErrKDFWeakParams` / `ErrKDFInvalidSalt` / `ErrKDFInvalidPassphrase` | KDF selection and work-factor failures |
 | `ErrNoRootKeyAvailable` | no-encryption mode has no root key: `RootKey`, `RootKeyProtected`, `StampSealedStateMAC`, `NoneStrategy.UnsealRootKeyProtected`; also `StampSealedStateMACWithRootKey` without a usable root key |
 | `ErrInvalidKeySize` | key size does not match the algorithm |
@@ -705,7 +719,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
+| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the algorithm recorded for the current epoch for a loaded one | See §2. `RotateTo` changes it for existing data |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
