@@ -2958,21 +2958,36 @@ func newTestTransfer(shardID, size, chunkSize uint64) *testTransfer {
 	}
 }
 
+// newPacedTestTransfer is newTestTransfer in the chunks a host sends at rate for
+// a snapshot with members, and with a path.
+func newPacedTestTransfer(shardID, size uint64, rate int64, members proto.Membership) *testTransfer {
+	const path = "/var/lib/quicraft/snapshots/1/2/9"
+	repeated := proto.SnapshotChunk{Filepath: path, Membership: members}
+	x := newTestTransfer(shardID, size, uint64(snapshotSendDataSize(rate, snapshotRepeatedBytes(&repeated))))
+	x.filepath, x.members = path, members
+	return x
+}
+
 // frame returns the frame of chunk i.
 func (x *testTransfer) frame(t *testing.T, i uint64) sentChunk {
 	t.Helper()
 	return x.frameOf(t, i, make([]byte, min(x.chunkSize, x.size-i*x.chunkSize)))
 }
 
-// frameOf returns the frame of chunk i with data in it.
-func (x *testTransfer) frameOf(t *testing.T, i uint64, data []byte) sentChunk {
-	t.Helper()
-	chunk := proto.SnapshotChunk{
+// chunk returns chunk i with data in it.
+func (x *testTransfer) chunk(i uint64, data []byte) proto.SnapshotChunk {
+	return proto.SnapshotChunk{
 		BinVer: proto.WireVersion, ShardID: x.header.ShardID, ReplicaID: x.header.ReplicaID, From: x.header.From,
 		Index: x.header.Index, Term: x.header.Term, ChunkID: i, ChunkCount: x.header.ChunkCount,
 		ChunkSize: uint64(len(data)), FileSize: x.size, Filepath: x.filepath, Membership: x.members,
 		FileChunkID: i, FileChunkCount: x.header.ChunkCount, Data: data,
 	}
+}
+
+// frameOf returns the frame of chunk i with data in it.
+func (x *testTransfer) frameOf(t *testing.T, i uint64, data []byte) sentChunk {
+	t.Helper()
+	chunk := x.chunk(i, data)
 	payload := make([]byte, chunk.Size())
 	if _, err := chunk.MarshalTo(payload); err != nil {
 		t.Errorf("marshal chunk %d: %v", i, err)
@@ -3238,26 +3253,29 @@ func TestSnapshotReceive_RecordsHaveTheirOwnAllowance(t *testing.T) {
 
 // runPacedTransfers sends every transfer from one host at rate, each to a
 // receiver with the default configuration, and checks that all of them are
-// received, that each moves on in every minute, and that the host stays within
-// the rate. It returns how long that took.
+// received, that no frame is on its way for longer than eight seconds once its
+// transfer has its turn, and that the host stays within the rate. It returns
+// how long that took.
 func runPacedTransfers(t *testing.T, rate int64, transfers ...*testTransfer) time.Duration {
 	t.Helper()
 	budget := newSnapshotSendBudget(rate, wallClock{})
 	start := time.Now()
+	turns := make([]time.Time, len(transfers))
 	var mu sync.Mutex
 	var sent int64
 	var senders sync.WaitGroup
-	defer senders.Wait()
-	for _, x := range transfers {
+	for i, x := range transfers {
 		sr := defaultSnapshotReceiver(t)
-		go x.receive(sr)
+		first := x.chunk(0, make([]byte, min(x.chunkSize, x.size)))
 		senders.Go(func() {
-			end, err := budget.begin(nil)
+			end, err := budget.begin(snapshotFrameBytes(&first), nil)
 			if err != nil {
 				t.Errorf("begin: %v", err)
 				return
 			}
 			defer end()
+			turns[i] = time.Now()
+			go x.receive(sr)
 			x.send(t, func(_ uint64, frame int) {
 				if err := budget.wait(int64(frame), nil, nil); err != nil {
 					t.Errorf("wait: %v", err)
@@ -3274,13 +3292,27 @@ func runPacedTransfers(t *testing.T, rate int64, transfers ...*testTransfer) tim
 	var last time.Duration
 	for _, x := range transfers {
 		<-x.link.gone
-		x.checkReceived(t)
-		if silence := x.link.longestSilence(start, x.ended); silence > time.Minute {
-			t.Errorf("the transfer for shard %d stood still for %v", x.header.ShardID, silence)
-		}
 		last = max(last, x.ended.Sub(start))
 	}
+	senders.Wait()
+	for i, x := range transfers {
+		x.checkReceived(t)
+		if silence := x.link.longestSilence(turns[i], x.ended); silence > 8*time.Second+time.Millisecond {
+			t.Errorf("a frame of the transfer for shard %d was on its way for %v", x.header.ShardID, silence)
+		}
+	}
 	return last
+}
+
+// checkReceivesFromTheFirstMinute fails the test unless every transfer has a
+// frame through in the first minute after start.
+func checkReceivesFromTheFirstMinute(t *testing.T, start time.Time, transfers ...*testTransfer) {
+	t.Helper()
+	for _, x := range transfers {
+		if len(x.link.arrived) == 0 || x.link.arrived[0].Sub(start) > time.Minute {
+			t.Errorf("the transfer for shard %d received nothing in the first minute", x.header.ShardID)
+		}
+	}
 }
 
 // TestSnapshotTransfer_LeastRateTwoDefaultReceiversFinish sends two snapshots
@@ -3288,12 +3320,15 @@ func runPacedTransfers(t *testing.T, rate int64, transfers ...*testTransfer) tim
 // hour.
 func TestSnapshotTransfer_LeastRateTwoDefaultReceiversFinish(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		took := runPacedTransfers(t, leastRate,
-			newTestTransfer(1, 32<<20, config.MinSnapshotSendChunkSize),
-			newTestTransfer(2, 200<<20, config.MinSnapshotSendChunkSize))
-		if took < time.Hour {
+		start := time.Now()
+		transfers := []*testTransfer{
+			newPacedTestTransfer(1, 32<<20, leastRate, testMembership(1)),
+			newPacedTestTransfer(2, 220<<20, leastRate, testMembership(1)),
+		}
+		if took := runPacedTransfers(t, leastRate, transfers...); took < time.Hour {
 			t.Fatalf("the larger transfer took %v, the test needs one longer than an hour", took)
 		}
+		checkReceivesFromTheFirstMinute(t, start, transfers...)
 	})
 }
 
@@ -3302,13 +3337,29 @@ func TestSnapshotTransfer_LeastRateTwoDefaultReceiversFinish(t *testing.T) {
 // eighth of it.
 func TestSnapshotTransfer_LeastRateEightDefaultReceiversFinish(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
 		transfers := make([]*testTransfer, config.MaxConcurrentSnapshotSends)
 		for i := range transfers {
-			transfers[i] = newTestTransfer(uint64(i+1), 500*config.MinSnapshotSendChunkSize, config.MinSnapshotSendChunkSize)
+			transfers[i] = newPacedTestTransfer(uint64(i+1), 500*config.MinSnapshotSendChunkSize, leastRate, testMembership(1))
 		}
-		took := runPacedTransfers(t, leastRate, transfers...)
-		if took < time.Hour {
+		if took := runPacedTransfers(t, leastRate, transfers...); took < time.Hour {
 			t.Fatalf("the transfers took %v, the test needs them longer than an hour", took)
 		}
+		checkReceivesFromTheFirstMinute(t, start, transfers...)
+	})
+}
+
+// TestSnapshotTransfer_LargeMembershipAtTheLeastRateFinishes sends snapshots
+// whose chunks repeat a large membership from a host with the least rate, more
+// of them than may run at once, and the largest membership that rate sends.
+// Every frame arrives well inside the time a receiver waits for it.
+func TestSnapshotTransfer_LargeMembershipAtTheLeastRateFinishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runPacedTransfers(t, leastRate,
+			newPacedTestTransfer(1, 4<<20, leastRate, longMembership(400)),
+			newPacedTestTransfer(2, 6<<20, leastRate, longMembership(400)),
+			newPacedTestTransfer(3, 4<<20, leastRate, longMembership(970)),
+			newPacedTestTransfer(4, 4<<20, leastRate, longMembership(400)),
+			newPacedTestTransfer(5, 1<<20, leastRate, testMembership(1)))
 	})
 }

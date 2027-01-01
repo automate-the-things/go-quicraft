@@ -2729,9 +2729,10 @@ func writeSnapshotHeader(stream *quic.Stream, first *proto.SnapshotChunk, ver by
 // At-rest snapshot encryption is handled by the seal.Barrier when configured.
 //
 // With Config.MaxSnapshotSendRate set, every chunk waits for its share of the
-// rate. The caller chooses the chunks here, so they should be no larger than
-// SnapshotSendChunkSize: a receiver waits config.SnapshotChunkReadTimeout for
-// the next one and then gives the transfer up.
+// rate. The caller chooses the chunks here, so they should carry no more data
+// than SnapshotSendChunkSize: the larger the largest of them, the fewer
+// transfers run at once, and one the rate cannot pass in time ends the call
+// with a SnapshotSendRateTooLowError.
 func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -2749,7 +2750,11 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// With a send rate set, only so many transfers run at once. The wait for
 	// a turn comes before the stream is opened and before the address is
 	// resolved, so neither is stale when the transfer begins.
-	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID)
+	var largest int64
+	for i := range chunks {
+		largest = max(largest, snapshotFrameBytes(&chunks[i]))
+	}
+	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID, largest)
 	if err != nil {
 		return err
 	}
@@ -2863,7 +2868,7 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		default:
 		}
 		// The write deadline starts after this wait (writeSnapshotChunkFrame).
-		if err := t.awaitSnapshotShare(stream, &chunks[i]); err != nil {
+		if err := t.awaitSnapshotShare(stream, &chunks[i], largest); err != nil {
 			return err
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
@@ -3017,7 +3022,19 @@ type SnapshotChunkProducer func(emit func(proto.SnapshotChunk) error) error
 // The produce function is called with an emit callback; it must call emit
 // for each chunk in order. Each chunk is serialized and written to the
 // wire immediately upon emission.
+//
+// It is SendSnapshotStreamingOf for chunks with no path and no membership.
 func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce SnapshotChunkProducer) error {
+	return t.SendSnapshotStreamingOf(meta, &proto.SnapshotChunk{}, produce)
+}
+
+// SendSnapshotStreamingOf is SendSnapshotStreaming for a snapshot whose chunks
+// all repeat what repeated, a chunk without data, holds. With
+// Config.MaxSnapshotSendRate set, no chunk may carry more data than
+// SnapshotSendChunkSize gives for the same repeated chunk, and a snapshot whose
+// frames the rate cannot pass in time is not sent: the call returns a
+// SnapshotSendRateTooLowError before it opens a stream.
+func (t *QUICTransport) SendSnapshotStreamingOf(meta SnapshotHeader, repeated *proto.SnapshotChunk, produce SnapshotChunkProducer) error {
 	// Atomically register this send operation. TryAdd returns false if
 	// Stop() has already initiated shutdown, eliminating the TOCTOU race
 	// between the old stopped.Load() check and WaitGroup.Add(1).
@@ -3027,7 +3044,8 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	defer t.snapshotTracker.Done()
 
 	// Wait for a turn when a send rate is set; see SendSnapshot.
-	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID)
+	largest := snapshotRepeatedBytes(repeated) + int64(t.SnapshotSendChunkSize(repeated))
+	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID, largest)
 	if err != nil {
 		return err
 	}
@@ -3135,7 +3153,7 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		default:
 		}
 		// The write deadline starts after this wait (writeSnapshotChunkFrame).
-		if err := t.awaitSnapshotShare(stream, &chunk); err != nil {
+		if err := t.awaitSnapshotShare(stream, &chunk, largest); err != nil {
 			return err
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk;
