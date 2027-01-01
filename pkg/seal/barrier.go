@@ -284,6 +284,11 @@ type Barrier struct {
 	// both. The value is replaced and never changed. Guarded by mu.
 	params *sealAlgorithms
 
+	// cipherParams holds the algorithms the ciphers were derived with. It differs
+	// from params after a live reload that names fewer epochs, which keeps the
+	// ciphers. An epoch a rotation opens continues its last entry. Guarded by mu.
+	cipherParams *sealAlgorithms
+
 	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
 	// together with it. It exists as a field rather than a call per Encrypt so
 	// the bound is one named value at the single place that enforces it; see
@@ -849,6 +854,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	b.cipher = aead
 	b.deks[initialEpoch] = dekPK
 	b.ciphers[initialEpoch] = aead
+	b.cipherParams = params
 	b.knownEpochs[initialEpoch] = struct{}{}
 	b.sealed, b.params, b.hkdfVersion = sealed, params, sealed.HKDFVersion
 	b.loadGeneration = firstLoadGeneration
@@ -1389,6 +1395,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	b.cipher = aead
 	b.deks = newDEKs
 	b.ciphers = newCiphers
+	b.cipherParams = b.params
 	b.state = barrierUnsealed
 	b.setUnsealed(true)
 	b.failedAttempts = 0
@@ -1778,7 +1785,7 @@ func (b *Barrier) Reset() error {
 	b.salt = nil
 	b.epoch = 0
 	b.sealed = nil
-	b.params = nil
+	b.params, b.cipherParams = nil, nil
 	b.hkdfVersion = currentHKDFVersion
 	b.loadGeneration = 0
 	b.claimedState = nil
@@ -3910,7 +3917,8 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // the unsealed barrier cannot open its own root key the reload is refused, and
 // a blob naming a higher LoadGeneration still supersedes the barrier: it fails
 // closed rather than keep writing beside a possible second writer. An
-// authenticated blob that changes Epoch or Salt, and any blob that names another
+// authenticated blob that changes Epoch, Salt or the algorithms of an epoch whose
+// cipher the barrier holds, and any blob that names another
 // HKDFVersion (the error then also matches ErrUnsupportedHKDFVersion), is refused
 // with ErrLiveReloadKeyChange (the barrier keeps the keys Unseal derived; seal
 // first), and one below the barrier's claimed LoadGeneration is retained with
@@ -4036,14 +4044,15 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	}
 
 	// An unsealed barrier encrypts under the cipher it derived from b.epoch,
-	// b.salt and the parameters of b.epoch. A blob that changes any of them would
-	// leave that cipher in place while Encrypt labels its output with the new epoch,
-	// so the record could not be read back, here or after a restart. The
-	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
+	// b.salt and the parameters of b.epoch, and reads earlier epochs under the
+	// ciphers it derived from theirs. A blob that changes any of them would leave
+	// those ciphers in place under a description that is not theirs, so a record
+	// could not be read back, here or after a restart. The derivation inputs
+	// change only through Seal, SetSealedRootKey and Unseal.
 	if b.changesActiveKeyLocked(sealed, params) {
 		blobEpoch, epoch := sealed.Epoch, b.epoch
 		b.recordLocked(func() {
-			slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
+			slog.Error("quicraft/seal: live reload refused; it changes the derivation inputs of a key in use",
 				"blob_epoch", blobEpoch,
 				"epoch", epoch,
 				"deployment_id", b.config.DeploymentID,
@@ -4235,18 +4244,26 @@ func (b *Barrier) holdsActiveKeyLocked() bool {
 }
 
 // changesActiveKeyLocked reports whether the barrier is unsealed with a root
-// key and sealed, whose algorithms are params, names another epoch, salt,
-// algorithm or key derivation than the ones its active cipher was derived from.
-// HKDFV2 and HKDFV3 derive the same key, so a change between them is not one.
+// key and sealed, whose algorithms are params, names another epoch or salt, or
+// for an epoch whose cipher the barrier holds another AEAD or key derivation,
+// than the ones its ciphers were derived from. An epoch sealed does not name was
+// purged, which changes no key. HKDFV2 and HKDFV3 derive the same key, so a
+// change between them is not one.
 // Caller must hold b.mu (write lock).
 func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey, params *sealAlgorithms) bool {
 	if !b.holdsActiveKeyLocked() {
 		return false
 	}
-	loaded, ok := params.at(sealed.Epoch)
-	active, held := b.params.at(b.epoch)
-	return !ok || !held || sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) ||
-		loaded.alg != active.alg || loaded.KDF != active.KDF
+	if sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) ||
+		!params.sameAt(sealed.Epoch, b.params) {
+		return true
+	}
+	for _, epoch := range sealed.KnownEpochs {
+		if _, held := b.ciphers[epoch]; held && !params.sameAt(epoch, b.cipherParams) {
+			return true
+		}
+	}
+	return false
 }
 
 // backoffStateLocked returns the brute-force backoff counters in the form a

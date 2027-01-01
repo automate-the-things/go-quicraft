@@ -204,6 +204,14 @@ func (a *sealAlgorithms) at(epoch uint64) (epochAlgorithms, bool) {
 	return epochAlgorithms{}, false
 }
 
+// sameAt reports whether a and other both name algorithms for epoch, and the
+// same ones.
+func (a *sealAlgorithms) sameAt(epoch uint64, other *sealAlgorithms) bool {
+	x, ok := a.at(epoch)
+	y, known := other.at(epoch)
+	return ok && known && x.alg == y.alg && x.KDF == y.KDF
+}
+
 // forEpochs returns a without the entries that none of the known epochs uses.
 // Two entries that are neighbours only after that, and name the same
 // algorithms, become one. Every known epoch keeps its algorithms.
