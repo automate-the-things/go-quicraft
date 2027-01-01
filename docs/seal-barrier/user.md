@@ -573,9 +573,10 @@ stays readable under the old one. The names are those
    written again: log compaction deletes old segments, the next snapshot replaces
    the last one, and with the host stopped `waldb.Reencrypt` and
    `quicraft.ReencryptSnapshotFile` write a copy.
-4. **Purge.** [`PurgeEpochsBefore`](#purge-old-deks) with an epoch up to `newEpoch`,
-   or the purge the host makes after a snapshot, drops the old epochs. Once none
-   is left, `SealedRootKey.Parameters` no longer names the old AEAD.
+4. **Purge, and only after step 3.** What is still under a purged epoch cannot be
+   read again. [`PurgeEpochsBefore`](#purge-old-deks) with an epoch up to
+   `newEpoch`, or the purge the host makes after a snapshot, drops the old epochs.
+   Once none is left, `SealedRootKey.Parameters` no longer names the old AEAD.
 
 Until the purge the old AEAD is still in use for reading, and the sealed root key
 says so. This matters before a move to a FIPS build, which has no ChaCha20 and
