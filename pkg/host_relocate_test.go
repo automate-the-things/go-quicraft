@@ -1568,6 +1568,112 @@ func TestRelocate_LinkAtEachLevel(t *testing.T) {
 	}
 }
 
+// TestRelocate_OldPathThroughNewDirectory: an old path that only passes a link
+// standing in the new directory does not refuse the move, since nothing of the
+// new path depends on the old directory. Directories that nest, by name or on
+// disk, and a new path through the old directory are refused. The old directory
+// is the one of the snapshot record, the one of the bootstrap record alone
+// ("split": the snapshot lies in a third directory), or both.
+func TestRelocate_OldPathThroughNewDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dirs     []string    // made first, below the test's directory
+		links    [][2]string // name, target
+		old, new string
+		accepted bool
+	}{
+		{
+			name: "ThroughLinkInNew", dirs: []string{"new", "disk/old"},
+			links: [][2]string{{"new/out", "disk"}, {"l", "new/out"}},
+			old:   "l/old", new: "new", accepted: true,
+		},
+		{
+			name: "OldIsLinkThroughNew", dirs: []string{"new", "disk/old"},
+			links: [][2]string{{"new/out", "disk/old"}, {"l", "new/out"}},
+			old:   "l", new: "new", accepted: true,
+		},
+		{
+			name: "OldLeadsIntoNew", dirs: []string{"new/real/old"},
+			links: [][2]string{{"l", "new/real"}},
+			old:   "l/old", new: "new",
+		},
+		{
+			name: "OldIsLinkIntoNew", dirs: []string{"new/real/old"},
+			links: [][2]string{{"l", "new/real/old"}},
+			old:   "l", new: "new",
+		},
+		{
+			name: "OldInsideNewByText", dirs: []string{"new", "disk/old"},
+			links: [][2]string{{"new/out", "disk"}},
+			old:   "new/out/old", new: "new",
+		},
+		{
+			name: "OldBelowSecondNameOfNew", dirs: []string{"new", "disk/old"},
+			links: [][2]string{{"new/out", "disk"}, {"second", "new"}},
+			old:   "second/out/old", new: "new",
+		},
+		{
+			name: "NewLeadsIntoOld", dirs: []string{"disk/old/inner"},
+			links: [][2]string{{"l", "disk"}, {"n", "disk/old/inner"}},
+			old:   "l/old", new: "n",
+		},
+		{
+			name: "NewPassesOld", dirs: []string{"disk/old", "apart"},
+			links: [][2]string{{"l", "disk"}, {"disk/old/out", "apart"}, {"n", "disk/old/out"}},
+			old:   "l/old", new: "n",
+		},
+	} {
+		for _, records := range []string{"snapshot", "no snapshot", "split"} {
+			t.Run(tc.name+"/"+records, func(t *testing.T) {
+				root, d := newRelocateDirs(t)
+				for _, dir := range tc.dirs {
+					if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, l := range tc.links {
+					if err := os.Symlink(filepath.Join(root, l[1]), filepath.Join(root, l[0])); err != nil {
+						t.Fatal(err)
+					}
+				}
+				old, dataDir, stage := filepath.Join(root, tc.old), filepath.Join(root, tc.new), filepath.Join(root, "stage")
+				seeded := old
+				if records == "split" {
+					seeded = filepath.Join(root, "third")
+				}
+				seedRelocateReplica(t, d, seeded, records != "no snapshot")
+				if records != "no snapshot" {
+					// copyTree does not follow a link it starts at.
+					src, err := filepath.EvalSymlinks(seeded)
+					if err != nil {
+						t.Fatal(err)
+					}
+					copyTree(t, src, stage)
+					copyTree(t, stage, dataDir)
+				}
+				h := newRelocateHost(t, d)
+				defer mustCloseHost(t, h)
+				if records == "split" {
+					_, snapshot := relocateRecords(t, h)
+					if err := h.logdb.RelocateNode(relocateShard, relocateReplica, old, snapshot); err != nil {
+						t.Fatalf("split the records: %v", err)
+					}
+				}
+				if !tc.accepted {
+					assertRelocateRefused(t, h, dataDir)
+					return
+				}
+				if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || !res.Changed {
+					t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+				}
+				if got, _ := relocateRecords(t, h); got != dataDir {
+					t.Errorf("recorded DataDir = %q, want %q", got, dataDir)
+				}
+			})
+		}
+	}
+}
+
 // TestLookupDirectories_LinkLimit: a path with as many links as the limit is
 // followed to its end; one more, or a link to itself, is refused.
 func TestLookupDirectories_LinkLimit(t *testing.T) {
