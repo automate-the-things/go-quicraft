@@ -99,12 +99,8 @@ func denseSnapshotMembership(n int) proto.Membership {
 }
 
 // denseMembershipEntries is the per-map entry count of the membership-dense
-// seed: what its decoded copy is charged fits the fuzz receiver's per-peer
-// budget. With refusedMembershipEntries it does not, though the frame does.
-const (
-	denseMembershipEntries   = 650
-	refusedMembershipEntries = 897
-)
+// seed.
+const denseMembershipEntries = 650
 
 // FuzzSnapshotHeaderUnmarshalCrash feeds arbitrary bytes to the snapshot
 // header decoder. It must never panic, must refuse input shorter than
@@ -232,25 +228,14 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 	truncated = append(truncated, valid[firstLen:firstLen+FrameHeaderSize+1]...)
 	f.Add(uint8(2), truncated)
 	// A valid one-chunk stream whose Membership holds five dense maps of
-	// zero-length entries: within the budget, and decoded into far more heap
-	// than its wire length.
-	denseFrame := func(entries int) ([]byte, proto.SnapshotChunkFront) {
-		chunk := seedSnapshotChunks(hdr)[0]
-		chunk.ChunkCount = 1
-		chunk.Membership = denseSnapshotMembership(entries)
-		frame, err := encodeSnapshotChunkFrames(f, []proto.SnapshotChunk{chunk})
-		if err != nil {
-			f.Fatalf("dense membership seed: %v", err)
-		}
-		var front proto.SnapshotChunkFront
-		if more, err := front.Scan(frame[FrameHeaderSize:], proto.DefaultWireWindow()); more != 0 || err != nil {
-			f.Fatalf("dense membership seed: %d bytes missing, %v", more, err)
-		}
-		return frame, front
-	}
-	dense, front := denseFrame(denseMembershipEntries)
-	if got := front.DecodedSize() + front.MetadataLen() + front.DataLen(); got > fuzzSnapshotMemory/2 {
-		f.Fatalf("dense membership seed takes %d bytes, past the per-peer budget", got)
+	// zero-length entries: decoded into far more heap than its wire length,
+	// which is all the budget is charged.
+	denseChunk := seedSnapshotChunks(hdr)[0]
+	denseChunk.ChunkCount = 1
+	denseChunk.Membership = denseSnapshotMembership(denseMembershipEntries)
+	dense, err := encodeSnapshotChunkFrames(f, []proto.SnapshotChunk{denseChunk})
+	if err != nil {
+		f.Fatalf("dense membership seed: %v", err)
 	}
 	f.Add(uint8(1), dense)
 	// The same frame cut 8 bytes short, its length field to match: the
@@ -258,11 +243,14 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 	denseShort := append([]byte{}, dense[:len(dense)-8]...)
 	binary.BigEndian.PutUint32(denseShort[4:8], binary.BigEndian.Uint32(dense[4:8])-8)
 	f.Add(uint8(1), denseShort)
-	// A larger one, whose frame the budget has room for and whose decoded copy
-	// it has not.
-	refused, front := denseFrame(refusedMembershipEntries)
-	if len(refused) > fuzzSnapshotMemory/2 || front.DecodedSize() <= fuzzSnapshotMemory/2 {
-		f.Fatalf("refused membership seed: frame of %d bytes, %d decoded", len(refused), front.DecodedSize())
+	// The same membership before data that fits the per-peer budget alone, and
+	// not with the membership.
+	refusedChunk := denseChunk
+	refusedChunk.Data = make([]byte, fuzzSnapshotMemory/2)
+	refusedChunk.ChunkSize = uint64(len(refusedChunk.Data))
+	refused, err := encodeSnapshotChunkFrames(f, []proto.SnapshotChunk{refusedChunk})
+	if err != nil {
+		f.Fatalf("refused data seed: %v", err)
 	}
 	f.Add(uint8(1), refused)
 	// The first map counts more entries than the rest of the frame can hold.
@@ -274,15 +262,25 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 	}
 	binary.LittleEndian.PutUint32(counts[at:], 8*denseMembershipEntries)
 	f.Add(uint8(1), counts)
-	// The second chunk has another path, membership and file record.
+	// The second chunk has another membership than the first, of another length
+	// and of the same.
+	for _, members := range []proto.Membership{denseSnapshotMembership(20), {ConfigChangeID: 1}} {
+		changed := seedSnapshotChunks(hdr)
+		changed[1].Membership = members
+		changedFrames, err := encodeSnapshotChunkFrames(f, changed)
+		if err != nil {
+			f.Fatalf("changed membership seed: %v", err)
+		}
+		f.Add(uint8(len(changed)), changedFrames)
+	}
+	// The second chunk is the first of another file, with a file record.
 	differing := seedSnapshotChunks(hdr)
 	differing[1].Filepath += "-other"
-	differing[1].Membership = denseSnapshotMembership(20)
 	differing[1].HasFileInfo = true
 	differing[1].FileInfo = proto.SnapshotFile{Filepath: "side", Metadata: []byte("m")}
 	differingFrames, err := encodeSnapshotChunkFrames(f, differing)
 	if err != nil {
-		f.Fatalf("differing metadata seed: %v", err)
+		f.Fatalf("second file seed: %v", err)
 	}
 	f.Add(uint8(len(differing)), differingFrames)
 	// Data longer than what is left of the frame, and longer than the budget.
@@ -318,34 +316,36 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 		h.ChunkCount = uint64(chunkCount % 8)
 		stopC := make(chan struct{})
 
-		// What the receiver allocates for a frame (chunkFile.read):
+		// What the receiver allocates (proto.SnapshotChunkReader):
 		//
-		//   - the buffer for what stands before the data, used again by every
-		//     frame and made longer when it is too short;
-		//   - the data of the chunk, at its own length;
-		//   - for the first chunk, and for one whose path, file record or
-		//     membership differ from the chunk before, the decoded copy of the
-		//     three, for which front.DecodedSize is charged, and the encoded.
+		//   - one window, which every frame is read through;
+		//   - the membership of the first chunk, decoded, and for another
+		//     chunk none;
+		//   - the path and the file record of the first chunk of each file;
+		//   - the data of each chunk, at its own length.
 		//
-		// fuzzFrameAllocations adds these up from the encoding alone. Memory
-		// for a length that the frame does not hold or the budget refuses, or
-		// for a second copy of anything, lands past allocBound. allocSlack
+		// fuzzAllocations adds these up from the encoding alone. Memory for a
+		// length or a count that the frame does not hold or the budget refuses,
+		// or for a second copy of anything, lands past allocBound. allocSlack
 		// covers what does not grow with a frame, the chunk slice, the timer,
 		// digests, errors and log records.
 		const allocSlack = 64 << 10
-		front, decoded, copied := fuzzFrameAllocations(sr, &h, data)
-		allocBound := uint64(front + decoded + copied + allocSlack)
+		kept := fuzzAllocations(int(sr.maxPerPeerMemory), h.ChunkCount, data)
+		allocBound := uint64(proto.SnapshotChunkWindowBytes + kept + allocSlack)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		sr.receiveChunks(&testChunkReader{data: data}, &h, fuzzSnapshotPeer, PeerAuth{}, stopC)
 		runtime.ReadMemStats(&after)
 		if delta := after.TotalAlloc - before.TotalAlloc; delta > allocBound {
-			t.Fatalf("receiveChunks allocated %d bytes from a %d byte stream, bound %d: %d before the data, %d of metadata, %d of data",
-				delta, len(data), allocBound, front, decoded, copied)
+			t.Fatalf("receiveChunks allocated %d bytes from a %d byte stream, bound %d: %d of it is kept",
+				delta, len(data), allocBound, kept)
 		}
 
 		if got := sr.memoryBudget.Load(); got != fuzzSnapshotMemory {
 			t.Fatalf("memory budget not restored: %d, want %d", got, fuzzSnapshotMemory)
+		}
+		if got := sr.recordsUsed.Load(); got != 0 {
+			t.Fatalf("the allowance for records still holds %d bytes", got)
 		}
 		sr.peerMu.Lock()
 		leftover := len(sr.peerUse)
@@ -388,87 +388,163 @@ func allocatedFor(n int) int {
 	return cap(append([]byte(nil), make([]byte, n)...))
 }
 
-// fuzzFrameAllocations returns the most receiveChunks may allocate for the
-// frames in data. It walks the stream by the encoding alone, with none of the
-// receiver's reading:
+// fuzzAllocations returns the most receiveChunks may allocate for the fields of
+// the first count frames in data, beside its window: what allocatedFor gives
+// for each field that is kept, and for the first membership what its entries
+// take decoded.
 //
-//   - front, for the buffer: its length doubles until it holds what stands
-//     before the data, so all lengths together are less than four times that;
-//   - decoded, for the path, file record and membership of each chunk in which
-//     they differ from the chunk before: what the decoded copy is charged, and
-//     the encoded copy;
-//   - copied, the data of each chunk.
-//
-// The walk ends where the receiver must: at a frame that does not decode, that
-// its validation refuses, that the stream cuts short, or that the per-peer
-// budget, the smaller one, has no room for. What is refused is not counted. The
-// allowance for records is not applied: it holds every chunk a fuzzed header
-// can declare.
-func fuzzFrameAllocations(sr *snapshotReceiver, h *SnapshotHeader, data []byte) (front, decoded, copied int) {
-	const firstBuffer = 4 << 10
-	longest := 0
-	defer func() { front = 4 * max(longest, firstBuffer) }()
-	room := int(sr.maxPerPeerMemory)
-	var metadata []byte
-	for range h.ChunkCount {
-		length, flags, err := readFrameHeaderWindow(bytes.NewReader(data), sr.wire)
-		if err != nil || flags&FlagCompressed != 0 {
-			return
+// It walks the stream by the encoding alone, with none of the receiver's
+// reading, and ends at a frame that is cut short, at a length or a count that
+// is more than what is left of the frame, and where room, the per-peer budget,
+// does not hold a field. Other reasons to refuse a chunk are left out, and only
+// make the sum larger.
+func fuzzAllocations(room int, count uint64, data []byte) int {
+	w := fuzzWalk{room: room}
+	for range count {
+		if len(data) < FrameHeaderSize {
+			break
 		}
+		length := int(binary.BigEndian.Uint32(data[4:8]))
 		data = data[FrameHeaderSize:]
 		if length == 0 {
 			continue
 		}
-		frame := data[:min(len(data), int(length))]
-
-		// The buffer may be made before the bytes for it arrive.
-		var f proto.SnapshotChunkFront
-		for held := 0; ; {
-			more, err := f.Scan(frame[:held], sr.wire.Proto)
-			if err != nil {
-				return
-			}
-			if more == 0 {
-				break
-			}
-			if held+more > int(length) || held+more > snapshotFrontBufferBytes+room {
-				return
-			}
-			longest = max(longest, held+more)
-			if held+more > len(frame) {
-				return
-			}
-			held += more
-		}
-		if f.Len()+f.DataLen() > int(length) {
-			return
-		}
-		var chunk proto.SnapshotChunk
-		chunk.UnmarshalFront(frame, &f)
-		if !f.MetadataEqual(frame, metadata) {
-			if room -= f.DecodedSize() + max(0, f.MetadataLen()-len(metadata)); room < 0 {
-				return
-			}
-			decoded += f.DecodedSize() + allocatedFor(f.MetadataLen())
-			if chunk.UnmarshalFrontMetadata(frame, &f) != nil {
-				return
-			}
-			metadata = f.AppendMetadata(nil, frame)
-		}
-		if room -= f.DataLen(); room < 0 {
-			return
-		}
-		copied += allocatedFor(f.DataLen())
-		if len(frame) < int(length) {
-			return
-		}
-		chunk.Data = frame[f.Len() : f.Len()+f.DataLen()]
-		if sr.validateChunk(&chunk, h) != nil {
-			return
+		w.frame, w.left = data[:min(len(data), length)], length
+		if !w.chunk() || len(data) < length {
+			break
 		}
 		data = data[length:]
 	}
-	return
+	return w.kept
+}
+
+// fuzzWalk is the state of fuzzAllocations.
+type fuzzWalk struct {
+	// frame is what the stream has of the frame from here on, and left how
+	// long the frame says it is.
+	frame      []byte
+	left       int
+	room, kept int
+	// membership is the encoded one of the first chunk.
+	membership []byte
+}
+
+// next returns the next n bytes of the frame, and false when it or the stream
+// ends before.
+func (w *fuzzWalk) next(n int) ([]byte, bool) {
+	if n > len(w.frame) {
+		return nil, false
+	}
+	b := w.frame[:n]
+	w.frame, w.left = w.frame[n:], w.left-n
+	return b, true
+}
+
+// count reads a length, or the count of entries of size bytes, and returns how
+// many bytes it stands for when the frame can hold them.
+func (w *fuzzWalk) count(size int) (int, bool) {
+	b, ok := w.next(4)
+	if !ok {
+		return 0, false
+	}
+	n := int(binary.LittleEndian.Uint32(b)) * size
+	return n, n <= w.left
+}
+
+// keep takes the memory for n bytes of the frame.
+func (w *fuzzWalk) keep(n int) bool {
+	if n > w.room {
+		return false
+	}
+	w.room -= n
+	w.kept += allocatedFor(n)
+	return true
+}
+
+// field reads a length and the field after it, and takes memory for it when it
+// is kept.
+func (w *fuzzWalk) field(kept bool) bool {
+	n, ok := w.count(1)
+	if !ok || kept && !w.keep(n) {
+		return false
+	}
+	_, ok = w.next(n)
+	return ok
+}
+
+// chunk walks one chunk and reports whether the next one may follow.
+func (w *fuzzWalk) chunk() bool {
+	if _, ok := w.next(9 * 8); !ok {
+		return false
+	}
+	path := w.frame
+	if !w.field(false) {
+		return false
+	}
+	path = path[4 : len(path)-len(w.frame)]
+	numbers, ok := w.next(3 * 8)
+	if !ok {
+		return false
+	}
+	first := w.membership == nil || binary.LittleEndian.Uint64(numbers) == 0
+	if first && !w.keep(len(path)) {
+		return false
+	}
+	if binary.LittleEndian.Uint64(numbers[16:]) != 0 {
+		if !w.field(first) {
+			return false
+		}
+		if _, ok := w.next(2 * 8); !ok || !w.field(first) {
+			return false
+		}
+	}
+	if w.membership == nil {
+		start := w.frame
+		if !w.decoded() {
+			return false
+		}
+		w.membership = start[:len(start)-len(w.frame)]
+	} else if again, ok := w.next(len(w.membership)); !ok || !bytes.Equal(again, w.membership) {
+		return false
+	}
+	if _, ok := w.next(4 * 8); !ok {
+		return false
+	}
+	return w.field(true)
+}
+
+// decoded walks the membership that is decoded: numbers and six maps, of which
+// the fourth has numbers for values and the others strings.
+func (w *fuzzWalk) decoded() bool {
+	const maps = 6
+	const perEntry = (proto.SnapshotChunkReserveBytes - proto.SnapshotChunkWindowBytes) / (maps * proto.MaxMembershipEntries)
+	if _, ok := w.next((&proto.Membership{}).Size() - maps*4); !ok {
+		return false
+	}
+	for i := range maps {
+		size := 8 + 4
+		if i == 3 {
+			size = 8 + 8
+		}
+		n, ok := w.count(size)
+		if !ok || n > w.room || n/size > proto.MaxMembershipEntries {
+			return false
+		}
+		w.room -= n
+		w.kept += n / size * perEntry
+		for range n / size {
+			if i == 3 {
+				if _, ok := w.next(size); !ok {
+					return false
+				}
+				continue
+			}
+			if _, ok := w.next(8); !ok || !w.field(true) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // FuzzSnapshotChunkRoundTrip builds a chunk from fuzzed fields, frames it with

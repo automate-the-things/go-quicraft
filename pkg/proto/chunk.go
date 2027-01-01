@@ -15,7 +15,10 @@
 package proto
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"errors"
+	"hash"
+	"io"
 	"math"
 )
 
@@ -77,7 +80,7 @@ type SnapshotChunk struct {
 	// source buffer (zero-copy), like Entry.Cmd. The caller must copy if
 	// the data needs to outlive the buffer. On the receive path the data of
 	// each chunk is read into memory of its own, which is not pooled; see
-	// SnapshotChunkFront.
+	// SnapshotChunkReader.
 	Data []byte
 }
 
@@ -307,303 +310,481 @@ func (sc *SnapshotChunk) Reset() {
 	sc.Data = nil
 }
 
-// SnapshotChunkFront finds the part of an encoded chunk that stands before its
-// data while that part arrives, so that a reader of a stream can read the data
-// straight into memory of its own. The zero value is ready for one chunk.
-//
-// Scan takes the bytes held so far and says how many more to read. It checks
-// every length, count and version as UnmarshalFromWindow does and allocates
-// nothing. When it returns 0 the other methods may be used.
-//
-// The metadata of a chunk is its path, its file record and its membership:
-// the fields that repeat in the chunks of one file. Equal metadata has equal
-// bytes, because the maps of a membership are written in order.
-type SnapshotChunkFront struct {
-	step frontStep
-	// pos is the next byte to read. need is how many bytes from there the step
-	// takes, and after is how many more the front has at the least.
-	pos, need, after int
+// SnapshotChunkWindowBytes is the size of the window a SnapshotChunkReader
+// reads through what stands before the data of a chunk, however long that is.
+const SnapshotChunkWindowBytes = 64 << 10
 
-	// left is the number of entries still to read of the map in hand.
-	left, maps int
-	entries    int
-
-	chunkSize uint64
-	dataLen   int
-	// The metadata is [snapshotChunkPathOffset:pathEnd] and
-	// [pathEnd+snapshotChunkFileIDBytes:metadataEnd].
-	pathEnd, metadataEnd int
-}
-
-// frontStep names what SnapshotChunkFront reads next.
-type frontStep uint8
+// SnapshotChunkReserveBytes is the most memory a SnapshotChunkReader takes
+// beyond what it asks its reserve function for: the window, and what the six
+// maps of a decoded membership take on top of their encoded length. An entry of
+// a map takes mapAllocBytesPerEntry, and its string at most 16 bytes more than
+// its length. It follows from the limits of the format, so no membership a
+// chunk may carry takes more.
+const SnapshotChunkReserveBytes = SnapshotChunkWindowBytes +
+	membershipMaps*MaxMembershipEntries*(mapAllocBytesPerEntry+16)
 
 const (
-	frontStart frontStep = iota
-	frontPathLen
-	frontPath
-	frontFilePathLen
-	frontFilePath
-	frontFileMetadata
-	frontMembershipVersion
-	frontMembershipFixed
-	frontMapCount
-	frontMapSize
-	frontMapEntry
-	frontMapValue
-	frontTail
-	frontDataLen
-	frontDone
-)
+	membershipMaps = 6
 
-const (
-	// snapshotChunkPathOffset is where the path starts, with its length: after
-	// the nine numbers ShardID to FileSize.
-	snapshotChunkPathOffset = 9 * 8
-	// snapshotChunkFileIDBytes is FileChunkID and FileChunkCount.
-	snapshotChunkFileIDBytes = 2 * 8
+	// snapshotChunkNumberBytes is the nine numbers ShardID to FileSize.
+	snapshotChunkNumberBytes = 9 * 8
+	// snapshotChunkFileIDBytes is FileChunkID, FileChunkCount and HasFileInfo.
+	snapshotChunkFileIDBytes = 3 * 8
+	// snapshotFileFixedBytes is a file record without its path and metadata.
+	snapshotFileFixedBytes = 4 + 2*8 + 4
 	// snapshotChunkTailBytes is OnDiskIndex, DeploymentID, BinVer and Epoch.
 	snapshotChunkTailBytes = 4 * 8
 
-	membershipMaps    = 6
-	membershipBoolMap = 3 // Removed is the fourth map
-
-	// The least a front has from its tail, and from its membership, to its end.
-	frontTailMin       = snapshotChunkTailBytes + 4
-	frontMembershipMin = membershipFixedSize + membershipMaps*4 + frontTailMin
-
-	// frontEntryBytes is more than an entry of a membership map takes decoded,
-	// apart from its value.
-	frontEntryBytes = 128
-	// frontFixedBytes is what the maps take whatever they hold: the smallest
-	// has room for eight entries.
-	frontFixedBytes = 1024
+	// snapshotChunkFixedBytes is what every chunk has: all its fields without a
+	// path, a file record, a member or data.
+	snapshotChunkFixedBytes = snapshotChunkNumberBytes + 4 + snapshotChunkFileIDBytes +
+		membershipFixedSize + membershipMaps*4 + snapshotChunkTailBytes + 4
 )
 
-// Scan reads on in buf, which holds the chunk from its first byte, and returns
-// how many more bytes to read before the next call, or 0 when buf holds the
-// whole front. It never asks for a byte of the data.
-func (f *SnapshotChunkFront) Scan(buf []byte, w WireWindow) (more int, err error) {
-	for f.step != frontDone {
-		if short := f.pos + f.need - len(buf); short > 0 {
-			return short + f.after, nil
-		}
-		if err := f.advance(buf[f.pos:], w); err != nil {
-			return 0, err
-		}
+// ErrSnapshotMembershipChanged is returned for a chunk whose membership is not
+// the one the first chunk of its snapshot has.
+var ErrSnapshotMembershipChanged = errors.New("proto: the chunks of a snapshot have different memberships")
+
+// SnapshotChunkReadError is a failure of the stream a SnapshotChunkReader reads
+// from. Every other error of the reader is about what the stream holds, or is
+// the one its reserve function gave.
+type SnapshotChunkReadError struct{ Err error }
+
+// Error returns the message of the stream's error.
+func (e *SnapshotChunkReadError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the stream's error.
+func (e *SnapshotChunkReadError) Unwrap() error { return e.Err }
+
+// SnapshotChunkReader reads the chunks of one snapshot from a stream without
+// holding a whole chunk in encoded form. The data of a chunk is read into
+// memory of its own, and everything before it through a window of
+// SnapshotChunkWindowBytes, which every chunk uses again.
+//
+// What the chunks repeat is kept once. The membership is decoded from the
+// first chunk; the encoded bytes of every further one are hashed, and the chunk
+// is refused when the hash is another. Equal memberships have equal bytes,
+// because their maps are written in order. The path and the file record are
+// kept as the first chunk of each file has them, and its further chunks get
+// the same.
+//
+// A length or a count is checked against what is left of the chunk's frame, and
+// given to reserve, before memory is taken for it. What the reader gives to
+// reserve for a chunk is never more than the length of the chunk without
+// snapshotChunkFixedBytes.
+type SnapshotChunkReader struct {
+	r       io.Reader
+	wire    WireWindow
+	reserve func(n int64) error
+
+	// window[start:end] is read from the stream and not used yet, and left is
+	// how much of the frame is still in the stream.
+	window     []byte
+	start, end int
+	left       int
+	// front is the least that stands before the data from start on. No more is
+	// read ahead, so no byte of the data gets into the window.
+	front int
+
+	// sum hashes what is taken from the window while hashing is set. digest is
+	// the hash of the first membership, and membershipLen its encoded length,
+	// which is 0 until it is decoded.
+	sum           hash.Hash
+	hashing       bool
+	digest        [sha256.Size]byte
+	scratch       [sha256.Size]byte
+	membershipLen int
+	membership    Membership
+
+	// file is set once path, hasInfo and info are those of a file.
+	file    bool
+	path    string
+	hasInfo bool
+	info    SnapshotFile
+}
+
+// NewSnapshotChunkReader returns a reader of the chunks of one snapshot in r
+// whose versions w accepts. It calls reserve with the size of what it is about
+// to keep, and ends the read with the error reserve returns.
+func NewSnapshotChunkReader(r io.Reader, w WireWindow, reserve func(n int64) error) *SnapshotChunkReader {
+	return &SnapshotChunkReader{
+		r: r, wire: w, reserve: reserve,
+		window: make([]byte, SnapshotChunkWindowBytes),
+		sum:    sha256.New(),
 	}
-	return 0, nil
 }
 
-// next ends a step that read n bytes. The step that follows takes need bytes
-// and at least after bytes stand behind them.
-func (f *SnapshotChunkFront) next(step frontStep, n, need, after int) {
-	f.step, f.pos, f.need, f.after = step, f.pos+n, need, after
-}
-
-// advance makes one step. b starts at pos and holds the bytes the step needs.
-func (f *SnapshotChunkFront) advance(b []byte, w WireWindow) error {
-	switch f.step {
-	case frontStart:
-		f.next(frontPathLen, 0, snapshotChunkPathOffset+4, snapshotChunkFileIDBytes+8+frontMembershipMin)
-	case frontPathLen:
-		f.chunkSize = getUint64(b[56:])
-		n, err := fieldLen(b[snapshotChunkPathOffset:], MaxFilepathLen, ErrFilepathTooLong)
-		if err != nil {
-			return err
-		}
-		f.pathEnd = snapshotChunkPathOffset + 4 + n
-		f.next(frontPath, snapshotChunkPathOffset+4, n+snapshotChunkFileIDBytes+8, frontMembershipMin)
-	case frontPath:
-		if getBool(b[f.need-8:]) {
-			f.next(frontFilePathLen, f.need, 4, 2*8+4+frontMembershipMin)
-		} else {
-			f.next(frontMembershipVersion, f.need, 1, frontMembershipMin-1)
-		}
-	case frontFilePathLen:
-		n, err := fieldLen(b, MaxFilepathLen, ErrFilepathTooLong)
-		if err != nil {
-			return err
-		}
-		f.next(frontFilePath, 4, n+2*8+4, frontMembershipMin)
-	case frontFilePath:
-		n, err := fieldLen(b[f.need-4:], MaxMetadataLen, ErrMetadataTooLong)
-		if err != nil {
-			return err
-		}
-		f.next(frontFileMetadata, f.need, n, frontMembershipMin)
-	case frontFileMetadata:
-		f.next(frontMembershipVersion, f.need, 1, frontMembershipMin-1)
-	case frontTail:
-		if !w.Accepts(getUint64(b[16:])) {
-			return ErrUnsupportedVersion
-		}
-		f.next(frontDataLen, snapshotChunkTailBytes, 4, 0)
-	case frontDataLen:
-		n, err := fieldLen(b, MaxSnapshotChunkDataLen, ErrChunkDataTooLong)
-		if err != nil {
-			return err
-		}
-		if f.chunkSize != 0 && f.chunkSize != uint64(n) {
-			return ErrChunkSizeMismatch
-		}
-		f.dataLen = n
-		f.next(frontDone, 4, 0, 0)
+// ReadChunk reads the next chunk from its frame of length bytes. It refuses
+// what UnmarshalFromWindow refuses, with the same error, and a membership other
+// than the first chunk's. trailer is what the frame has after the chunk, or nil
+// when that is longer than the window; it is good until the next call. After an
+// error the reader cannot be used again.
+func (d *SnapshotChunkReader) ReadChunk(length int) (chunk SnapshotChunk, trailer []byte, err error) {
+	d.start, d.end, d.left = 0, 0, length
+	d.front = snapshotChunkFixedBytes
+	if err := d.readFields(&chunk); err != nil {
+		return SnapshotChunk{}, nil, err
+	}
+	switch rest := d.remaining(); {
+	case rest == 0:
+	case rest <= len(d.window):
+		trailer, err = d.take(rest)
 	default:
-		return f.advanceMembership(b)
+		err = d.skip(rest)
 	}
-	return nil
-}
-
-// advanceMembership makes the steps of advance that read the membership.
-func (f *SnapshotChunkFront) advanceMembership(b []byte) error {
-	// behind is what the front has at the least after the map in hand.
-	behind := (membershipMaps-1-f.maps)*4 + frontTailMin
-	switch f.step {
-	case frontMembershipVersion:
-		if !acceptsMembershipFormatVersion(b[0]) {
-			return &UnsupportedMembershipVersionError{Found: b[0]}
-		}
-		f.next(frontMembershipFixed, 0, membershipFixedSize, frontMembershipMin-membershipFixedSize)
-	case frontMembershipFixed:
-		f.next(frontMapCount, membershipFixedSize, 4, behind)
-	case frontMapCount:
-		n := getUint32(b)
-		if n > MaxMembershipEntries {
-			return ErrTooManyMembershipEntries
-		}
-		f.left = int(n)
-		f.entries += f.left
-		if f.maps == membershipBoolMap {
-			f.next(frontMapSize, 4, f.left*boolMapEntryBytes, behind)
-		} else {
-			f.next(frontMapSize, 4, f.left*mapEntryMinBytes, behind)
-		}
-	case frontMapSize:
-		switch {
-		case f.maps == membershipBoolMap:
-			f.mapDone(f.need)
-		case f.left == 0:
-			f.mapDone(0)
-		default:
-			f.next(frontMapEntry, 0, mapEntryMinBytes, (f.left-1)*mapEntryMinBytes+behind)
-		}
-	case frontMapEntry:
-		n, err := fieldLen(b[8:], MaxAddressLength, ErrAddressTooLong)
-		if err != nil {
-			return err
-		}
-		f.next(frontMapValue, mapEntryMinBytes, n, (f.left-1)*mapEntryMinBytes+behind)
-	case frontMapValue:
-		f.left--
-		if f.left == 0 {
-			f.mapDone(f.need)
-		} else {
-			f.next(frontMapEntry, f.need, mapEntryMinBytes, (f.left-1)*mapEntryMinBytes+behind)
-		}
+	if err != nil {
+		return SnapshotChunk{}, nil, err
 	}
-	return nil
+	return chunk, trailer, nil
 }
 
-// mapDone ends the map in hand, whose last n bytes the step read.
-func (f *SnapshotChunkFront) mapDone(n int) {
-	f.maps++
-	if f.maps < membershipMaps {
-		f.next(frontMapCount, n, 4, (membershipMaps-1-f.maps)*4+frontTailMin)
-		return
+// readFields reads the fields of a chunk in their order.
+func (d *SnapshotChunkReader) readFields(sc *SnapshotChunk) error {
+	if err := d.readNumbers(sc); err != nil {
+		return err
 	}
-	f.metadataEnd = f.pos + n
-	f.next(frontTail, n, snapshotChunkTailBytes, 4)
-}
-
-// fieldLen reads the length of a field. It refuses what getBytes and getString
-// refuse, before the field is there.
-func fieldLen(b []byte, limit uint32, errOverLimit error) (int, error) {
-	n := getUint32(b)
-	if n > math.MaxInt32 {
-		return 0, ErrBufferTooSmall
+	if err := d.readFile(sc); err != nil {
+		return err
 	}
-	if n > limit {
-		return 0, errOverLimit
+	if err := d.readMembership(sc); err != nil {
+		return err
 	}
-	return int(n), nil
+	if err := d.readTail(sc); err != nil {
+		return err
+	}
+	return d.readData(sc)
 }
 
-// Len returns the size of the front: the data follows it.
-func (f *SnapshotChunkFront) Len() int { return f.pos }
-
-// DataLen returns the length of the data.
-func (f *SnapshotChunkFront) DataLen() int { return f.dataLen }
-
-// MetadataLen returns how many bytes AppendMetadata appends.
-func (f *SnapshotChunkFront) MetadataLen() int {
-	return f.metadataEnd - snapshotChunkFileIDBytes - snapshotChunkPathOffset
-}
-
-// DecodedSize returns what UnmarshalFrontMetadata can take at the most: the
-// encoded length and a fixed size for each entry the maps declare.
-func (f *SnapshotChunkFront) DecodedSize() int {
-	return f.MetadataLen() + f.entries*frontEntryBytes + frontFixedBytes
-}
-
-// AppendMetadata appends the encoded metadata in buf to dst.
-func (f *SnapshotChunkFront) AppendMetadata(dst, buf []byte) []byte {
-	dst = append(dst, buf[snapshotChunkPathOffset:f.pathEnd]...)
-	return append(dst, buf[f.pathEnd+snapshotChunkFileIDBytes:f.metadataEnd]...)
-}
-
-// MetadataEqual reports whether the metadata in buf is what AppendMetadata
-// gave for another chunk.
-func (f *SnapshotChunkFront) MetadataEqual(buf, metadata []byte) bool {
-	path := f.pathEnd - snapshotChunkPathOffset
-	return len(metadata) == f.MetadataLen() &&
-		bytes.Equal(metadata[:path], buf[snapshotChunkPathOffset:f.pathEnd]) &&
-		bytes.Equal(metadata[path:], buf[f.pathEnd+snapshotChunkFileIDBytes:f.metadataEnd])
-}
-
-// UnmarshalFront sets the numbers of the chunk from buf, whose front f has
-// read. It leaves the metadata and the data as they are.
-func (sc *SnapshotChunk) UnmarshalFront(buf []byte, f *SnapshotChunkFront) {
-	sc.ShardID = getUint64(buf[0:])
-	sc.ReplicaID = getUint64(buf[8:])
-	sc.From = getUint64(buf[16:])
-	sc.Index = getUint64(buf[24:])
-	sc.Term = getUint64(buf[32:])
-	sc.ChunkID = getUint64(buf[40:])
-	sc.ChunkCount = getUint64(buf[48:])
-	sc.ChunkSize = getUint64(buf[56:])
-	sc.FileSize = getUint64(buf[64:])
-	sc.FileChunkID = getUint64(buf[f.pathEnd:])
-	sc.FileChunkCount = getUint64(buf[f.pathEnd+8:])
-	sc.OnDiskIndex = getUint64(buf[f.metadataEnd:])
-	sc.DeploymentID = getUint64(buf[f.metadataEnd+8:])
-	sc.BinVer = getUint64(buf[f.metadataEnd+16:])
-	sc.Epoch = getUint64(buf[f.metadataEnd+24:])
-}
-
-// UnmarshalFrontMetadata sets the path, the file record and the membership of
-// the chunk from buf, whose front f has read. What it sets is a copy: buf can
-// be used again.
-func (sc *SnapshotChunk) UnmarshalFrontMetadata(buf []byte, f *SnapshotChunkFront) error {
-	path, _, err := getString(buf[snapshotChunkPathOffset:f.pathEnd], MaxFilepathLen, ErrFilepathTooLong)
+// readNumbers reads ShardID to FileSize.
+func (d *SnapshotChunkReader) readNumbers(sc *SnapshotChunk) error {
+	b, err := d.take(snapshotChunkNumberBytes)
 	if err != nil {
 		return err
 	}
-	offset := f.pathEnd + snapshotChunkFileIDBytes
-	hasFileInfo := getBool(buf[offset:])
-	offset += 8
-	var file SnapshotFile
-	if hasFileInfo {
-		n, err := file.UnmarshalFrom(buf[offset:f.metadataEnd])
-		if err != nil {
-			return err
-		}
-		file.Metadata = bytes.Clone(file.Metadata)
-		offset += n
+	for i, field := range []*uint64{
+		&sc.ShardID, &sc.ReplicaID, &sc.From, &sc.Index, &sc.Term,
+		&sc.ChunkID, &sc.ChunkCount, &sc.ChunkSize, &sc.FileSize,
+	} {
+		*field = getUint64(b[8*i:])
 	}
-	if _, err := sc.Membership.UnmarshalFrom(buf[offset:f.metadataEnd]); err != nil {
+	return nil
+}
+
+// readFile reads Filepath to FileInfo.
+func (d *SnapshotChunkReader) readFile(sc *SnapshotChunk) error {
+	n, err := d.fieldLen(MaxFilepathLen, ErrFilepathTooLong)
+	if err != nil {
 		return err
 	}
-	sc.Filepath, sc.HasFileInfo, sc.FileInfo = path, hasFileInfo, file
+	b, err := d.take(n + snapshotChunkFileIDBytes)
+	if err != nil {
+		return err
+	}
+	sc.FileChunkID = getUint64(b[n:])
+	sc.FileChunkCount = getUint64(b[n+8:])
+	hasInfo := getBool(b[n+16:])
+	first := !d.file || sc.FileChunkID == 0
+	if first {
+		if err := d.reserve(int64(n)); err != nil {
+			return err
+		}
+		d.file, d.path, d.hasInfo, d.info = true, string(b[:n]), hasInfo, SnapshotFile{}
+	}
+	if hasInfo {
+		if err := d.readFileInfo(first); err != nil {
+			return err
+		}
+	}
+	sc.Filepath, sc.HasFileInfo, sc.FileInfo = d.path, d.hasInfo, d.info
 	return nil
+}
+
+// readFileInfo reads a file record, and keeps it when it is the first one of
+// its file.
+func (d *SnapshotChunkReader) readFileInfo(keep bool) error {
+	d.front += snapshotFileFixedBytes
+	n, err := d.fieldLen(MaxFilepathLen, ErrFilepathTooLong)
+	if err != nil {
+		return err
+	}
+	b, err := d.take(n + 2*8)
+	if err != nil {
+		return err
+	}
+	if keep {
+		if err := d.reserve(int64(snapshotFileFixedBytes + n)); err != nil {
+			return err
+		}
+		d.info.Filepath = string(b[:n])
+		d.info.FileSize = getUint64(b[n:])
+		d.info.FileID = getUint64(b[n+8:])
+	}
+	if n, err = d.fieldLen(MaxMetadataLen, ErrMetadataTooLong); err != nil {
+		return err
+	}
+	if !keep {
+		return d.skip(n)
+	}
+	d.info.Metadata, err = d.readBytes(n)
+	return err
+}
+
+// readMembership decodes the membership of the first chunk, and checks that a
+// further chunk has the same.
+func (d *SnapshotChunkReader) readMembership(sc *SnapshotChunk) error {
+	d.sum.Reset()
+	d.hashing = true
+	defer func() { d.hashing = false }()
+
+	if d.membershipLen == 0 {
+		before := d.remaining()
+		if err := d.decodeMembership(); err != nil {
+			return err
+		}
+		d.membershipLen = before - d.remaining()
+		d.sum.Sum(d.digest[:0])
+	} else {
+		if d.membershipLen > d.remaining() {
+			return ErrSnapshotMembershipChanged
+		}
+		d.front += d.membershipLen - membershipFixedSize - membershipMaps*4
+		if err := d.skip(d.membershipLen); err != nil {
+			return err
+		}
+		if d.sum.Sum(d.scratch[:0]); d.scratch != d.digest {
+			return ErrSnapshotMembershipChanged
+		}
+	}
+	sc.Membership = d.membership
+	return nil
+}
+
+// decodeMembership decodes a membership as Membership.UnmarshalFrom does.
+func (d *SnapshotChunkReader) decodeMembership() error {
+	// The fields before the maps are decoded with maps that are empty.
+	var fixed [membershipFixedSize + membershipMaps*4]byte
+	version, err := d.take(1)
+	if err != nil {
+		return err
+	}
+	fixed[0] = version[0]
+	if !acceptsMembershipFormatVersion(fixed[0]) {
+		return &UnsupportedMembershipVersionError{Found: fixed[0]}
+	}
+	b, err := d.take(membershipFixedSize - 1)
+	if err != nil {
+		return err
+	}
+	copy(fixed[1:], b)
+	m := &d.membership
+	if _, err := m.UnmarshalFrom(fixed[:]); err != nil {
+		return err
+	}
+	for _, addresses := range []*map[uint64]string{&m.Addresses, &m.Observers, &m.Witnesses} {
+		if *addresses, err = readMap(d, mapEntryMinBytes, d.readAddress); err != nil {
+			return err
+		}
+	}
+	if m.Removed, err = readMap(d, boolMapEntryBytes, d.readBool); err != nil {
+		return err
+	}
+	for _, identities := range []*map[uint64]string{&m.Identities, &m.RemovedIdentities} {
+		if *identities, err = readMap(d, mapEntryMinBytes, d.readAddress); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readMap reads one map of a membership as getMap and getBoolMap do. value reads
+// what follows the key of an entry, and entryBytes is the least an entry has.
+func readMap[V any](d *SnapshotChunkReader, entryBytes int, value func() (V, error)) (map[uint64]V, error) {
+	b, err := d.take(4)
+	if err != nil {
+		return nil, err
+	}
+	count := getUint32(b)
+	if count > MaxMembershipEntries {
+		return nil, ErrTooManyMembershipEntries
+	}
+	least := int(count) * entryBytes
+	if least > d.remaining() {
+		return nil, ErrBufferTooSmall
+	}
+	if err := d.reserve(int64(least)); err != nil {
+		return nil, err
+	}
+	d.front += least
+	m := make(map[uint64]V, count)
+	for range count {
+		b, err := d.take(8)
+		if err != nil {
+			return nil, err
+		}
+		key := getUint64(b)
+		v, err := value()
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := m[key]; dup {
+			return nil, ErrDuplicateMapKey
+		}
+		m[key] = v
+	}
+	return m, nil
+}
+
+// readAddress reads the value of an entry of a map of addresses or identities.
+func (d *SnapshotChunkReader) readAddress() (string, error) {
+	n, err := d.fieldLen(MaxAddressLength, ErrAddressTooLong)
+	if err != nil {
+		return "", err
+	}
+	if err := d.reserve(int64(n)); err != nil {
+		return "", err
+	}
+	b, err := d.take(n)
+	return string(b), err
+}
+
+// readBool reads the value of an entry of Membership.Removed.
+func (d *SnapshotChunkReader) readBool() (bool, error) {
+	b, err := d.take(8)
+	return err == nil && getBool(b), err
+}
+
+// readTail reads OnDiskIndex to Epoch.
+func (d *SnapshotChunkReader) readTail(sc *SnapshotChunk) error {
+	b, err := d.take(snapshotChunkTailBytes)
+	if err != nil {
+		return err
+	}
+	sc.OnDiskIndex = getUint64(b)
+	sc.DeploymentID = getUint64(b[8:])
+	sc.BinVer = getUint64(b[16:])
+	sc.Epoch = getUint64(b[24:])
+	if !d.wire.Accepts(sc.BinVer) {
+		return ErrUnsupportedVersion
+	}
+	return nil
+}
+
+// readData reads Data into memory of its own.
+func (d *SnapshotChunkReader) readData(sc *SnapshotChunk) error {
+	n, err := d.dataLen()
+	if err != nil {
+		return err
+	}
+	if sc.ChunkSize != 0 && sc.ChunkSize != uint64(n) {
+		return ErrChunkSizeMismatch
+	}
+	sc.Data, err = d.readBytes(n)
+	return err
+}
+
+// dataLen reads the length of the data. The data is not part of what stands
+// before it, so it is not read ahead.
+func (d *SnapshotChunkReader) dataLen() (int, error) {
+	n, err := d.fieldLen(MaxSnapshotChunkDataLen, ErrChunkDataTooLong)
+	d.front = 0
+	return n, err
+}
+
+// remaining returns how much of the frame is not used yet.
+func (d *SnapshotChunkReader) remaining() int { return d.end - d.start + d.left }
+
+// fieldLen reads the length of a field. It refuses what getBytes and getString
+// refuse, before the field itself is read.
+func (d *SnapshotChunkReader) fieldLen(limit uint32, errOverLimit error) (int, error) {
+	b, err := d.take(4)
+	if err != nil {
+		return 0, err
+	}
+	n := getUint32(b)
+	switch {
+	case n > math.MaxInt32:
+		return 0, ErrBufferTooSmall
+	case n > limit:
+		return 0, errOverLimit
+	case int(n) > d.remaining():
+		return 0, ErrBufferTooSmall
+	}
+	d.front += int(n)
+	return int(n), nil
+}
+
+// take returns the next n bytes of the frame, which may not be more than the
+// window holds. They are good until the next call.
+func (d *SnapshotChunkReader) take(n int) ([]byte, error) {
+	if err := d.fill(n); err != nil {
+		return nil, err
+	}
+	b := d.window[d.start : d.start+n]
+	d.start += n
+	d.front = max(d.front-n, 0)
+	if d.hashing {
+		d.sum.Write(b)
+	}
+	return b, nil
+}
+
+// fill reads until the window holds the next n bytes of the frame, and with
+// them as much of what stands before the data as is there.
+func (d *SnapshotChunkReader) fill(n int) error {
+	held := d.end - d.start
+	if n <= held {
+		return nil
+	}
+	if n > held+d.left {
+		return ErrBufferTooSmall
+	}
+	want := min(max(n, d.front), held+d.left, len(d.window))
+	if d.start+want > len(d.window) {
+		copy(d.window, d.window[d.start:d.end])
+		d.start, d.end = 0, held
+	}
+	got, err := io.ReadAtLeast(d.r, d.window[d.end:d.start+want], n-held)
+	d.end += got
+	d.left -= got
+	if err != nil {
+		return &SnapshotChunkReadError{err}
+	}
+	return nil
+}
+
+// skip passes the next n bytes of the frame, which may be more than the window
+// holds.
+func (d *SnapshotChunkReader) skip(n int) error {
+	for n > 0 {
+		piece := min(n, len(d.window))
+		if held := d.end - d.start; held > 0 {
+			piece = min(piece, held)
+		}
+		if _, err := d.take(piece); err != nil {
+			return err
+		}
+		n -= piece
+	}
+	return nil
+}
+
+// readBytes reads the next n bytes of the frame into memory of their own, and
+// what the window does not hold yet straight from the stream.
+func (d *SnapshotChunkReader) readBytes(n int) ([]byte, error) {
+	if n == 0 {
+		return nil, nil
+	}
+	if err := d.reserve(int64(n)); err != nil {
+		return nil, err
+	}
+	p := make([]byte, n)
+	held := copy(p, d.window[d.start:d.end])
+	d.start += held
+	d.front = max(d.front-n, 0)
+	got, err := io.ReadFull(d.r, p[held:])
+	d.left -= got
+	if err != nil {
+		return nil, &SnapshotChunkReadError{err}
+	}
+	return p, nil
 }
