@@ -769,12 +769,18 @@ func (e *FrameDrainError) Unwrap() error {
 
 // SnapshotMemoryBudgetExceededError is returned when the memory charged for a
 // single snapshot receive exceeds the configured memory budget, or its next
-// chunk does not fit in what remains of the host-global or the per-peer budget.
+// chunk does not fit in what remains of the host-global or the per-peer budget,
+// or of the allowance beside it for the records of the chunks and for the frame
+// buffers (see reserveAllowance).
 // This prevents a malicious or misconfigured peer from causing unbounded
 // memory growth on the receiver.
 type SnapshotMemoryBudgetExceededError struct {
-	Accumulated int64 // bytes charged to this receive, the refused chunk included
-	Budget      int64 // the budget that refused: host-global or per-peer
+	// Accumulated is what this receive would hold, the refused chunk included,
+	// of the budget or of the part of the allowance that refused it.
+	Accumulated int64
+	// Budget is the limit that refused, host-global or per-peer: the budget, or
+	// the part of the allowance.
+	Budget int64
 }
 
 // Error returns a human-readable description of the budget violation.
@@ -793,12 +799,14 @@ func (e *SnapshotMemoryBudgetExceededError) Is(target error) bool {
 // Sentinels for inbound snapshot liveness and admission failures.
 var (
 	// ErrSnapshotTransferTimeout is returned when a single inbound snapshot
-	// transfer exceeds the budget derived from its declared chunk count, which
-	// is at most maxSnapshotTransferDuration.
+	// transfer exceeds the limit derived from its declared chunk count (see
+	// transferLimit): at most maxSnapshotTransferDuration, or a fixed time for
+	// each declared chunk when that is longer.
 	ErrSnapshotTransferTimeout = errors.New("transport: snapshot transfer exceeded maximum duration")
 
 	// ErrSnapshotProgressStalled is returned when an inbound snapshot
-	// transfer falls below the minimum sustained throughput. Without it the
+	// transfer falls below the minimum throughput over the last
+	// snapshotProgressWindow. Without it the
 	// per-frame read deadline is reset every iteration, so a peer trickling
 	// bytes can hold a concurrency slot indefinitely.
 	ErrSnapshotProgressStalled = errors.New("transport: snapshot transfer below minimum throughput")
@@ -819,7 +827,7 @@ var (
 )
 
 // SnapshotTransferTimeoutError reports an inbound snapshot transfer aborted
-// for exceeding the whole-transfer duration ceiling.
+// for exceeding the time its declared chunk count allows it, Limit here.
 type SnapshotTransferTimeoutError struct {
 	Elapsed       time.Duration
 	Limit         time.Duration
@@ -839,7 +847,9 @@ func (e *SnapshotTransferTimeoutError) Is(target error) bool {
 }
 
 // SnapshotProgressStalledError reports an inbound snapshot transfer aborted
-// for sustaining less than the minimum average throughput.
+// for moving less than MinBytesPerSec on average over the last
+// snapshotProgressWindow. Elapsed is the length of that window, and
+// ReceivedBytes what arrived in it, not in the whole transfer.
 type SnapshotProgressStalledError struct {
 	Elapsed        time.Duration
 	ReceivedBytes  int64

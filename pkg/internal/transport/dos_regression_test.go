@@ -204,11 +204,12 @@ func TestSnapshotFairnessKey_IndependentOfPeerAddress(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestTransferBudget_DerivedFromDeclaredWork pins the replacement for the flat
-// one-hour transfer ceiling. Combined with the 1 KB/s throughput floor, the
-// flat hour let a single slot be held for barely 3.6 MB of work regardless of
-// what the sender claimed it was sending. The budget now scales with the
-// declared chunk count and the receiver's configured rate, and is clamped at
-// both ends.
+// one-hour transfer ceiling. Combined with the 4 KB/s throughput floor, a flat
+// hour lets a single slot be held for about 14 MB of work regardless of what
+// the sender claims it is sending. The budget scales with the declared chunk
+// count and the receiver's configured rate, and is clamped at both ends.
+// transferLimit, which ends the transfer, is longer than this budget when the
+// declared chunks need more time at a paced sender.
 func TestTransferBudget_DerivedFromDeclaredWork(t *testing.T) {
 	const ratePerSec = 256 * 1024 * 1024
 	sr := newSnapshotReceiver(4, 1<<30, ratePerSec, 0, newTestHandler())
