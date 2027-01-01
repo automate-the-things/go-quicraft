@@ -287,15 +287,18 @@ nothing.
 
 ### `StateMAC`: authenticating the metadata
 
-HMAC-SHA256 over a canonical, length-prefixed encoding, keyed by
-`HKDF-SHA256(rootKey, info="quicraft/barrier/state-mac/v1")`. Every
-variable-length field carries a fixed 8-byte big-endian length prefix, so no
-field's contents can imitate another's boundary.
+HMAC-SHA-256 over a canonical, length-prefixed encoding, keyed by
+`HKDF-SHA-256(rootKey, info="quicraft/barrier/state-mac/v3/HMAC-SHA-256")`.
+`Parameters.StateMAC` names both algorithms, and the info string ends in the name
+of the MAC. A blob without `Parameters` has the same two algorithms and the info
+string `quicraft/barrier/state-mac/v1`. Every variable-length field carries a
+fixed 8-byte big-endian length prefix, so no field's contents can imitate
+another's boundary.
 
 Covered: `Strategy`, `Version`, the barrier's `BarrierConfig.DeploymentID`
 (not a blob field), `Epoch`, `LoadGeneration`, `Salt`, `KnownEpochs`,
 `HKDFVersion`, `Algorithm`, `Ciphertext`, `Metadata`, `Nonce`,
-`HardwarePayload`. `Ciphertext` is included even though it
+`HardwarePayload` and, in an `HKDFV3` blob, `Parameters`. `Ciphertext` is included even though it
 authenticates itself, so genuine metadata from one blob cannot be paired with a
 genuine ciphertext from another.
 

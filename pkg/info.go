@@ -208,9 +208,9 @@ type ShardInfo struct {
 	Replicas []ReplicaProgress `json:"replicas,omitempty"`
 }
 
-// ReplicaRole is a remote member's role in a shard, as reported in
-// ReplicaProgress.Role. The set is closed: ReplicaRoleVoter,
-// ReplicaRoleObserver and ReplicaRoleWitness are the only values.
+// ReplicaRole is a member's role in a shard. ReplicaProgress.Role is
+// ReplicaRoleVoter, ReplicaRoleObserver or ReplicaRoleWitness and no other
+// value; ForwardedEntry.Role can also be ReplicaRoleUnknown.
 type ReplicaRole string
 
 const (
@@ -221,6 +221,9 @@ const (
 	ReplicaRoleObserver ReplicaRole = "observer"
 	// ReplicaRoleWitness is a voting member that carries no payload.
 	ReplicaRoleWitness ReplicaRole = "witness"
+	// ReplicaRoleUnknown is the role of a member that the configuration this
+	// replica has does not name yet.
+	ReplicaRoleUnknown ReplicaRole = "unknown"
 )
 
 // ReplicaProgress is one remote member's replication position from the

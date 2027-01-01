@@ -1,0 +1,174 @@
+// Copyright 2026 Jeremy Hahn
+// SPDX-License-Identifier: Apache-2.0
+
+package quicraft
+
+import (
+	"crypto/x509"
+	"errors"
+	"fmt"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
+
+// MemberAdmission holds an embedder's checks of what the authenticated members
+// of a shard send this host. See WithMemberAdmission. A nil check admits
+// everything it would be asked about.
+type MemberAdmission struct {
+	// Entry is asked about each entry another member forwards to this host,
+	// before any replica of this host takes it. A non-nil error, or a panic,
+	// refuses that entry alone: it is taken out of its message and the others
+	// go on in their order. The member that proposed a refused entry is not
+	// told; its proposal ends at its own deadline.
+	//
+	// It is asked on every replica, not only on the leader, because a follower
+	// passes a proposal on under its own replica ID: only the first host that
+	// receives an entry knows which member proposed it. It is never asked
+	// about this host's own proposals.
+	//
+	// It runs on the receive path and is called from several goroutines at
+	// once. It must answer from memory, must not wait, and must not call this
+	// Host.
+	Entry func(ForwardedEntry) error
+}
+
+// ForwardedEntry is an entry another member sent this host to have it appended
+// to a shard's log.
+type ForwardedEntry struct {
+	// ShardID is the shard the entry is for.
+	ShardID uint64
+
+	// ReplicaID is the member that sent the entry. The host has checked it
+	// against the node identity of the connection.
+	ReplicaID uint64
+
+	// Role is the sender's role in the configuration this replica has. A
+	// replica that lags can have an older role than the leader has, and
+	// ReplicaRoleUnknown for a member it does not know yet.
+	Role ReplicaRole
+
+	// Peer is the leaf certificate the transport verified on the connection
+	// the entry came on. It is shared with the transport: read it only.
+	Peer *x509.Certificate
+
+	// Kind says what the entry does.
+	Kind EntryKind
+
+	// Command is the entry's command as it was proposed, never compressed. For
+	// EntryKindMembershipChange it is an encoded proto.ConfigChange; for
+	// EntryKindSession it is empty. It is valid during the call only and must
+	// not be changed.
+	Command []byte
+}
+
+// EntryKind says what a forwarded entry does. A later release may add a kind,
+// so a check refuses one it does not know.
+type EntryKind string
+
+const (
+	// EntryKindCommand is a command for the state machine, proposed with or
+	// without a client session.
+	EntryKindCommand EntryKind = "command"
+	// EntryKindSession registers or closes a client session.
+	EntryKindSession EntryKind = "session"
+	// EntryKindMembershipChange changes the shard's configuration.
+	EntryKindMembershipChange EntryKind = "membership_change"
+)
+
+// errForwardedEntryType refuses a forwarded entry of a type no member may
+// forward, which Raft refuses too.
+var errForwardedEntryType = errors.New("the entry's type is not one a member may forward")
+
+// forwardedEntryKind returns the kind of a forwarded entry, and false for an
+// entry of a type Raft does not take from a proposer: one that carries the
+// compression flag or another reserved bit, or a type only a replica writes.
+// The session requests are told apart as the apply path does it.
+func forwardedEntryKind(e *proto.Entry) (EntryKind, bool) {
+	switch e.Type {
+	case proto.EntryConfigChange:
+		return EntryKindMembershipChange, true
+	case proto.EntryNormal, proto.EntryEncodedEntry:
+		if e.IsNewSessionRequest() || e.IsEndOfSessionRequest() {
+			return EntryKindSession, true
+		}
+		return EntryKindCommand, true
+	default:
+		return "", false
+	}
+}
+
+// forwarderRole returns the role ms gives replicaID.
+func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
+	if _, ok := ms.Addresses[replicaID]; ok {
+		return ReplicaRoleVoter
+	}
+	if _, ok := ms.Observers[replicaID]; ok {
+		return ReplicaRoleObserver
+	}
+	if _, ok := ms.Witnesses[replicaID]; ok {
+		return ReplicaRoleWitness
+	}
+	return ReplicaRoleUnknown
+}
+
+// admitForwardedEntries asks the host's Entry check about each entry of msg, a
+// Propose message whose sender authorizeInbound has bound, and takes the
+// refused ones out. The received entries are not changed in place: the batch
+// they came in still owns them.
+//
+// A message left without an entry goes on: a leader that a proposal does not
+// wake from quiesce would leave the member that forwarded it to campaign.
+func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto.Message, peer *x509.Certificate) {
+	if len(msg.Entries) == 0 {
+		return
+	}
+	asked := ForwardedEntry{
+		ShardID:   msg.ShardID,
+		ReplicaID: msg.From,
+		Role:      forwarderRole(node.Peer().GetMembership(), msg.From),
+		Peer:      peer,
+	}
+	var kept []proto.Entry // set once an entry is refused
+	refused := false
+	for i := range msg.Entries {
+		err := h.askEntry(asked, &msg.Entries[i])
+		if err == nil {
+			if refused {
+				kept = append(kept, msg.Entries[i])
+			}
+			continue
+		}
+		if !refused {
+			refused = true
+			kept = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
+		}
+		h.warnDrop("rejected forwarded entry: "+unauthorizedDropDescriptions[dropRefusedEntry],
+			"shard", msg.ShardID,
+			"from", msg.From,
+			"role", asked.Role,
+			"reason", dropRefusedEntry,
+			"error", err,
+		)
+		h.countUnauthorizedDrop(msg.ShardID, msg.From, dropRefusedEntry)
+	}
+	if refused {
+		msg.Entries = kept
+	}
+}
+
+// askEntry asks the Entry check about e, for the sender asked names. A check
+// that panics refuses.
+func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err error) {
+	kind, ok := forwardedEntryKind(e)
+	if !ok {
+		return errForwardedEntryType
+	}
+	asked.Kind, asked.Command = kind, e.Cmd
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("the entry check panicked: %v", r)
+		}
+	}()
+	return h.admitEntry(asked)
+}

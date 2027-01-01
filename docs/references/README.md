@@ -155,6 +155,10 @@ and those of go-quicraft differ.
 - A client can reuse a whole hybrid share. A server can reuse only the ECDH part:
   the other part is an ML-KEM ciphertext for the client's key, which go-quicraft
   renews for each connection.
+- The production client dials the same address both times. The first connection
+  has ended before the second dial, which opens a connection of its own. While a
+  connection to an address is open, a dial to it returns that connection, and no
+  second handshake takes place.
 
 #### Packet limits
 
@@ -189,7 +193,8 @@ counts each Initial, Handshake and 0-RTT key on its own
 (`internal/handshake/aead.go`), and sets the limit of the 1-RTT count lower by
 four times 2^32 − 1, the limits of two Initial keys, the Handshake key and the
 0-RTT key (`internal/handshake/updatable_aead.go`). So the counts together do not
-pass the integrity limit before the connection closes, as the RFC requires.
+pass the integrity limit before the connection closes, as the RFC requires. This
+follows from the source alone: no test checks the count over a whole connection.
 
 #### Internationalized names
 

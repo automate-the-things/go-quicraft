@@ -1267,12 +1267,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 	// wherever committed membership records one) and the certificate's address
 	// coverage (the fallback binding, and what gates learning a return-path
 	// address). Both are read from the inbound connection, never from the batch.
-	peer := PeerAuth{
-		Identity: peerNodeIdentity(inboundConn),
-		AuthorizesAddress: func(address string) bool {
-			return t.inboundAuthorizedForCached(inboundConn, address)
-		},
-	}
+	peer := t.inboundPeerAuth(inboundConn)
 	handleErr := t.handler.HandleMessage(*batch, peer)
 	// Received-message metrics are recorded after the hand-off they
 	// describe: the MetricsCollector is user code, and one that panicked or
@@ -1377,12 +1372,7 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	// sender. A nil inboundConn yields an empty identity and "unauthorized"
 	// for every address (fail closed).
 	if qStream, ok := r.(*quic.Stream); ok {
-		peer := PeerAuth{
-			Identity: peerNodeIdentity(inboundConn),
-			AuthorizesAddress: func(address string) bool {
-				return t.inboundAuthorizedForCached(inboundConn, address)
-			},
-		}
+		peer := t.inboundPeerAuth(inboundConn)
 		t.snapshotRecv.receiveSnapshot(qStream, &hdr, snapshotFairnessKey(inboundConn), peer, t.stopC)
 	} else {
 		slog.Warn("snapshot header received on non-QUIC stream, snapshot dropped",
@@ -1467,14 +1457,33 @@ func snapshotFairnessKey(conn *quic.Conn) string {
 // mapping has to be established out of band, through the operator-supplied
 // identity on the config-change path. See Host.RequestAddNodeWithIdentity.
 func peerNodeIdentity(conn *quic.Conn) string {
+	return NodeIdentityFromCertificate(peerLeaf(conn))
+}
+
+// peerLeaf returns the leaf certificate the handshake of conn verified, or nil
+// for a nil connection or one that presents none.
+func peerLeaf(conn *quic.Conn) *x509.Certificate {
 	if conn == nil {
-		return ""
+		return nil
 	}
 	certs := conn.ConnectionState().TLS.PeerCertificates
 	if len(certs) == 0 {
-		return ""
+		return nil
 	}
-	return NodeIdentityFromCertificate(certs[0])
+	return certs[0]
+}
+
+// inboundPeerAuth is the PeerAuth of what arrives on conn. A nil conn yields
+// one that names nobody and authorizes no address.
+func (t *QUICTransport) inboundPeerAuth(conn *quic.Conn) PeerAuth {
+	leaf := peerLeaf(conn)
+	return PeerAuth{
+		Identity:    NodeIdentityFromCertificate(leaf),
+		Certificate: leaf,
+		AuthorizesAddress: func(address string) bool {
+			return t.inboundAuthorizedForCached(conn, address)
+		},
+	}
 }
 
 // NodeIdentityFromCertificate returns the stable node identity a leaf
