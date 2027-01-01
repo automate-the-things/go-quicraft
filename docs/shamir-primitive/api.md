@@ -1,7 +1,7 @@
 # Shamir primitive: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir`, plus the
-> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-23
+> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -93,7 +93,8 @@ allocating, and destroys the accepted prefix if a later element is rejected. A
 share whose locked memory is refused fails the set with a `*ProtectedMemoryError`
 naming the element, not a `*ValidationError`: the document was well formed, the
 host is out of locked memory. A document that is not a JSON array is returned as
-`encoding/json`'s own error, unwrapped. The caller's `data` buffer still holds share
+`encoding/json`'s own error, unwrapped, except the JSON `null`, which is refused as
+an empty set with a `*ValidationError`. The caller's `data` buffer still holds share
 material afterwards and is the caller's to wipe. A consumer that bounds its
 locked memory with an allocator uses `UnmarshalShareSetWith` (see "Charge share
 memory to a locked-memory budget").

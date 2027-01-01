@@ -30,20 +30,22 @@ import (
 // recorded, because the heartbeat bearing X was sent after it. Everything the
 // read's linearizability rests on is in that "after".
 //
-// handleHeartbeatResp took msg.Hint verbatim and acked every pending read with
-// ctx <= it. The <= rule is correct for contexts this leader ISSUED — they are
-// monotone within a tenure — but nothing bounded the value from above.
-// r.readIndexCtx is the highest ever assigned (becomeLeader zeroes it,
+// handleHeartbeatResp acks every pending read with ctx <= msg.Hint. The <= rule
+// is correct for contexts this leader ISSUED — they are monotone within a
+// tenure — so it refuses a Hint above r.readIndexCtx with
+// ErrReadIndexContextNotIssued before it acks a read. r.readIndexCtx
+// is the highest ever assigned (becomeLeader zeroes it,
 // handleLeaderReadIndex is the only writer and only increments), so a response
 // echoing anything above it corresponds to no heartbeat this leader ever sent,
-// and under <= it acks EVERY pending read from one message — including reads
-// whose confirming heartbeat has not been broadcast yet, since
+// and under <= alone it would ack EVERY pending read from one message —
+// including reads whose confirming heartbeat has not been broadcast yet, since
 // handleLeaderReadIndex defers the broadcast to flushReadIndex.
 //
-// With the leader's own pre-set self-ack, one such response is already a quorum
-// of two in a three-voter shard. The read is then answered at a committed index
-// no heartbeat round validated, which is precisely the guarantee ReadIndex
-// exists to provide and the shape a stale leader serves a stale read through.
+// With the leader's own pre-set self-ack, one such ack would already be a quorum
+// of two in a three-voter shard. The read would then be answered at a
+// committed index no heartbeat round validated, which is precisely the guarantee
+// ReadIndex exists to provide and the shape a stale leader serves a stale read
+// through.
 
 // leaderWithUnbroadcastRead builds a three-voter leader holding two pending
 // ReadIndex requests: ctx 1, whose confirming heartbeat HAS been broadcast, and
@@ -174,10 +176,10 @@ func TestReadIndex_HighestIssuedContextIsAccepted(t *testing.T) {
 }
 
 // TestReadIndex_RegularHeartbeatResponseIsUnaffected is the second liveness
-// control. Ordinary heartbeats carry ctx 0, and their responses drive lease
-// tracking, probe recovery and the stalled-window unblock in handleHeartbeatResp
-// — all of which run before the ReadIndex block. Zero is at or below any issued
-// context, so the guard must never see them.
+// control. Heartbeats sent with no read pending carry ctx 0, and their
+// responses drive lease tracking, probe recovery and the stalled-window
+// unblock in handleHeartbeatResp — all of which run before the ReadIndex block. Zero is at or below any issued
+// context, so the guard must never refuse them.
 func TestReadIndex_RegularHeartbeatResponseIsUnaffected(t *testing.T) {
 	quietLogs(t)
 

@@ -20,11 +20,12 @@ import (
 )
 
 // rowJobTests is the Row job's own test, from the CI template plus the LOCAL
-// case R14: it reads the "Row check" step's python out of ci.yml and runs it
+// cases (R11 and R13 to R16; C1 to C7 are the template's R13 to R19) and F1: it reads the "Row check" step's python out of ci.yml and runs it
 // against a temporary git repository and a local labels API.
 const rowJobTests = "testdata/row-job-tests.py"
 
 func TestRowJobCases(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git not found; %s needs it", rowJobTests)
 	}
@@ -33,12 +34,11 @@ func TestRowJobCases(t *testing.T) {
 
 // TestRowJobCasesIgnoreCallerGitDir runs the Row job's test with GIT_DIR set
 // to an empty directory: every git command of the script must run in its own
-// temporary repository, not in the one the caller's environment names. It
-// uses t.Setenv, so it does not run in parallel.
+// temporary repository, not in the one the caller's environment names.
 func TestRowJobCasesIgnoreCallerGitDir(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git not found; %s needs it", rowJobTests)
 	}
-	t.Setenv("GIT_DIR", t.TempDir())
-	runTemplateTests(t, rowJobTests)
+	runTemplateTests(t, rowJobTests, "GIT_DIR="+t.TempDir())
 }

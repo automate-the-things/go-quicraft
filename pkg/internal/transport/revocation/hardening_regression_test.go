@@ -39,9 +39,9 @@ import (
 // TestValidateRejectsEnforcedRevocationWithoutSource pins the fail-closed
 // default. Config{} selects ModeAny, and the zero value of AllowSoftFail
 // ENFORCES; ModeAny names no specific source, so the per-mode source checks
-// never fire and, without this rejection, the checker would consult nothing
-// and report EVERY certificate as not revoked for the process lifetime, with
-// no error, log or metric.
+// never fire and, without this rejection, the missing source would surface
+// only at check time, as an ErrNoRevocationSources for every certificate
+// AddRevokedSerial did not revoke (see noSourceBackstop).
 //
 // Neither case mentions AllowSoftFail. Enforcement is what the zero value
 // means, and spelling it out here would hide a regression that quietly
@@ -95,9 +95,9 @@ func TestIsRevokedWithoutSourceStillHonoursProgrammaticRevocation(t *testing.T) 
 // checker owes when that mode has nothing to consult. It is one table rather
 // than one test per mode because the property under test is the CONSISTENCY:
 // a mode that quietly stops failing closed is a hole exactly the size of the
-// mode, and ModeCRL was such a hole — checkCRLStatus reports staleness only
-// when CRLPaths is non-empty, so ModeCRL with no path consulted nothing and
-// answered "not revoked" for every certificate.
+// mode. checkCRLStatus reports staleness only when CRLPaths is non-empty, so
+// for ModeCRL with no path only noSourceBackstop turns its "not revoked" into
+// an error.
 var sourcelessModes = []struct {
 	mode Mode
 	want error

@@ -53,8 +53,8 @@ var crashDurShardIDs = []uint64{1, 2, 3, 4}
 //
 // It is a var, not a const, so crashPhaseMidBatchRotation can widen a single
 // batch far enough to rotate INSIDE itself. At the default of 2 every rotation
-// falls between batches, which is precisely why the suite could not see the
-// one flush a mid-batch rotation depends on.
+// falls between batches, which is precisely why the other phases cannot see the
+// flushes a mid-batch rotation depends on.
 var crashDurEntriesPerBatch = 2
 
 // crashDurEntry regenerates the entry a writer stores at the given position.
@@ -184,8 +184,8 @@ func (w *crashDurWriter) ackedIndexes(shardID uint64) []uint64 {
 }
 
 // verify asserts the durability contract against a freshly reopened DB: every
-// acked entry present and byte-identical, a contiguous range starting at the
-// compaction floor, and no hard-state regression. Extra records that a crash
+// acked entry present and byte-identical, a contiguous range starting just above
+// the compaction floor, and no hard-state regression. Extra records that a crash
 // happened to make durable are permitted — only loss and corruption are not.
 func (w *crashDurWriter) verify(t *testing.T, db *DB, phase string) {
 	t.Helper()
@@ -406,23 +406,25 @@ func crashPhaseMidBatch(t *testing.T, h *crashDurHarness) {
 // crashPhaseMidBatchRotation acks ONE batch large enough to rotate INSIDE
 // itself, then cuts power.
 //
-// This is the state no other phase in this suite produces, and it is the only
-// one in which rotateSegment's fsync is load-bearing. SaveState sets batchMode,
-// which suppresses writeRecord's inline sync (db.go), and syncSegment flushes
-// only s.activeSegment — so when a batch rotates part-way through, the fsync in
-// rotateSegment is the ONLY flush the OUTGOING segment ever receives.
-// segment.Close does flushBlock + Truncate + Close and does not fsync.
+// This is the state no other phase in this suite produces: the outgoing segment
+// also holds entry data that was not synced. (Between batches the rotation's
+// fsyncs still protect the last sync mark, see
+// TestWALCrashDurability_ClosingMarkIsDurable.) SaveState sets
+// batchMode, which suppresses writeRecord's inline sync (db.go), and syncSegment
+// flushes only s.activeSegment — so when a batch rotates part-way through, the
+// OUTGOING segment is flushed only by the rotation: the Sync in rotateSegment
+// and the one segment.Close does before its Truncate.
 //
-// With the default 2 entries per batch every rotation falls BETWEEN batches, so
-// deleting that fsync left both the waldb suite and the errfs suite fully
-// green while a crash lost entries the WAL had already acknowledged — and Raft
-// had already told peers were committed.
+// With the default 2 entries per batch every rotation falls BETWEEN batches,
+// when the outgoing segment's records are already synced. Without those fsyncs a
+// crash here loses entries the WAL has already acknowledged — and Raft has
+// already told peers are committed.
 func crashPhaseMidBatchRotation(t *testing.T, h *crashDurHarness) {
 	t.Helper()
 	h.w.mustSave(t, 2)
 
 	prev := crashDurEntriesPerBatch
-	// Each entry is comfortably over a block; 12 of them span more than one
+	// Each entry is at least 784 bytes; 12 of them span more than one
 	// crashDurMaxFileSize segment, forcing at least one rotation inside the
 	// single batch below.
 	crashDurEntriesPerBatch = 12
@@ -670,7 +672,7 @@ func TestCrashFS_RemovalDurability(t *testing.T) {
 //
 // crashWriteback models that shape, and this test exercises it. It drops
 // exactly one page of one in-flight batch, asserts the post-crash image really
-// has decodable data above a zero-filled hole (otherwise the case is vacuous),
+// has non-zero data above a zero-filled hole (otherwise the case is vacuous),
 // and then requires the WAL to open, repair itself, and keep every
 // acknowledged entry. WHICH page is dropped selects between the two
 // classifications the generation evidence can reach:
@@ -678,7 +680,7 @@ func TestCrashFS_RemovalDurability(t *testing.T) {
 //   - Drop a page INSIDE the batch. The page below it holds the batch's head,
 //     so the clean prefix already carries the in-flight generation and the
 //     survivors carry the same one. Nothing above the damage has a completed
-//     fdatasync behind it: an ordinary interrupted write, repaired silently.
+//     fdatasync behind it: an ordinary interrupted write, repaired on open.
 //   - Drop the batch's FIRST page — the one straddling the boundary between
 //     acknowledged bytes and the batch. The clean prefix then ends in the
 //     acknowledged generation while the survivors carry the next one, so an
@@ -805,7 +807,7 @@ func partialWritebackCase(t *testing.T, pageOffset int) {
 	}
 
 	// The model must actually have produced the failure mode, or everything
-	// below is vacuous: a zero-filled hole with decodable data ABOVE it.
+	// below is vacuous: a zero-filled hole with non-zero data ABOVE it.
 	image := readWholeFile(t, cfs, segPath)
 	hiOff := (lostPage + 1) * blockSize
 	if hiOff+blockSize > len(image) {
@@ -870,7 +872,7 @@ func partialWritebackCase(t *testing.T, pageOffset int) {
 // generation had acknowledged bytes the damage destroyed. No crash produces
 // this — a lost writeback leaves an fsynced page at its persisted content — so
 // it is written directly into the segment image as media damage would be: the
-// last acknowledged record's tail is zeroed, leaving the in-flight batch's
+// last 8 acknowledged bytes are inverted, leaving the in-flight batch's
 // survivors intact above it. Recovery must refuse to open with
 // ErrAcknowledgedDataLost rather than come up shorter than the log it promised.
 func TestWALCrashDurability_DamageBelowAcknowledgedEndFailsClosed(t *testing.T) {
@@ -1474,8 +1476,8 @@ func TestWALCrashDurability_ClosingMarkIsDurable(t *testing.T) {
 // path by which a segment becomes non-final: not rotation, not a clean
 // shutdown, but a PROCESS crash and restart. Sync writes its mark after its
 // fdatasync, so after the last acknowledged batch the mark sits in the page
-// cache; a SIGKILL keeps it there, the restart replays it read-only, and the
-// next write creates a higher segment — making the old one non-final while
+// cache; a SIGKILL keeps it there, the restart replays it read-only, and
+// then creates a higher segment — making the old one non-final while
 // its mark was never fsynced. A later power loss tearing that mark would
 // then be refused as non-final damage with nothing acknowledged lost.
 // recover fdatasyncs the highest surviving segment before that can happen.
@@ -1521,8 +1523,8 @@ func TestWALCrashDurability_RecoveryMakesTheFinalMarkDurable(t *testing.T) {
 	// live image) survives.
 
 	db2 := open()
-	// The restart writes, which creates a higher segment; segment 0 is
-	// non-final from here on.
+	// The restart created a higher segment; segment 0 is non-final from
+	// here on.
 	save(db2, 4, 3)
 
 	// Power loss with NOTHING unsynced retained.

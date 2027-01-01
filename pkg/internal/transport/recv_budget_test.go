@@ -225,7 +225,8 @@ func TestConfigValidateRejectsBudgetBelowOneFrame(t *testing.T) {
 }
 
 // firstReadReader signals once its first Read is called. handleMessageFrame
-// takes every reservation before it reads a frame body, so the first Read
+// reserves the declared length's charge before it reads a frame body (a
+// compressed frame's decompression delta follows the read), so the first Read
 // marks the point at which a frame has either been admitted (and holds its
 // reservations) or refused (and is draining).
 type firstReadReader struct {
@@ -310,8 +311,8 @@ func TestMsgRecvBudget_MaxFramePeerDoesNotStallOthers(t *testing.T) {
 			"must admit exactly one at the default budget", got, attempts, want)
 	}
 
-	// Peer B: an ordinary replication frame, from a connection that holds none
-	// of the budget.
+	// Peer B: an ordinary replication frame, passed without a connection, so
+	// only the aggregate budget is charged for it.
 	mb := proto.MessageBatch{
 		BinVer:       proto.WireVersion,
 		DeploymentID: 42,

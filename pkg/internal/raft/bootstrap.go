@@ -24,14 +24,14 @@ import (
 // Config-in-log bootstrap.
 //
 // Injecting a shard's initial configuration out-of-band (from the caller's
-// members map) would make a replica's membership NOT a function of its durable
+// members map) would make a replica's membership not a function of its durable
 // log: a joining replica could learn it only from a snapshot, and if no
 // snapshot ever arrived it would never learn the full configuration at all.
 // Instead, the initial configuration is written to the log itself as one committed entry at index 1, and every
 // replica reconstructs its membership by replaying the committed log. Membership
 // becomes a pure fold over the log — the property the whole design turns on.
 //
-// A SINGLE entry carrying the full Membership is used rather than one
+// A single entry carrying the full Membership is used rather than one
 // ConfigChange per member (etcd's model) so the initial log occupies exactly
 // index 1 and the first real proposal lands at index 2 — the smallest possible
 // perturbation of the index arithmetic the recovery clamps and marker logic
@@ -59,16 +59,16 @@ const (
 // identical entry at BootstrapMembershipIndex or the Log Matching property is
 // violated the moment two of them compare logs.
 //
-// CONTRACT: every founding member commits this entry at index 1 INDEPENDENTLY,
+// Contract: every founding member commits this entry at index 1 independently,
 // so byte-identity is only a guarantee when every founder is given identical
-// bootstrap INPUT. That input is the whole Membership, not only its address map:
+// bootstrap input. That input is the whole Membership, not only its address map:
 // MaxWitnesses and RequireFullReplicaMajority come from each founder's local
 // Config.Witness (see Host.StartShard), so founders configured with different
-// witness policy — or different member addresses — produce byte-DIFFERENT index-1
+// witness policy — or different member addresses — produce byte-different index-1
 // entries at the same (index=1, term=1). AppendEntries matches on (index, term)
 // only, so such a divergence is never reconciled and each replica then computes
-// quorum over its own policy. Founders MUST be configured identically (members
-// map AND witness policy); this is the same unenforced operator contract the
+// quorum over its own policy. Founders must be configured identically (members
+// map and witness policy); this is the same unenforced operator contract the
 // initial member list has always carried, now extended to the policy fields.
 //
 // The membership's ConfigChangeID is left at 0: the initial configuration
@@ -118,19 +118,19 @@ func initialMembershipFromEntry(e proto.Entry) (proto.Membership, error) {
 // changes it contains, which is why the caller prefers a snapshot's membership
 // when one exists.
 //
-// A committed config-carrying entry whose payload does NOT DECODE is fatal, for
-// BOTH entry types: the return is ErrCorruptConfigEntry joined with the decoder's
+// A committed config-carrying entry whose payload does not decode is fatal, for
+// both entry types: the return is ErrCorruptConfigEntry joined with the decoder's
 // own error, so errors.Is finds the sentinel and the cause alike. This is the
-// same decision the runtime commit path makes (peer.applyMembershipEntry), and
+// same decision the runtime commit path makes (Peer.applyConfigEntry), and
 // the two must agree: the bytes are committed replicated state that every other
 // replica can read, so skipping one here reconstructs a membership that differs
 // from the rest of the shard — a replica computing quorum over its own voting
 // set, silently, and durably once the next snapshot persists it. There is no
 // "recover as much as possible" answer for a configuration; a partial fold is
-// not a degraded membership, it is a DIFFERENT one, and a replica that adopted
+// not a degraded membership, it is a different one, and a replica that adopted
 // it could commit on a quorum the real configuration never granted.
 //
-// A ZERO-LENGTH EntryConfigChange payload is deliberately not in that class. It
+// A zero-length EntryConfigChange payload is deliberately not in that class. It
 // is the silent no-op it has always been on the runtime path too: every replica
 // reads the same nothing and skips identically, so it cannot diverge them, and
 // no legitimate producer emits one (the propose-time gate refuses any payload
@@ -139,7 +139,7 @@ func initialMembershipFromEntry(e proto.Entry) (proto.Membership, error) {
 // A committed UpdateWireVersion to a version outside this build's wire window
 // is fatal here exactly as on the runtime path: the return is the apply error
 // (matching proto.ErrUnsupportedVersion) wrapped with the entry's index and
-// term, and NOT ErrCorruptConfigEntry, because the bytes decode. Skipping it
+// term, and not ErrCorruptConfigEntry, because the bytes decode. Skipping it
 // would rebuild a membership that silently keeps the old wire version while
 // every replica that can read the new one has switched. Every other refusal
 // from the fold stays the deterministic skip described above.
@@ -154,9 +154,9 @@ func ReconstructMembership(entries []proto.Entry) (proto.Membership, error) {
 		case proto.EntryInitialMembership:
 			// The founding configuration is defined to live at exactly
 			// BootstrapMembershipIndex. Adopting one anywhere else would
-			// REPLACE the whole membership and roll the voting set back to the
+			// replace the whole membership and roll the voting set back to the
 			// founding members — a configuration no live replica shares. The
-			// runtime commit path refuses it (peer.applyMembershipEntry); make
+			// runtime commit path refuses it (Peer.applyConfigEntry); make
 			// recovery reach the identical decision so the two cannot diverge.
 			// Today's sole caller pre-checks, but the guard must not depend on
 			// a caller-side invariant asserted in another file.

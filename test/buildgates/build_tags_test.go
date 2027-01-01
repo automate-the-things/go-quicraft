@@ -245,8 +245,6 @@ func goInvocationTags(line string) []string {
 	return out
 }
 
-// workflowMakeTargets returns every target a workflow under root's
-// .github/workflows runs with make, outside comment lines, sorted.
 // workflowRunKey matches a step's run key: the indentation up to the key
 // (with a list item's "- "), and the value on the key's line.
 var workflowRunKey = regexp.MustCompile(`^(\s*(?:-\s+)?)run:(?:\s+(.*))?$`)
@@ -287,6 +285,8 @@ func workflowRunLines(body string) []string {
 	return out
 }
 
+// workflowMakeTargets returns every target a workflow under root's
+// .github/workflows runs with make, outside comment lines, sorted.
 func workflowMakeTargets(root string) ([]string, error) {
 	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
@@ -315,7 +315,7 @@ func workflowMakeTargets(root string) ([]string, error) {
 }
 
 // untargetedBuildTags names every quicraft_* tag under root that no recipe
-// in root's Makefile runs, sorted, with a file carrying it.
+// in root's Makefile a workflow reaches runs, sorted, with a file carrying it.
 func untargetedBuildTags(root string) ([]string, error) {
 	tags, err := treeBuildTags(root)
 	if err != nil {
@@ -340,8 +340,8 @@ func untargetedBuildTags(root string) ([]string, error) {
 }
 
 // TestEveryBuildTagIsRunByATarget fails when a quicraft_* build tag in the
-// tree has no Makefile recipe that runs it: a tagged test no target runs is
-// a test CI never runs (#1465).
+// tree has no Makefile recipe that runs it and that a workflow reaches: a
+// tagged test no such target runs is a test CI never runs (#1465).
 func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 	missing, err := untargetedBuildTags(repoRoot)
 	if err != nil {

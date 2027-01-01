@@ -72,8 +72,9 @@ func TestDevcontainerBuildTakesTheModuleProxyAsASecret(t *testing.T) {
 	}
 }
 
-// TestDevcontainerDockerfileDeclaresNoProxy: no ARG or ENV of a devcontainer
-// or performance Dockerfile carries a proxy, mirror or registry address.
+// TestDevcontainerDockerfileDeclaresNoProxy: no line that starts an ARG or ENV
+// in the devcontainer or test/performance/quicraft Dockerfile names
+// GO_BUILD_PROXY or a DEVCACHE_ variable, or sets GOPROXY from a variable.
 func TestDevcontainerDockerfileDeclaresNoProxy(t *testing.T) {
 	for _, rel := range []string{"build/docker/devcontainer/Dockerfile", "test/performance/quicraft/Dockerfile"} {
 		for i, line := range strings.Split(readFile(t, filepath.Join(repoRoot, rel)), "\n") {

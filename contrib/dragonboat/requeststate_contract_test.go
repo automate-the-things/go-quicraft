@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	dbConfig "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
 )
 
 // TestWrapRequestState_FailureBeforeCommit pins that with NotifyCommit on, a
@@ -29,28 +27,28 @@ import (
 // the timeout. The request is a read: a proposal would be notified as soon as
 // its entry is in the leader's own log, even if no quorum ever has it.
 func TestWrapRequestState_FailureBeforeCommit(t *testing.T) {
-	cfg := testNodeHostConfig(t.TempDir())
-	cfg.NotifyCommit = true
-	nh := newTestNodeHostWithConfig(t, cfg)
-	const shardID = uint64(1)
-	// Without CheckQuorum the leader keeps leading when it loses its quorum,
-	// so it accepts a read it can never confirm.
-	if err := nh.StartReplica(map[uint64]Target{1: nh.RaftAddress()}, false, testSMFactory(),
-		dbConfig.Config{ShardID: shardID, ReplicaID: 1, ElectionRTT: 10, HeartbeatRTT: 1}); err != nil {
-		t.Fatalf("StartReplica: %v", err)
-	}
-	waitAsyncMembershipReadable(t, nh, shardID, 1)
-
-	ctx, cancel := context.WithTimeout(context.Background(), concurrentTestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
-	// Replica 2 is a voter that never runs: from here on there is no quorum.
-	if err := nh.SyncRequestAddReplica(ctx, shardID, 2, "localhost:9998", 0); err != nil {
-		t.Fatalf("SyncRequestAddReplica: %v", err)
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	// A leader refuses reads until it has committed an entry of its term.
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	// From here on there is no quorum. The leader keeps leading for longer
+	// than the test runs, so it accepts a read it can never confirm.
+	for id, h := range c.hosts {
+		if id != leaderID {
+			if err := h.StopShard(contractShardID); err != nil {
+				t.Fatalf("StopShard on replica %d: %v", id, err)
+			}
+		}
 	}
 
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancelRead()
-	inner, err := nh.host.ReadIndex(readCtx, shardID)
+	inner, err := nh.host.ReadIndex(readCtx, contractShardID)
 	if err != nil {
 		t.Fatalf("ReadIndex: %v", err)
 	}

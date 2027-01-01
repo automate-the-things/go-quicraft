@@ -18,7 +18,7 @@
 //
 // A profile is one machine class tracked over time. Its name is supplied by the
 // operator and cannot be derived from the hardware — no amount of lscpu output
-// says "this is our desktop-class reference box" — while everything in env.json
+// says "this is our desktop-class reference box" — while everything else in env.json
 // is derived on the target at run time, so the specification table beside a
 // number is never hand-maintained.
 //
@@ -27,7 +27,7 @@
 //	env.json      captured on the target, never edited
 //	results/      one JSON suite per benchmarked system
 //	logs/         one verbatim container console per benchmarked system
-//	charts/       SVG charts, regenerated wholesale
+//	charts/       SVG charts, rewritten for every system that has results
 //	<system>.md   generated comparison documents, deleted and recreated freely
 //	analysis.md   HAND-WRITTEN. The generator never writes it.
 package perfprofile
@@ -124,7 +124,7 @@ func (p *Profile) EnsureDirs() error {
 }
 
 // LoadEnv reads the profile's machine capture, checking that it describes this
-// profile and not another one.
+// profile and not another one. A capture that names no profile is accepted.
 func (p *Profile) LoadEnv() (*Env, error) {
 	env, err := LoadEnv(p.EnvPath())
 	if err != nil {
@@ -181,8 +181,8 @@ func (p *Profile) LoadResults() (map[string]*perfresult.BenchmarkSuite, error) {
 	return suites, nil
 }
 
-// PresentSystems returns the systems that have results, in KnownSystems order
-// so output never depends on map iteration.
+// PresentSystems returns the systems that have results, in KnownSystems order.
+// Systems outside KnownSystems follow in map iteration order.
 func PresentSystems(suites map[string]*perfresult.BenchmarkSuite) []string {
 	present := make([]string, 0, len(suites))
 	for _, sys := range KnownSystems {
@@ -211,8 +211,8 @@ func NotMeasured(suites map[string]*perfresult.BenchmarkSuite) []string {
 }
 
 // writeDoc writes one generated document, refusing by construction to write the
-// hand-written analysis file. Every generated write goes through here, so the
-// guarantee holds for any future caller as well as the present ones.
+// hand-written analysis file. Every generated comparison document goes through
+// here; the SVG charts are written by perfresult.
 func writeDoc(path, content string) error {
 	if filepath.Base(path) == AnalysisFile {
 		return &ProtectedFileError{Path: path}

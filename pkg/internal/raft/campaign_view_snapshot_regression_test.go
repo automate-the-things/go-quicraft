@@ -107,7 +107,7 @@ func commitEverything(t *testing.T, p *Peer) {
 }
 
 // TestCampaignView_FullRestoreThenCommitFoldsTheResentChanges pins the second
-// P1 of #1502: a snapshot between the commit index and the proven changes of
+// P1 of #1502: a snapshot between the commit index and the last proven change of
 // a campaign, taken by the full-restore path, must not leave the commit path
 // skipping the membership changes the leader sends again above it. The fold
 // marker moves to the snapshot's index with the snapshot's membership, the

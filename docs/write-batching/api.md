@@ -1,7 +1,7 @@
 # Write Batching — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -84,7 +84,7 @@ together have `QueueSize + MaxBatchSize`, or when the queue itself is full.
 
 `Submit` copies `data`. `SubmitNoCopy` does not and takes ownership of the
 slice permanently, whatever it returns: the aggregator may read it later on the
-flush goroutine. Use it only for a buffer allocated per call and never touched
+shard's flush worker. Use it only for a buffer allocated per call and never touched
 again.
 
 ### Inspect and close

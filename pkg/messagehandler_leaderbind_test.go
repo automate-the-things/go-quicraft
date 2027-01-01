@@ -32,16 +32,16 @@ import (
 // tail, which the real leader then truncates: a State Machine Safety
 // violation.
 //
-// The binding is deliberately WEAKER than the quorum-bearing one in exactly one
-// verdict — a sender the committed configuration does not name at all is still
-// admitted, because a lagging replica has not applied the config change that
-// added the current leader, and refusing there is the member allow-list that
-// wedges replicas out of their own shard. Every test below covers
-// both halves: the forgery is refused AND the lagging-replica first contact
-// still works.
+// The binding is the quorum-bearing one. A sender the committed configuration
+// does not name is admitted only when the pending configuration in this
+// replica's log, or the operator's anchor, names it with the identity the
+// connection presents: a lagging replica has not applied the config change that
+// added the current leader, and refusing that leader wedges the replica out of
+// its own shard. The tests below cover both halves: the forgery is refused AND
+// the first contact from a pending member still works.
 // ---------------------------------------------------------------------------
 
-// leaderOriginatedTypes are the two message types only an established leader
+// leaderOriginatedTypes are two of the message types only an established leader
 // sends. Both install a leader; both can advance the commit index.
 var leaderOriginatedTypes = []uint64{proto.Replicate, proto.Heartbeat}
 
@@ -230,10 +230,11 @@ func TestHandleMessage_LeaderOriginatedIdentitylessMemberIsRefused(t *testing.T)
 
 // TestHandleMessage_RemovedReplicaCannotForgeALeaderPush is defect 3's residual,
 // pinned to what actually remains. The deny-list is evaluated on the CLAIMED
-// From, so a replica the shard removed evades it by naming a live member's ID.
-// What it CANNOT do any more is have that message accepted: the leader-originated
-// binding checks the authenticated identity, and a removal deletes the removed
-// replica's identity, so it can never present the victim's.
+// From and on the authenticated identity. This configuration retains no identity
+// for the removed replica, so naming a live member's ID evades both checks.
+// What it CANNOT do is have that message accepted: the sender binding checks the
+// authenticated identity, and the removed replica holds only its own keypair, so
+// it can never present the victim's.
 func TestHandleMessage_RemovedReplicaCannotForgeALeaderPush(t *testing.T) {
 	const leaderAddr, removedAddr = "127.0.0.1:5002", "127.0.0.1:5009"
 	ms := proto.Membership{
@@ -280,9 +281,9 @@ func TestHandleMessage_RemovedReplicaCannotForgeALeaderPush(t *testing.T) {
 // SUCCEEDS, and it then receives the victim's Replicate frames — committed log
 // entries streamed to a replica the configuration never named.
 //
-// A message type with NO sender binding at all is used deliberately (RequestVote
-// is exempt for a real liveness reason and cannot be gated), so the test proves
-// the LEARNING gate, not the acceptance gate.
+// RequestVote is bound to its sender like every other type, so the acceptance
+// gate refuses the forged message before the learning gate is reached: the test
+// proves that the message does not re-point the entry, not which gate stops it.
 func TestLearnSourceAddress_OverwriteRequiresTheCommittedIdentity(t *testing.T) {
 	const victimAddr, attackerAddr = "127.0.0.1:5002", "127.0.0.1:5003"
 	ms := proto.Membership{

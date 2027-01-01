@@ -65,8 +65,8 @@ func epochFiveBarrier(t *testing.T) (*Barrier, *SoftwareStrategy, []*SealedRootK
 // barrier live at epoch 5 with KnownEpochs [1..5] has its persisted blob
 // rewritten to Epoch 2 / KnownEpochs [1,2] — touching nothing the root-key AEAD
 // covers, since its AAD is the constant strategy name. Were the doctored blob
-// to load and unseal cleanly, the barrier would resume encrypting under epoch 2's
-// already-spent DEK with a counter freshly seeded from zero and a nonce tracker
+// to load and unseal cleanly, Unseal would rotate to epoch 3 and encrypt under its
+// already-spent DEK with a counter reset to zero and a nonce tracker
 // with no memory of the first lifetime's nonces — two independent random-nonce
 // sequences under one key, which is precisely what the invocation cap bounds.
 func TestSealedStateMAC_RejectsEpochRewrite(t *testing.T) {
@@ -212,9 +212,9 @@ func TestSealedStateMAC_AbsentTagFailsClosed(t *testing.T) {
 // replay of an OLDER, genuinely authenticated blob. The attacker keeps the
 // epoch-2 state the barrier itself persisted and restores it over epoch 5; its
 // MAC verifies, because the barrier really did write it. Only a floor the
-// embedder derives from state the attacker would have to roll back in the same
-// step — the highest epoch a live WAL segment or retained snapshot still
-// references — can reject it.
+// embedder reads from a record the attacker cannot roll back in the same
+// step — the barrier's current epoch, kept apart from the persisted
+// state — can reject it.
 func TestSealedEpochRollback_ReplayFloor(t *testing.T) {
 	b, s, blobs := epochFiveBarrier(t)
 	current := b.SealedRootKeyData()
@@ -283,8 +283,8 @@ func TestSealedEpochRollback_ReplayFloor(t *testing.T) {
 // barrier with nonceTracker == nil, since only DefaultBarrierConfig writes
 // true.
 //
-// It asserts the ACTUAL tracker, not a proxy for it, and then that the tracker
-// actually rejects a repeat.
+// It asserts the ACTUAL tracker, not a proxy for it, and then that an encrypt
+// records its nonce in it.
 func TestNonceTracking_ZeroValueDefaultsOn(t *testing.T) {
 	b, err := NewBarrier(BarrierConfig{Algorithm: AlgAES256GCM, DeploymentID: 7})
 	if err != nil {
@@ -328,7 +328,8 @@ func TestNonceTracking_ZeroValueDefaultsOn(t *testing.T) {
 // TestNonceTracking_CeilingIsDocumentedAndAdjustable pins the second half of
 // the nonce-tracking contract: detection is NOT unconditional for the life of
 // the epoch. Past the ceiling the tracker saturates — it admits nothing
-// further — and the only lever is SetMaxTrackedNonces.
+// further — until Clear, which a rotation calls, lifts it. SetMaxTrackedNonces
+// moves the ceiling.
 //
 // Saturation semantics: the tracker does not clear its enabled flag at the
 // ceiling, because that would conflate an operator's switch with
@@ -360,8 +361,8 @@ func TestNonceTracking_CeilingIsDocumentedAndAdjustable(t *testing.T) {
 	if err := nt.CheckAndRecordNonce(uncovered); err != nil {
 		t.Fatalf("repeat of an uncovered nonce = %v, want nil (it was never admitted)", err)
 	}
-	// Raising the ceiling and clearing (what a rotation does) restores full
-	// coverage.
+	// Raising the ceiling and clearing restores full coverage. A rotation only
+	// clears.
 	nt.SetMaxTrackedNonces(DefaultMaxTrackedNonces)
 	if err := nt.Clear(); err != nil {
 		t.Fatalf("Clear: %v", err)
@@ -551,9 +552,10 @@ func TestVerifyAADBinding_Stages(t *testing.T) {
 
 // --- FIPS mode must constrain the KDF, and must be requestable ---
 
-// TestFIPS_ConstrainsKDF pins that FIPS mode constrains BOTH the KDF
-// (PBKDF2-SHA256 instead of Argon2id) and the data-path cipher, as fips.go
-// states. If DeriveKey ignored FIPS, or NewSoftwareStrategyWithParams hardcoded
+// TestFIPS_ConstrainsKDF pins that FIPS mode constrains the KDF
+// (PBKDF2-SHA256 instead of Argon2id), as fips.go states; the data-path cipher
+// is TestFIPSConstrainsDataPathCipher's.
+// If DeriveKey ignored FIPS, or NewSoftwareStrategyWithParams hardcoded
 // Argon2id, a FIPS-140 deployment would wrap its root key under a non-approved
 // KDF with no error and no warning.
 func TestFIPS_ConstrainsKDF(t *testing.T) {
@@ -790,7 +792,7 @@ func TestTwoLiveBarriersOverOneBlobGoStale(t *testing.T) {
 		t.Fatalf("stale barrier Decrypt = %v, want ErrDecryptionFailed", err)
 	}
 
-	// Re-loading the blob is what makes the first barrier current again.
+	// A barrier loaded from the current blob reads what the stale one cannot.
 	reloaded := MustNewBarrier(cfg)
 	if err := reloaded.SetSealedRootKey(second.SealedRootKeyData()); err != nil {
 		t.Fatalf("SetSealedRootKey(reload): %v", err)

@@ -1,7 +1,7 @@
 # Raft consensus: usage
 
 > **Status: NORMATIVE** · Scope: consensus behavior as an embedder experiences
-> it, through `pkg.Host` · Last verified: 2026-12-23
+> it, through `pkg.Host` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -111,14 +111,14 @@ so you do not need to batch them yourself.
 
 ```go
 cfg.LeaseRead   = true
-cfg.CheckQuorum = nil        // nil means enabled, which is required
 cfg.ElectionRTT = 10         // every shard needs at least 5
 ```
 
 Linearizable reads then resolve without a heartbeat round while the lease
 holds. Validation refuses `LeaseRead` with a
 `*config.LeaseReadRequiresCheckQuorumError` (matching
-`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is off. Checked by
+`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is set to false.
+Leave that field unset: the check is always on. Checked by
 `ExampleHost_StartShard_leaseRead` in `pkg/example_raft_test.go`.
 
 The lease is measured on the leader's monotonic clock, so a leader that is
@@ -153,12 +153,12 @@ default, which is also its minimum. To detect a failed leader sooner, lower
 `ElectionRTT` or `RTTMillisecond`; a lower `RTTMillisecond` sends more
 heartbeats on every shard.
 
-**Leave `CheckQuorum` and `PreVote` alone.** Both default to enabled.
-`CheckQuorum` makes a leader that lost its quorum step down, so callers get
-`*NotLeaderError` instead of waiting out their deadlines;
-`PreVote` stops a rejoining node forcing an election in a healthy term. They
-are `*bool`, so nil means enabled. Use `config.BoolPtr(false)` only if you mean
-to disable one.
+**Leave `CheckQuorum` and `PreVote` alone.** Both are `*bool`, and nil means
+enabled. `CheckQuorum` makes a leader that lost its quorum step down, so callers
+get `*NotLeaderError` instead of waiting out their deadlines. It is always on:
+validation refuses `config.BoolPtr(false)` with a `*config.ValidationError`.
+`PreVote` stops a rejoining node forcing an election in a healthy term. Use
+`config.BoolPtr(false)` there only if you mean to disable it.
 
 ## Set the rate limiter
 
@@ -235,7 +235,8 @@ per announcement, and the next `OnLeaderUpdated` ends it. That covers the same
 leader re-elected at a higher term, which `OnLeaderLost` does not. Witnesses
 never receive it. `host.ShardReadReady(shardID)` returns the same
 `(leaderID, term, ready, err)` without blocking; `err` is set on a closed or
-draining host and on a witness, unknown, unloaded or failed shard. A paused shard
+draining host, on a witness, unknown, unloaded or failed shard, and on a replica
+whose configured witness role disagrees with the membership. A paused shard
 or a sealed barrier is not reported there: the read itself is refused.
 
 ## Diagnose a stuck shard
@@ -270,6 +271,8 @@ reads are waiting.
 
 **`ErrInvalidOperation` on a propose or a read**: the replica is a witness.
 Witnesses vote but store no log data, so they cannot propose or serve a read.
+A replica whose configured witness role disagrees with the membership refuses
+both the same way.
 From `SyncReadBuf` or `StaleReadBuf` on another replica, it means that the state
 machine's `Lookup` returned something other than a `[]byte`.
 See [`../membership-changes/user.md`](../membership-changes/user.md).

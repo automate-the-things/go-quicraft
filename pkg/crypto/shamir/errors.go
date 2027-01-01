@@ -36,8 +36,10 @@ func (e *CombineError) Error() string {
 	return fmt.Sprintf("quicraft/shamir: combine failed: %s", e.Reason)
 }
 
-// ProtectedMemoryError is returned when locked memory could not be allocated —
-// the kernel refused an mlock, typically because RLIMIT_MEMLOCK is exhausted.
+// ProtectedMemoryError is returned when locked memory could not be allocated,
+// frozen or opened. Typically the kernel refused an mlock because
+// RLIMIT_MEMLOCK is exhausted, or the allocator given to a ...With call refused
+// the admission because its budget is.
 //
 // It is deliberately NOT a ValidationError. The distinction is an ownership
 // contract, not cosmetics: a ValidationError from NewProtectedShare leaves the
@@ -50,12 +52,15 @@ func (e *CombineError) Error() string {
 // is never reported as this type: NewProtectedShare returns
 // [github.com/jeremyhahn/go-enclave.ErrSourceReadOnly] itself, with the value left as it was.
 //
-// It is also the actionable one for an operator: it says the host or container
-// is out of locked memory, not that the input was wrong.
+// It does not say that the input was wrong. The host, container or allocator
+// budget being out of locked memory is one cause. Another is an allocator whose
+// memory lacks a capability the call needs
+// ([github.com/jeremyhahn/go-enclave.CapabilityError]), where no higher limit
+// helps. Op and the wrapped Err tell them apart.
 type ProtectedMemoryError struct {
-	// Op names the allocation that was refused, for diagnosis.
+	// Op names the operation that was refused, for diagnosis.
 	Op string
-	// Err is the underlying refusal from the locked-memory allocator.
+	// Err is the underlying refusal from go-enclave.
 	Err error
 }
 

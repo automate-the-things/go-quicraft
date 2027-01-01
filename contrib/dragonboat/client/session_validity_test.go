@@ -35,8 +35,8 @@ func TestSessionValidity_NeverPreparedRefusesProposal(t *testing.T) {
 }
 
 // TestSessionValidity_RespondedToBound checks that RespondedTo equal to
-// SeriesID keeps the session valid and RespondedTo past SeriesID makes it
-// invalid.
+// SeriesID or past it makes the session invalid for a proposal, and that
+// RespondedTo below SeriesID keeps it valid.
 func TestSessionValidity_RespondedToBound(t *testing.T) {
 	s := NewSession(10, &testRNG{val: 500})
 	s.PrepareForPropose()
@@ -100,5 +100,34 @@ func TestSessionValidity_OtherShardRefusesProposal(t *testing.T) {
 	}
 	if s.ValidForProposal(11) {
 		t.Error("ValidForProposal must refuse a shard other than the session's")
+	}
+}
+
+// TestSessionValidity_ChangedShardFieldRefusesSessionOp checks that a session
+// whose public ShardID was changed after it was made is refused for
+// registering and unregistering, on the new shard and on its own, and is valid
+// again once the field is restored.
+func TestSessionValidity_ChangedShardFieldRefusesSessionOp(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(s *Session)
+	}{
+		{"register", (*Session).PrepareForRegister},
+		{"unregister", (*Session).PrepareForUnregister},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSession(10, &testRNG{val: 500})
+			tc.prepare(s)
+			s.ShardID = 11
+			for _, shardID := range []uint64{10, 11} {
+				if s.ValidForSessionOp(shardID) {
+					t.Errorf("ValidForSessionOp(%d) accepts a shard-10 session whose field says 11", shardID)
+				}
+			}
+			s.ShardID = 10
+			if !s.ValidForSessionOp(10) {
+				t.Error("ValidForSessionOp must accept the session on its own shard")
+			}
+		})
 	}
 }

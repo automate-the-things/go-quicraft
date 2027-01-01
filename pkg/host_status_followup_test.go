@@ -85,20 +85,69 @@ func newStatusCluster(t *testing.T, opts func(i int) []HostOption, create sm.Cre
 	return c
 }
 
-// awaitLeaderReplicas enables diagnostics on hosts[x-1], the leader, and
-// waits until its ShardInfo reports follower progress.
-func (c *transferCluster) awaitLeaderReplicas(x uint64) {
+// statusLeaderTries bounds how often a test takes the leader again after the
+// one it took lost its leadership too early.
+const statusLeaderTries = 3
+
+// leaderWithReplicas waits until every host names the same leader at the same
+// term and that leader's ShardInfo reports follower progress, and returns the
+// leader and the term. It reads the leader again on every try, so it follows a
+// leader change.
+func (c *transferCluster) leaderWithReplicas() (uint64, uint64) {
+	c.t.Helper()
+	ids, terms := make([]uint64, len(c.hosts)), make([]uint64, len(c.hosts))
+	// What the asked leader answered on the last try; asked is 0 when the
+	// hosts agreed on none.
+	var asked uint64
+	var isLeader bool
+	var replicas int
+	var lastErr error
+	if !waitUntil(transferWait, func() bool {
+		asked, isLeader, replicas, lastErr = 0, false, 0, nil
+		agreed := true
+		for i := range c.hosts {
+			ids[i], terms[i] = c.leader(i)
+			agreed = agreed && ids[i] != 0 && ids[i] == ids[0] && terms[i] == terms[0]
+		}
+		if !agreed {
+			return false
+		}
+		asked = ids[0]
+		h := c.hosts[asked-1]
+		// The first call enables the diagnostics that publish the progress.
+		if _, lastErr = h.DiagRemotes(transferShard); lastErr != nil {
+			return false
+		}
+		var info *ShardInfo
+		if info, lastErr = h.ShardInfo(transferShard); lastErr != nil {
+			return false
+		}
+		isLeader, replicas = info.IsLeader, len(info.Replicas)
+		return isLeader && info.Term == terms[0] && replicas > 0
+	}) {
+		c.t.Fatalf("no agreed leader reported follower progress in ShardInfo.Replicas; last try: "+
+			"hosts name leaders %v at terms %v; asked leader %d: IsLeader %v, %d Replicas, error %v",
+			ids, terms, asked, isLeader, replicas, lastErr)
+	}
+	return ids[0], terms[0]
+}
+
+// stillLeads reports whether hosts[x-1] leads at term by its Raft and by its
+// host's view, with follower progress published. It reads the state behind
+// ShardInfo, which hides all three on a paused or held replica.
+func (c *transferCluster) stillLeads(x, term uint64) bool {
 	c.t.Helper()
 	h := c.hosts[x-1]
-	if _, err := h.DiagRemotes(transferShard); err != nil {
-		c.t.Fatalf("DiagRemotes on the leader: %v", err)
+	ns, err := h.getNode(transferShard)
+	if err != nil {
+		c.t.Fatalf("getNode on replica %d: %v", x, err)
 	}
-	if !waitUntil(transferWait, func() bool {
-		info, err := h.ShardInfo(transferShard)
-		return err == nil && info.IsLeader && len(info.Replicas) > 0
-	}) {
-		c.t.Fatalf("leader %d never reported follower progress in ShardInfo.Replicas", x)
-	}
+	node := h.engine.GetNode(transferShard)
+	raftID, raftTerm := node.LeaderAndTerm()
+	viewID, viewTerm, isLeader := ns.leaderAndTerm()
+	return raftID == x && raftTerm == term &&
+		viewID == x && viewTerm == term && isLeader &&
+		len(node.ReplicaProgress()) > 0
 }
 
 // leadsNothing reads hosts[x-1] once and reports whether it shows no
@@ -141,25 +190,50 @@ func (c *transferCluster) assertLeadsNothing(x uint64, what string) {
 	}
 }
 
+// pauseLeader pauses the leader, whose ShardInfo reports follower progress,
+// and returns it. A replica that lost its leadership before the pause froze it
+// is resumed and the new leader is taken.
+func (c *transferCluster) pauseLeader() uint64 {
+	c.t.Helper()
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range statusLeaderTries {
+		x, term := c.leaderWithReplicas()
+		c.pauseReplica(done, x)
+		if c.stillLeads(x, term) {
+			return x
+		}
+		c.t.Logf("replica %d lost its leadership of term %d before it was paused", x, term)
+		ctx, cancelResume := context.WithTimeout(context.Background(), transferWait)
+		err := c.hosts[x-1].ResumeShard(ctx, transferShard)
+		cancelResume()
+		if err != nil {
+			c.t.Fatalf("ResumeShard on replica %d: %v", x, err)
+		}
+	}
+	c.t.Fatalf("the leader changed before each of %d pauses", statusLeaderTries)
+	return 0
+}
+
+// pauseReplica pauses hosts[x-1] with first, whose end leaves the shard
+// pausing, and then waits for the engine to stop stepping it.
+func (c *transferCluster) pauseReplica(first context.Context, x uint64) {
+	c.t.Helper()
+	_ = c.hosts[x-1].PauseShard(first, transferShard)
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	if err := c.hosts[x-1].PauseShard(ctx, transferShard); err != nil {
+		c.t.Fatalf("PauseShard: %v", err)
+	}
+}
+
 // TestHostStatus_PausedLeaderLeadsNothing pauses a leader whose ShardInfo
 // reports follower progress. The pause's ctx is done on entry, so the pause
 // does not wait for the hand-off and the frozen replica keeps the progress it
 // last published; it reports none of it.
 func TestHostStatus_PausedLeaderLeadsNothing(t *testing.T) {
 	c := newStatusCluster(t, nil, kv.NewMemoryCreateFunc())
-	x, _ := c.agreedLeader(transferWait)
-	c.awaitLeaderReplicas(x)
-
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = c.hosts[x-1].PauseShard(done, transferShard)
-	// The second call finds the shard paused and waits for the engine to
-	// stop stepping it.
-	ctx, cancelWait := context.WithTimeout(context.Background(), transferWait)
-	defer cancelWait()
-	if err := c.hosts[x-1].PauseShard(ctx, transferShard); err != nil {
-		t.Fatalf("PauseShard: %v", err)
-	}
+	x := c.pauseLeader()
 	c.assertLeadsNothing(x, "paused")
 	// HealthCheck counts no paused shard as not-ready.
 	if hs := c.hosts[x-1].HealthCheck(); slices.Contains(hs.NotReadyShards, uint64(transferShard)) {
@@ -181,6 +255,55 @@ func (d *sealingLogDB) SaveState(updates []logdb.Update) error {
 	return d.MemDB.SaveState(updates)
 }
 
+// holdLeader arms the log store of the leader, dbs[x-1] for replica x, and
+// proposes to it until the refused write holds it. It returns that replica,
+// with its store still armed. A replica that lost its leadership before it was
+// held is released and the new leader is taken.
+func (c *transferCluster) holdLeader(dbs []*sealingLogDB) uint64 {
+	c.t.Helper()
+	cmd, err := kv.EncodePut([]byte("held"), []byte("held"))
+	if err != nil {
+		c.t.Fatalf("EncodePut: %v", err)
+	}
+	for range statusLeaderTries {
+		x, term := c.leaderWithReplicas()
+		dbs[x-1].armed.Store(true)
+		if c.proposeUntilHeld(x, term, cmd) {
+			return x
+		}
+		c.t.Logf("replica %d lost its leadership of term %d before it was held", x, term)
+		dbs[x-1].armed.Store(false)
+	}
+	c.t.Fatalf("the leader changed before each of %d holds", statusLeaderTries)
+	return 0
+}
+
+// proposeUntilHeld proposes cmd to hosts[x-1], the leader of term, and waits
+// until it is held on a refused log write. It reports false if the replica
+// lost that leadership first.
+func (c *transferCluster) proposeUntilHeld(x, term uint64, cmd []byte) bool {
+	c.t.Helper()
+	h := c.hosts[x-1]
+	var proposer sync.WaitGroup
+	defer proposer.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), transferProposeTTL)
+	defer cancel()
+	proposer.Go(func() { _, _ = h.SyncPropose(ctx, transferShard, cmd) })
+
+	node := h.engine.GetNode(transferShard)
+	var leads bool
+	if !waitUntil(transferWait, func() bool {
+		// The hold is read first: a replica that leads term after it also led
+		// term when it was held.
+		held := node.IsSealHeld()
+		leads = c.stillLeads(x, term)
+		return held || !leads
+	}) {
+		c.t.Fatalf("leader %d was never held on the refused log write", x)
+	}
+	return leads
+}
+
 // TestHostStatus_SealHeldLeaderLeadsNothing holds the leader on a log write
 // the sealed barrier refused. The held replica reports no leader and no
 // follower progress while the other two elect a new leader.
@@ -192,27 +315,13 @@ func TestHostStatus_SealHeldLeaderLeadsNothing(t *testing.T) {
 	c := newStatusCluster(t, func(i int) []HostOption {
 		return []HostOption{WithLogDB(dbs[i])}
 	}, kv.NewMemoryCreateFunc())
-	x, _ := c.agreedLeader(transferWait)
-	c.awaitLeaderReplicas(x)
+	t.Cleanup(func() {
+		for _, db := range dbs {
+			db.armed.Store(false)
+		}
+	})
+	x := c.holdLeader(dbs)
 	held := c.hosts[x-1]
-	t.Cleanup(func() { dbs[x-1].armed.Store(false) })
-	dbs[x-1].armed.Store(true)
-
-	cmd, err := kv.EncodePut([]byte("held"), []byte("held"))
-	if err != nil {
-		t.Fatalf("EncodePut: %v", err)
-	}
-	var proposer sync.WaitGroup
-	defer proposer.Wait()
-	ctx, cancel := context.WithTimeout(context.Background(), transferProposeTTL)
-	defer cancel()
-	proposer.Go(func() { _, _ = held.SyncPropose(ctx, transferShard, cmd) })
-
-	if !waitUntil(transferWait, func() bool {
-		return held.engine.GetNode(transferShard).IsSealHeld()
-	}) {
-		t.Fatalf("leader %d was never held on the refused log write", x)
-	}
 	if !waitUntil(transferWait, func() bool {
 		var agreed uint64
 		for i := range c.hosts {

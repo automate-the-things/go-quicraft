@@ -120,8 +120,8 @@ func entriesOfSize(t *testing.T, n int, payload int, firstIndex uint64) []proto.
 // compressibleEntriesOfSize builds entries exactly as entriesOfSize does but
 // fills each command with zeros instead of random bytes.
 //
-// A batch only splits across frames when its members total more than
-// MaxFrameSize, so a test of the split has to build 16MB+ of messages — there
+// A batch only splits by size when its header and members total more than
+// MaxFrameSize, so a test of that split has to build 16MB+ of messages — there
 // is no smaller shape that reaches the branch. What that costs on the wire is
 // a free choice, because sendableGroup sizes the group on the UNCOMPRESSED
 // marshaled size (see frame.go) while sendFrame Snappy-compresses what it
@@ -150,7 +150,8 @@ func receivedEntries(h *testHandler) int {
 }
 
 // BenchmarkSendAdmission measures the send hot path's framing admission
-// control against the sizing pass it replaces. sendBatch computes each
+// control against the sizing pass it replaces. When the batch fits one frame,
+// as each case here does, sendBatch computes each
 // message's Size() exactly once (sendFrame is handed the result) just as the
 // single MessageBatch.Size() call did before, so the added cost is the
 // per-batch header sizing plus a few integer compares per message.

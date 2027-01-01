@@ -39,7 +39,7 @@ func TestSaveState_BatchLargerThanOneRecord(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	// Build a batch several times larger than one record can hold, using many
-	// small entries so the per-entry header overhead dominates.
+	// small entries so the per-entry headers add a third to the command bytes.
 	const entryCount = 2000
 	const cmdLen = 256
 	entries := make([]logdb.Entry, entryCount)

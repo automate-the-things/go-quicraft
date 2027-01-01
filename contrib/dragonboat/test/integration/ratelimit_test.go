@@ -139,23 +139,19 @@ func TestIntegration_DB_RateLimitCanBeTriggered(t *testing.T) {
 			continue
 		}
 
-		// Also check the result channel for dropped proposals.
+		// A dropped result does not show the rate limit: a proposal is also
+		// dropped for other reasons, such as a lost leader. Log it only.
 		select {
 		case result := <-rs.ResultC():
 			if result.Dropped() {
-				gotBusy = true
-				t.Logf("ErrSystemBusy triggered at iteration %d (proposal dropped)", i)
+				t.Logf("proposal %d was dropped", i)
 			}
-			rs.Release()
 		default:
 			// Result not ready yet -- that's expected for async proposals.
-			// Release will happen when the result is eventually consumed or
-			// the host shuts down.
-			rs.Release()
 		}
-		if gotBusy {
-			break
-		}
+		// Release gives up the result only: a proposal that is still queued
+		// stays queued and counts toward the limit once it is in the log.
+		rs.Release()
 	}
 
 	if !gotBusy {

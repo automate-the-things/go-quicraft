@@ -20,7 +20,7 @@ import (
 )
 
 // TestEngineErrors_Error verifies that each engine error type's message
-// carries the operation and every identifying field an operator triages it by.
+// contains the substrings its row lists.
 func TestEngineErrors_Error(t *testing.T) {
 	tests := []struct {
 		name string

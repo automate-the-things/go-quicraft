@@ -42,8 +42,8 @@ const wireTypesHeader = `# Wire types: the Message.Type, Entry.Type and ConfigCh
 `
 
 // wireTypeProbe asks the production encoder and decoder whether one type
-// value is accepted. It returns an error when the two directions disagree or
-// when either fails with anything but the kind's refusal error.
+// value is accepted. Its accepted method fails the test when the two directions
+// disagree or when either fails with anything but the kind's refusal error.
 type wireTypeProbe struct {
 	kind    string
 	refused error

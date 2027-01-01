@@ -52,8 +52,8 @@ func (d *importCleanupFailDB) compactCalls(shardID, replicaID uint64) int {
 }
 
 // TestImportSnapshot_SegmentCleanupFailureStillSucceeds: removing obsolete log
-// segments is the import's last step, taken once the restore is complete and
-// durable. A repeat of the import would be refused, so a failure there must not
+// segments is the import's last step on the log store, taken once the restore
+// is complete and durable. A repeat of the import would be refused, so a failure there must not
 // be reported as a failed import.
 func TestImportSnapshot_SegmentCleanupFailureStillSucceeds(t *testing.T) {
 	const shardID, replicaID uint64 = 7, 3

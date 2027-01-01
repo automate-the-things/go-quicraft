@@ -26,8 +26,9 @@ import (
 
 // The sentinel group pins production values: losing the "logdb: " prefix, or
 // aliasing two sentinels so errors.Is cannot tell them apart, both fail here.
-// That distinction is load-bearing — raft falls back to InstallSnapshot on
-// ErrCompacted and retries on ErrUnavailable.
+// That distinction is load-bearing — a follower rejects an append whose
+// previous entry is ErrCompacted, and drops one unanswered when an entry inside
+// its log is ErrUnavailable.
 
 func TestErrorMessagesContainPrefix(t *testing.T) {
 	sentinels := []struct {
@@ -151,6 +152,15 @@ func TestEntriesBelowCompactionFloorError(t *testing.T) {
 	var detail *EntriesBelowCompactionFloorError
 	if !errors.As(wrapped, &detail) || detail.FirstIndex != 5 {
 		t.Fatalf("errors.As through a wrapper lost the detail: %+v", detail)
+	}
+}
+
+// TestAtRestProtectionZeroValueIsUnprotected verifies that an unset value
+// reads as unprotected, never as one of the states that claim protection.
+func TestAtRestProtectionZeroValueIsUnprotected(t *testing.T) {
+	var zero AtRestProtection
+	if zero != AtRestUnprotected {
+		t.Fatalf("zero AtRestProtection = %v, want %v", zero, AtRestUnprotected)
 	}
 }
 

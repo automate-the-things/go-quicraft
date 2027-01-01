@@ -53,10 +53,9 @@ func hashingCreateFunc(shardID, replicaID uint64) interface{} {
 // the one failure Raft cannot: a state machine that is not a deterministic
 // function of the log.
 //
-// GetHash existed at every layer — sm.Hasher, rsm.StateMachine.GetHash, all
-// three wrappers, and both reference stores implement it order-independently —
-// but NO public API exposed it and nothing in the engine called it. The
-// mechanism that would catch replica divergence was dead code.
+// It runs one replica: Host.StateMachineHash must reach the state machine's
+// sm.Hasher, report the same hash and applied index for unchanged state, and
+// move both when a further entry is applied.
 func TestStateMachineHash_DetectsDivergentState(t *testing.T) {
 	h := newTestHost(t)
 

@@ -296,7 +296,8 @@ func WasSubmitted(err error) bool {
 // ErrRejected is here for membership calls specifically. On this path it has
 // one producer, raft.ErrPendingConfigChange, which Host.translateProposalError
 // documents as retryable in the same breath as it maps it: nothing entered the
-// log, so re-proposing once the pending change commits succeeds. A suite that
+// log, so re-proposing once the pending change commits succeeds. A leader that
+// has not committed an entry of its term yet answers the same. A suite that
 // issues a remove and an add back to back routinely has the add arrive while
 // the remove is still committing. It is NOT retryable on the propose path,
 // where ErrRejected is also what an expired client session maps to, which is

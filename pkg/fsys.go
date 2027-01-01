@@ -23,7 +23,8 @@ import (
 )
 
 // snapshotFile is the open-handle surface the snapshot persistence paths use.
-// Seek exists for the frame-epoch prescan in ReencryptSnapshotFile, Stat for
+// Seek exists for the frame-epoch prescan in ReencryptSnapshotFile and to
+// rewind the decrypt scratch, Stat for
 // the send path's declared-size check, and Name to recover a CreateTemp path.
 //
 // It is the engine's surface, aliased rather than restated, so snapshotFS
@@ -32,8 +33,9 @@ import (
 type snapshotFile = engine.SnapshotFile
 
 // snapshotFS abstracts exactly the filesystem operations the snapshot
-// persistence paths perform: receive/persist, save, export, import,
-// re-encrypt, and decrypt-for-send. Production always runs on osSnapshotFS,
+// persistence paths perform: receive/persist, recover, export, import,
+// re-encrypt, decrypt-for-send, relocate, and remove. The engine's save
+// writes through the os package directly. Production always runs on osSnapshotFS,
 // which delegates to the os package; tests substitute an implementation that
 // injects errors and models power loss, so the crash-safety sequence
 // (temp -> fsync -> rename -> directory fsync) is verified rather than
@@ -41,8 +43,8 @@ type snapshotFile = engine.SnapshotFile
 //
 // This is deliberately a SECOND, separate abstraction from waldb.FS and must
 // not be unified with it: waldb.FS belongs to one storage backend and carries
-// operations that backend needs (ReadDir, PreAllocate) while lacking the ones
-// here (CreateTemp, Rename, RemoveAll), and the public host layer must not
+// operations that backend needs (ReadDir) while lacking the ones
+// here (CreateTemp, MkdirTemp, RemoveAll), and the public host layer must not
 // take a dependency on a specific logdb backend's internals. Two narrow
 // consumer-defined interfaces for two different consumers is the intent.
 type snapshotFS interface {

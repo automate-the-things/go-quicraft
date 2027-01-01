@@ -1,7 +1,7 @@
 # Observability: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-12-23
+> notifications · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -170,10 +170,11 @@ No event reports a refused election. Detect a leaderless shard with
 `Host.LeaderID` or `ShardInfo.Health == ShardNoLeader`.
 
 `OnLeaderReady` fires once the shard's leader for `LeaderInfo.Term` has
-committed an entry of that term, which is when ReadIndex stops returning
-`ErrReadIndexNotReady`. It follows the `OnLeaderUpdated` for the same pair and
+committed an entry of that term. From then on a missing entry of that term no
+longer makes ReadIndex return `ErrReadIndexNotReady`. It follows the `OnLeaderUpdated` for the same pair and
 lasts until the next one, which also covers the same leader re-elected at a
-higher term, a case `OnLeaderLost` does not report. It never fires on a witness.
+higher term, a case `OnLeaderLost` does not report. It never fires on a witness,
+nor on a replica while its configured witness role disagrees with the membership.
 `Host.ShardReadReady` is its synchronous form. The contract is in
 [the host API](../multi-group-host/api.md#event-listener).
 
@@ -201,7 +202,7 @@ Delivery comes in two classes:
 | Class | Callbacks | Runs on | You may |
 |---|---|---|---|
 | dispatched | `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed`, `OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`, `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected` | one dispatcher goroutine holding no engine lock, FIFO | call any `Host` API, including `StopShard`, except `Close`, which waits for the dispatcher; move a call that waits for a later notification (`ExecuteOnLeader` while no leader is known) to another goroutine |
-| inline | every other callback | the goroutine that produced the event | return quickly; do not call a synchronous `Host` API that stops or unloads a shard |
+| inline | every other callback | the goroutine that produced the event; connection and snapshot-transfer callbacks on a helper goroutine the transport waits for | return quickly; do not call a synchronous `Host` API that stops or unloads a shard |
 
 There is no ordering guarantee between the two classes.
 

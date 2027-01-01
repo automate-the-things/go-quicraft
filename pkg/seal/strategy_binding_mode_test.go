@@ -60,8 +60,7 @@ func newBoundStrategies(t *testing.T, passphrase []byte) map[string]*SoftwareStr
 //
 // So the assertion is not "the getter echoes the field" but "the getter
 // predicts what unsealing with the WRONG passphrase does". A getter wired to
-// the wrong field, or inverted, disagrees with the observed behaviour here even
-// while the constructor test above could still be made to pass.
+// the wrong field, or inverted, disagrees with the observed behaviour here.
 func TestSoftwareStrategy_DeferredPassphrase_PredictsCredentialSemantics(t *testing.T) {
 	const correct = "correct-horse-battery-staple"
 	const wrong = "wrong-horse-battery-staple"

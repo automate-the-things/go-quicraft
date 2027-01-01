@@ -15,6 +15,7 @@
 package seal
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -34,6 +35,8 @@ import (
 
 	"github.com/jeremyhahn/go-enclave"
 	"golang.org/x/crypto/hkdf"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 )
 
 const (
@@ -141,10 +144,9 @@ const (
 // authentication (ErrDecryptionFailed). The embedded algID exists for
 // nonce-sizing and forensic/diagnostic purposes, not for runtime negotiation.
 // Because that one algorithm is a property of the DATA and not of the host,
-// Initialize records it in SealedRootKey.Algorithm and SetSealedRootKey refuses
-// a blob that disagrees with BarrierConfig.Algorithm, so a data directory moved
-// to a host whose CPU would auto-select differently is rejected by name rather
-// than read back as ErrDecryptionFailed on every record.
+// Initialize records it in SealedRootKey.Algorithm. A barrier with no configured
+// algorithm follows that record, and SetSealedRootKey refuses a blob that
+// disagrees with a configured one.
 //
 // Wire format (v2):
 //
@@ -262,11 +264,14 @@ type Barrier struct {
 	// via BarrierConfig.AEADProvider.
 	aeadProvider AEADProvider
 
-	// maxPlaintext is the configured algorithm's single-invocation plaintext
-	// ceiling, resolved once at construction because the algorithm is fixed for
-	// the barrier's lifetime (SetSealedRootKey refuses a blob that disagrees
-	// with it). It exists as a field rather than a call per Encrypt so the bound
-	// is one named value at the single place that enforces it; see
+	// algorithm is the AEAD in force: BarrierConfig.Algorithm, or when that is
+	// unset AES-256-GCM until a sealed root key is loaded and then the one it
+	// records. Guarded by mu.
+	algorithm SymmetricAlgorithm
+
+	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
+	// together with it. It exists as a field rather than a call per Encrypt so
+	// the bound is one named value at the single place that enforces it; see
 	// SymmetricAlgorithm.MaxPlaintextSize for why a bound is required at all.
 	maxPlaintext uint64
 
@@ -306,10 +311,28 @@ type Barrier struct {
 	firstBoot bool
 
 	// loadGeneration is the LoadGeneration this barrier CLAIMED — stamped by
-	// Initialize (1) or written by the claim step in Unseal (loaded + 1). It is
-	// the number a later observation is compared against, and it is guarded by
-	// b.mu like the rest of the sealed state.
+	// Initialize (1) or written by the claim step in Unseal (one above the
+	// higher of the loaded generation and this field). It is the number a later
+	// observation is compared against, and it is guarded by b.mu like the rest
+	// of the sealed state.
 	loadGeneration uint64
+
+	// claimedState is a private copy of the state that last carried this
+	// barrier's claim to the StatePersister (Unseal or a live reload), nil
+	// before the first. persistBackoffState writes it in place of a loaded blob
+	// that is the same state from before the claim. Cleared by Reset. Guarded
+	// by mu.
+	claimedState *SealedRootKey
+
+	// verifiedEpochFloor is the highest epoch a root key has verified in this
+	// process: set by Initialize, raised by a successful Unseal (after the
+	// StateMAC check), a durable Rotate and a live reload whose StateMAC this
+	// barrier's root key checked, and cleared by Reset. SetSealedRootKey
+	// refuses a blob below it (with BarrierConfig.MinEpoch as its lower bound).
+	// An epoch adopted unchecked (a reload into a sealed barrier, a failed or
+	// no-encryption Unseal) never raises it, so one forged blob cannot make the
+	// genuine one look like a rollback. Guarded by mu.
+	verifiedEpochFloor uint64
 
 	// superseded records that a blob naming a generation above b.loadGeneration
 	// was observed, i.e. another loader has taken this sealed state. It is an
@@ -318,6 +341,23 @@ type Barrier struct {
 	// b.unsealed; every write path re-checks it under the lock it already
 	// holds. Once set it is never cleared — see ErrBarrierSuperseded.
 	superseded atomic.Bool
+
+	// supersededBy is the highest generation observed when superseded was set,
+	// the claim this barrier lost to. Guarded by mu.
+	supersededBy uint64
+
+	// errorTextTurn holds one token while the text of an error of the embedder's
+	// code is built (errorText) or a record that holds such an error is written
+	// (writeValueRecord), so that one goroutine at a time calls a text method or a
+	// LogValue method for this barrier. It is separate from mu, which the method
+	// may need.
+	errorTextTurn chan struct{}
+
+	// holdRecords is true while a method that writes its log records after it
+	// released mu runs (runLocked), and heldRecords are the records so far. Both
+	// guarded by mu; see recordLocked.
+	holdRecords bool
+	heldRecords []func()
 
 	// Brute-force protection state.
 	failedAttempts int64
@@ -385,16 +425,57 @@ type Barrier struct {
 // Detected canary corruption is returned by Destroy as an error, not a panic
 // (go-enclave's Destroy never panics), and is logged here like any other
 // refused release.
+//
+// The release is done when this returns; the warning goes through
+// supervise.LogContained. Some callers hold the barrier's lock, and some are
+// deferred while a panic unwinds: a log handler that uses the barrier must not
+// block them, and one that panics must not replace that panic. It is for code
+// that has no Barrier. A method of Barrier uses releaseRootKeyLocked when it
+// holds the write lock, and releaseRootKey otherwise.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return
 	}
 	if err := e.Destroy(); err != nil {
-		slog.Warn("quicraft/seal: locked memory release was refused or ran without a wipe",
-			"enclave", what,
-			"error", err,
-		)
+		supervise.LogContained(func() { warnEnclaveRelease(slog.Warn, what, err) })
 	}
+}
+
+// releaseRootKeyLocked is releaseEnclave for the opened root key and a caller
+// that holds b.mu (write lock): the warning goes through recordLocked, so in a method that uses
+// runLocked it is a record of that call and keeps its place among the others.
+func (b *Barrier) releaseRootKeyLocked(e enclave.ByteAccess) {
+	if e == nil {
+		return
+	}
+	if err := e.Destroy(); err != nil {
+		b.recordValueLocked(slog.LevelWarn, err, func(log logFunc, logged any) { warnEnclaveRelease(log, "root key", logged) })
+	}
+}
+
+// releaseRootKey is releaseEnclave for the opened root key and a caller that
+// does not hold the write lock. The warning is a record that holds an error
+// value (writeValueRecord), so it is written in the barrier's turn. It goes
+// through supervise.LogContained, so the caller waits neither for the turn nor
+// for the log handler.
+func (b *Barrier) releaseRootKey(e enclave.ByteAccess) {
+	if e == nil {
+		return
+	}
+	if err := e.Destroy(); err != nil {
+		supervise.LogContained(func() {
+			b.writeValueRecord(slog.LevelWarn, err, func(log logFunc, logged any) { warnEnclaveRelease(log, "root key", logged) })
+		})
+	}
+}
+
+// warnEnclaveRelease writes the warning of releaseEnclave with log. logged is
+// the error, or what stands for it.
+func warnEnclaveRelease(log logFunc, what string, logged any) {
+	log("quicraft/seal: locked memory release was refused or ran without a wipe",
+		"enclave", what,
+		"error", logged,
+	)
 }
 
 // freezeEnclave makes e read-only through its Freezer capability. A handle
@@ -419,11 +500,28 @@ func releaseSealed(s enclave.Sealed, what string) {
 		return
 	}
 	if err := s.Destroy(); err != nil {
-		slog.Warn("quicraft/seal: sealed key release failed",
-			"enclave", what,
-			"error", err,
-		)
+		supervise.LogContained(func() { warnSealedRelease(slog.Warn, what, err) })
 	}
+}
+
+// releaseSealedLocked is releaseSealed for a caller that holds b.mu (write
+// lock), as releaseRootKeyLocked is for releaseEnclave.
+func (b *Barrier) releaseSealedLocked(s enclave.Sealed, what string) {
+	if s == nil {
+		return
+	}
+	if err := s.Destroy(); err != nil {
+		b.recordValueLocked(slog.LevelWarn, err, func(log logFunc, logged any) { warnSealedRelease(log, what, logged) })
+	}
+}
+
+// warnSealedRelease writes the warning of releaseSealed with log. logged is the
+// error, or what stands for it.
+func warnSealedRelease(log logFunc, what string, logged any) {
+	log("quicraft/seal: sealed key release failed",
+		"enclave", what,
+		"error", logged,
+	)
 }
 
 // EpochBarrier is an alias for Barrier. Use this name in new code to
@@ -436,7 +534,8 @@ type EpochBarrier = Barrier
 // derivation, ensuring cryptographic isolation between clusters. Two clusters
 // with identical root keys but different deployment IDs produce independent DEKs.
 //
-// The config.Algorithm selects the symmetric encryption algorithm. Both AEAD
+// The config.Algorithm selects the symmetric encryption algorithm; unset follows
+// the sealed root key (see BarrierConfig.Algorithm). Both AEAD
 // safety trackers (InvocationCounter and NonceTracker) are initialized from config.
 //
 // It returns the error from BarrierConfig.Validate when the configuration is
@@ -490,6 +589,11 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		ap = NewSoftwareAEADProvider()
 	}
 
+	alg := config.Algorithm
+	if alg == 0 {
+		alg = SelectOptimalAlgorithm(false)
+	}
+
 	return &Barrier{
 		config:         config,
 		state:          barrierUninitialized,
@@ -498,10 +602,12 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		ciphers:        make(map[uint64]cipher.AEAD),
 		knownEpochs:    make(map[uint64]struct{}),
 		inFlightEpochs: make(map[uint64]int64),
+		errorTextTurn:  make(chan struct{}, 1),
 		invocations:    ic,
 		nonceTracker:   nt,
 		aeadProvider:   ap,
-		maxPlaintext:   config.Algorithm.MaxPlaintextSize(),
+		algorithm:      alg,
+		maxPlaintext:   alg.MaxPlaintextSize(),
 		timeNow:        time.Now,
 		randReader:     rand.Reader,
 		lockRootKey:    enclave.NewMemorySized,
@@ -558,8 +664,25 @@ func (b *Barrier) ShouldRotateKey() bool {
 	return b.invocations.ShouldRotate()
 }
 
-// Config returns the barrier's configuration.
+// Config returns the barrier's configuration as it was given: an unset
+// Algorithm reads as unset. The method Algorithm returns the software barrier's.
 func (b *Barrier) Config() BarrierConfig { return b.config }
+
+// Algorithm returns the AEAD of the software barrier: that of the current epoch
+// after Initialize or SetSealedRootKey, and before both the one a new barrier
+// takes.
+//
+// It returns a value in every mode, also where the barrier does not encrypt with
+// it: with StrategyNone the barrier writes plaintext, and a delegated encryptor
+// chooses its own cipher, which the barrier does not know. Before reporting the
+// value as active, check on the unsealed barrier that IsHardwareMode is false;
+// where it is true, IsPlaintextMode tells plaintext from a delegated encryptor.
+// Both are false while the barrier is sealed, whatever the strategy.
+func (b *Barrier) Algorithm() SymmetricAlgorithm {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.algorithm
+}
 
 // Initialize generates a 32-byte root key, derives the initial DEK via
 // HKDF-SHA256, seals the root key using the provided strategy, and
@@ -578,9 +701,12 @@ func (b *Barrier) Config() BarrierConfig { return b.config }
 // to the uninitialized state to roll back an initialization the caller could
 // not complete.
 func (b *Barrier) Initialize(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(func() error { return b.initializeLocked(ctx, strategy, creds) })
+}
 
+// initializeLocked is the body of Initialize. The caller must hold b.mu (write
+// lock).
+func (b *Barrier) initializeLocked(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
 	if b.state != barrierUninitialized {
 		return ErrBarrierAlreadyInit
 	}
@@ -612,7 +738,7 @@ func (b *Barrier) Initialize(ctx context.Context, strategy SealingStrategy, cred
 	if rootEnc == nil {
 		return &Error{Strategy: "initialize", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer releaseEnclave(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	// Everything that touches the root key runs inside the borrow, so a Destroy
 	// cannot unmap the pages underneath it. Nesting a second enclave operation in
@@ -662,10 +788,9 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	sealed.HKDFVersion = b.hkdfVersion
 	// Record the data-path AEAD. It is a derivation input (HKDFV2 domain
 	// separator) and the cipher Decrypt selects by epoch, and nothing else on
-	// disk names it, so a blob that does not carry it cannot be moved to a host
-	// whose CPU makes SelectOptimalAlgorithm choose differently without every
-	// read failing as ErrDecryptionFailed. See SealedRootKey.Algorithm.
-	sealed.Algorithm = b.config.Algorithm
+	// disk names it: a barrier with no configured algorithm follows this record.
+	// See SealedRootKey.Algorithm.
+	sealed.Algorithm = b.algorithm
 	// Authenticate the metadata just written. Everything above this line is
 	// plaintext beside the root-key ciphertext and covered by nothing; the MAC
 	// is what makes Epoch and KnownEpochs unforgeable to anyone who does not
@@ -688,7 +813,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// Resolve the context-binding capability BEFORE any state transition, so a
 	// deployment that requires positional binding is refused at setup rather
 	// than on its first context-bearing write.
-	binding := contextBindingFor(hwEnc, strategy.ID() == StrategyNone, b.randReader)
+	binding := b.contextBindingFor(hwEnc, strategy.ID() == StrategyNone)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -723,6 +848,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		}
 		b.salt = salt
 		b.epoch = initialEpoch
+		b.verifiedEpochFloor = initialEpoch
 		b.knownEpochs[initialEpoch] = struct{}{}
 		b.sealed = sealed
 		b.loadGeneration = firstLoadGeneration
@@ -730,8 +856,10 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.firstBoot = true
-		b.logDelegatedMode("initialize", binding)
-		slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		b.recordDelegatedModeLocked("initialize", binding)
+		b.recordLocked(func() {
+			slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		})
 		return nil
 	}
 
@@ -755,7 +883,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	}
 	rootPK, err := enclave.NewSealed(ctx, rootKey)
 	if err != nil {
-		releaseSealed(dekPK, "initial DEK")
+		b.releaseSealedLocked(dekPK, "initial DEK")
 		return &Error{Strategy: "initialize", Err: err}
 	}
 
@@ -763,6 +891,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	b.rootKey = rootPK
 	b.salt = salt
 	b.epoch = initialEpoch
+	b.verifiedEpochFloor = initialEpoch
 	b.currentDEK = dekPK
 	b.cipher = aead
 	b.deks[initialEpoch] = dekPK
@@ -780,7 +909,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// advances or another blob is loaded over it.
 	b.firstBoot = true
 
-	slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", b.config.Algorithm.String())
+	algorithm := b.algorithm.String()
+	b.recordLocked(func() { slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", algorithm) })
 	return nil
 }
 
@@ -888,23 +1018,135 @@ func abandonedWithoutVerdict(ctx context.Context, err error) bool {
 // deployment that never purges walks toward MaxKnownEpochs; the engine's
 // retention-driven purge is what keeps the set bounded.
 //
-// Unseal also CLAIMS the blob: it writes back SealedRootKey.LoadGeneration + 1
-// through the StatePersister before the barrier will encrypt, so a later loader
+// Unseal also CLAIMS the blob: it writes back a SealedRootKey.LoadGeneration one
+// above both the blob's and the highest this barrier has held, through the
+// StatePersister before the barrier will encrypt, so a later loader
 // can tell that this one was here. The claim is what makes ErrBarrierSuperseded
 // possible; see claimLoadGenerationLocked for what it does and does not detect,
 // and for the modes (delegated, no-encryption, no persister) in which it is
 // inert.
 func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(func() error { return b.unsealLocked(ctx, strategy, creds) })
+}
 
+// runLocked runs op with the exclusive write lock held and returns its error.
+// The log records op makes with recordLocked are written, in their order, after
+// the lock is released, on the calling goroutine, and before runLocked returns.
+// The text of a StatePersistError is built there too.
+//
+// The log handler is the embedder's code and may call any method of the barrier,
+// also one that writes records of its own. Those reach the handler before the
+// nested call returns, inside the Handle call that made it. So a handler that
+// holds a lock of its own during Handle must not call such a method while it
+// holds that lock.
+func (b *Barrier) runLocked(op func() error) error {
+	records, err := b.holdRecordsDuring(op)
+	for _, write := range records {
+		writeRecord(write)
+	}
+	return b.finishPersistError(err)
+}
+
+// holdRecordsDuring is the part of runLocked that holds the lock. It returns the
+// records op made. When op does not return, because embedder code it called
+// panicked, they go through supervise.LogContained instead, so that the log
+// handler cannot replace that panic.
+func (b *Barrier) holdRecordsDuring(op func() error) (records []func(), err error) {
+	b.mu.Lock()
+	b.holdRecords = true
+	returned := false
+	defer func() {
+		records = b.heldRecords
+		b.holdRecords, b.heldRecords = false, nil
+		b.mu.Unlock()
+		if !returned {
+			for _, write := range records {
+				supervise.LogContained(write)
+			}
+		}
+	}()
+	err = op()
+	returned = true
+	return nil, err
+}
+
+// writeRecord calls write and ends a panic of the log handler here, as
+// supervise.LogContained does: the operation the record is about is over.
+func writeRecord(write func()) {
+	defer func() { _ = recover() }()
+	write()
+}
+
+// recordLocked takes a log record of a method that holds the lock. write must
+// read no state of the barrier but what nothing changes after NewBarrier
+// (b.config, b.errorTextTurn): it runs later and without the lock, on the calling goroutine once
+// runLocked released the lock, or through supervise.LogContained in a method that
+// does not use runLocked. The records of one call keep their order. The caller
+// must hold b.mu (write lock).
+func (b *Barrier) recordLocked(write func()) {
+	if b.holdRecords {
+		b.heldRecords = append(b.heldRecords, write)
+		return
+	}
+	supervise.LogContained(write)
+}
+
+// recordValueLocked is recordLocked for a record of level that holds value, an
+// error of the embedder's code; see writeValueRecord. The caller must hold b.mu
+// (write lock).
+func (b *Barrier) recordValueLocked(level slog.Level, value any, write func(log logFunc, logged any)) {
+	b.recordLocked(func() { b.writeValueRecord(level, value, write) })
+}
+
+// logFunc writes one log record with the arguments of slog.Warn and slog.Error.
+// The source position of the record is the line that calls the logFunc.
+type logFunc func(message string, args ...any)
+
+// writeValueRecord calls write to log one record of level that holds value, an
+// error of the embedder's code or nil. write passes the message and the
+// attributes to log, and gets value itself, so a log handler can recognise its
+// type and slog resolves its LogValue method. Handlers call the methods of value
+// while they format it, so the record is written in the turn errorText takes
+// too: calls that got the same value do not run its methods at once. When the
+// turn is not free within errorTextWait, for example because the handler of such
+// a record called the barrier, write gets the type of value instead.
+//
+// The handler of slog.Default is asked once whether level is enabled, and the
+// record goes to that handler. A record of a level that is not enabled is not
+// written and takes no turn. The caller must not hold the barrier's lock.
+func (b *Barrier) writeValueRecord(level slog.Level, value any, write func(log logFunc, logged any)) {
+	ctx, h := context.Background(), slog.Default().Handler()
+	if !h.Enabled(ctx, level) {
+		return
+	}
+	log := func(message string, args ...any) {
+		var pcs [1]uintptr
+		runtime.Callers(2, pcs[:]) // skips runtime.Callers and this function
+		r := slog.NewRecord(time.Now(), level, message, pcs[0])
+		r.Add(args...)
+		_ = h.Handle(ctx, r) // as slog.Warn and slog.Error do
+	}
+	if value == nil {
+		write(log, nil)
+		return
+	}
+	if !b.takeErrorTextTurn() {
+		write(log, fmt.Sprintf("%T", value))
+		return
+	}
+	defer func() { <-b.errorTextTurn }()
+	write(log, value)
+}
+
+// unsealLocked is the body of Unseal. The caller must hold b.mu (write lock).
+func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
 	if err := b.unsealPreconditionLocked(); err != nil {
 		return err
 	}
 
 	// A caller that has already stopped waiting is refused before the backoff
 	// check and before the strategy: nothing is attempted, so nothing is
-	// counted and nothing is written — not even the clock re-anchor below.
+	// counted, and not even the clock is re-anchored below.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -919,9 +1161,12 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		// unseal independently of any attacker. Treat a non-monotonic clock as
 		// satisfying the delay and re-anchor lastFailedAt to now so subsequent
 		// backoff intervals are measured from a sane baseline.
+		//
+		// In memory only: nothing has checked the loaded blob yet. The new time
+		// reaches storage with the claim or with a counted failure, and an
+		// Unseal refused before the claim with no failure counted writes nothing.
 		if elapsed < 0 {
 			b.lastFailedAt = b.timeNow()
-			b.persistBackoffState()
 		} else if elapsed < b.backoffDelay() {
 			return ErrUnsealBackoff
 		}
@@ -970,10 +1215,11 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		b.failedAttempts++
 		b.lastFailedAt = b.timeNow()
 		b.persistBackoffState()
-		if b.failedAttempts >= bruteForceErrorThreshold {
-			slog.Error("barrier unseal failed", "attempt", b.failedAttempts)
-		} else if b.failedAttempts >= bruteForceThreshold {
-			slog.Warn("barrier unseal failed", "attempt", b.failedAttempts)
+		attempt := b.failedAttempts
+		if attempt >= bruteForceErrorThreshold {
+			b.recordLocked(func() { slog.Error("barrier unseal failed", "attempt", attempt) })
+		} else if attempt >= bruteForceThreshold {
+			b.recordLocked(func() { slog.Warn("barrier unseal failed", "attempt", attempt) })
 		}
 		return err
 	}
@@ -996,9 +1242,9 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		if hwErr != nil {
 			return hwErr
 		}
-		// Eager, because the defer does not fire until after the ten field
-		// assignments, the persister call and the two slog lines below — and
-		// slog handlers are the CONSUMER's code, which may do I/O. NoneStrategy
+		// Eager, because the defer does not fire until after the field
+		// assignments and the persister call below — and the StatePersister is
+		// the CONSUMER's code, which may do I/O. NoneStrategy
 		// returns an empty key so there is nothing here to erase, but this
 		// branch is gated on strategy.ID() precisely so a consumer's own
 		// no-encryption strategy can reach it, and that one's key is its own.
@@ -1010,7 +1256,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		}
 		// No-encryption mode can never satisfy a demand for authenticated
 		// positional binding: there is no AEAD to bind anything to.
-		binding := contextBindingFor(hwEnc, true, b.randReader)
+		binding := b.contextBindingFor(hwEnc, true)
 		if err := b.checkContextAADPolicy(binding); err != nil {
 			return err
 		}
@@ -1031,8 +1277,10 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		b.failedAttempts = 0
 		b.lastFailedAt = time.Time{}
 		b.persistBackoffState()
-		b.logDelegatedMode("unseal", binding)
-		slog.Info("barrier unsealed (no-encryption mode)", "context_binding", binding.String())
+		b.recordDelegatedModeLocked("unseal", binding)
+		b.recordLocked(func() {
+			slog.Info("barrier unsealed (no-encryption mode)", "context_binding", binding.String())
+		})
 		return nil
 	}
 
@@ -1070,7 +1318,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 	if rootEnc == nil {
 		return &Error{Strategy: "unseal", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer releaseEnclave(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	return rootEnc.WithBytes(func(rootKey []byte) error {
 		copy(rootKey, heapKey)
@@ -1101,6 +1349,13 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	if err := b.verifySealedStateMAC(rootKey); err != nil {
 		return err
 	}
+	// The root key has now verified the loaded epoch, so it becomes the
+	// in-process rollback floor at once, before anything below can fail: an
+	// Unseal that authenticates the blob and then fails (a refused claim, a
+	// refused allocation) leaves the barrier sealed, and a later
+	// SetSealedRootKey must still refuse an older authentic backup. This raises
+	// only the in-process floor: no Unseal calls VerifiedEpochHook.
+	b.raiseVerifiedEpochFloorLocked(b.epoch)
 
 	// Check if strategy provides a hardware encryptor.
 	hwEnc, hwErr := strategy.BarrierEncryptor(ctx, rootKey)
@@ -1110,7 +1365,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 
 	// Resolve the context-binding capability BEFORE any state transition; a
 	// deployment that requires positional binding must be refused at setup.
-	binding := contextBindingFor(hwEnc, false, b.randReader)
+	binding := b.contextBindingFor(hwEnc, false)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -1131,13 +1386,22 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 		}
 		b.hwEncryptor = hwEnc
 		b.rootKey = rootPK
+		// No claim on this path, so the MAC-verified loaded generation is the
+		// one the supersession check compares against (SetSealedRootKey does
+		// not adopt an unchecked one).
+		if b.sealed != nil {
+			b.loadGeneration = b.sealed.LoadGeneration
+		}
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.failedAttempts = 0
 		b.lastFailedAt = time.Time{}
 		b.persistBackoffState()
-		b.logDelegatedMode("unseal", binding)
-		slog.Info("barrier unsealed (hardware mode)", "epoch", b.epoch, "context_binding", binding.String())
+		b.recordDelegatedModeLocked("unseal", binding)
+		epoch := b.epoch
+		b.recordLocked(func() {
+			slog.Info("barrier unsealed (hardware mode)", "epoch", epoch, "context_binding", binding.String())
+		})
 		return nil
 	}
 
@@ -1176,7 +1440,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	newCiphers := make(map[uint64]cipher.AEAD)
 	failed := func(err error) error {
 		for _, pk := range newDEKs {
-			releaseSealed(pk, "unsealed epoch DEK")
+			b.releaseSealedLocked(pk, "unsealed epoch DEK")
 		}
 		return err
 	}
@@ -1237,14 +1501,31 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	// encrypt under the loaded one.
 	b.resolveInvocationBudget(ctx)
 
-	slog.Info("barrier unsealed", "epoch", b.epoch, "algorithm", b.config.Algorithm.String())
+	epoch, algorithm := b.epoch, b.algorithm.String()
+	b.recordLocked(func() { slog.Info("barrier unsealed", "epoch", epoch, "algorithm", algorithm) })
 	return nil
 }
 
+// recordDelegatedModeLocked is logDelegatedMode through recordLocked. The record
+// is written without the lock, so it reads a copy of the fields it names. The
+// caller must hold b.mu (write lock).
+func (b *Barrier) recordDelegatedModeLocked(phase string, binding ContextBinding) {
+	setup := &Barrier{
+		config:                 b.config,
+		epoch:                  b.epoch,
+		strategyID:             b.strategyID,
+		strategyHardwareBacked: b.strategyHardwareBacked,
+	}
+	b.recordLocked(func() { setup.logDelegatedMode(phase, binding) })
+}
+
 // claimLoadGenerationLocked takes ownership of the sealed blob by writing back
-// LoadGeneration + 1, and is what lets a later loader discover that this
-// barrier was here. The caller must hold b.mu and must pass the plaintext root
-// key, which is needed to re-stamp the metadata MAC over the new generation.
+// a LoadGeneration one above both the blob's and the highest this barrier has
+// held, and is what lets a later loader discover that this barrier was here.
+// The caller must hold b.mu and must pass the plaintext root key, which is
+// needed to re-stamp the metadata MAC over the new generation. The largest
+// generation has no successor, so it is refused with ErrInvalidSealedKey
+// (wrapped) before anything is persisted.
 //
 // WHAT THE FENCE DETECTS. Two barriers loaded from one blob derive the same
 // epoch DEK with two zeroed invocation counters (see resolveInvocationBudget),
@@ -1283,38 +1564,63 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 	}
 	persist := b.config.StatePersister
 	if persist == nil {
-		slog.Warn("quicraft/seal: no StatePersister, so the load-generation fence is inert; "+
-			"a second process loading this same sealed blob cannot be detected",
-			"epoch", b.epoch,
-			"load_generation", b.sealed.LoadGeneration,
-			"deployment_id", b.config.DeploymentID,
-			"remedy", "configure BarrierConfig.StatePersister so each load can claim the blob",
-		)
+		epoch, loaded := b.epoch, b.sealed.LoadGeneration
+		b.recordLocked(func() {
+			slog.Warn("quicraft/seal: no StatePersister, so the load-generation fence is inert; "+
+				"a second process loading this same sealed blob cannot be detected",
+				"epoch", epoch,
+				"load_generation", loaded,
+				"deployment_id", b.config.DeploymentID,
+				"remedy", "configure BarrierConfig.StatePersister so each load can claim the blob",
+			)
+		})
 		b.loadGeneration = b.sealed.LoadGeneration
 		return nil
 	}
 
-	claim := b.sealed.LoadGeneration + 1
+	// Above the highest generation this barrier has held as well: a sealed
+	// reload may have loaded a blob from before its own last claim.
+	held := max(b.sealed.LoadGeneration, b.loadGeneration)
+	if held == math.MaxUint64 {
+		epoch, loaded, claimed := b.epoch, b.sealed.LoadGeneration, b.loadGeneration
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: unseal refused; the load generation is the largest one and has no successor to claim",
+				"epoch", epoch,
+				"load_generation", loaded,
+				"claimed_generation", claimed,
+				"deployment_id", b.config.DeploymentID,
+			)
+		})
+		return fmt.Errorf("quicraft/seal: cannot claim above load generation %d: %w", held, ErrInvalidSealedKey)
+	}
+	claim := held + 1
 
 	// Persist a private copy first, exactly as Rotate does: the live state must
 	// not advance to a claim that never reached storage, or this barrier would
 	// believe it holds a generation the next loader will hand out again.
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.LoadGeneration = claim
+	// The backoff state in force, a clock re-anchored by this Unseal included.
+	candidate.FailedAttempts, candidate.LastFailedUnixNano = b.backoffStateLocked()
 	if macErr := b.restampStateMACLocked(rootKey, candidate); macErr != nil {
 		return macErr
 	}
 	if perr := persist(cloneSealedRootKey(candidate)); perr != nil {
-		slog.Error("quicraft/seal: unseal aborted; the load-generation claim was not persisted",
-			"epoch", b.epoch,
-			"claim", claim,
-			"error", perr,
-		)
-		return &StatePersistError{Op: "claim", Epoch: b.epoch, Err: perr}
+		// The caller gets perr, so the record names its type, as in rotateLocked.
+		epoch, errorType := b.epoch, fmt.Sprintf("%T", perr)
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: unseal aborted; the load-generation claim was not persisted",
+				"epoch", epoch,
+				"claim", claim,
+				"error_type", errorType,
+			)
+		})
+		return &StatePersistError{Op: "claim", Epoch: b.epoch, Err: perr, unfinished: true}
 	}
 
 	b.sealed = candidate
 	b.loadGeneration = claim
+	b.claimedState = cloneSealedRootKey(candidate)
 	return nil
 }
 
@@ -1351,14 +1657,16 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 			// derives this very DEK and also starts from zero. Naming the
 			// assumption in the log is what makes an operator who is running two
 			// writers over one data directory able to recognise it here.
-			slog.Warn("AEAD invocation count for the loaded epoch is unrecoverable; "+
-				"rotated to a fresh epoch whose count is zero FOR THIS PROCESS (sound only "+
-				"if this process is the sole writer of the sealed blob)",
-				"from_epoch", newEpoch-1,
-				"epoch", newEpoch,
-				"limit", limit,
-				"requires", "exclusive ownership of the persisted sealed root key",
-			)
+			b.recordLocked(func() {
+				slog.Warn("AEAD invocation count for the loaded epoch is unrecoverable; "+
+					"rotated to a fresh epoch whose count is zero FOR THIS PROCESS (sound only "+
+					"if this process is the sole writer of the sealed blob)",
+					"from_epoch", newEpoch-1,
+					"epoch", newEpoch,
+					"limit", limit,
+					"requires", "exclusive ownership of the persisted sealed root key",
+				)
+			})
 			// This forced rotation is what grows KnownEpochs by one PER
 			// RESTART, and SetSealedRootKey refuses to load a blob naming more
 			// than MaxKnownEpochs. rotateLocked refuses the rotation once the
@@ -1370,34 +1678,47 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 			// a crash loop, which reaches 4096 in minutes rather than years —
 			// therefore walks into a node that cannot write. Warn while there
 			// is still room to act rather than at the point of failure.
-			if len(b.knownEpochs) > MaxKnownEpochs/2 {
-				slog.Error("quicraft/seal: the known-epoch set is approaching the "+
-					"load-time bound; a blob naming more than MaxKnownEpochs epochs "+
-					"CANNOT BE LOADED, and every restart adds one",
-					"known_epochs", len(b.knownEpochs),
-					"limit", MaxKnownEpochs,
-					"remedy", "call PurgeEpochsBefore with the minimum live epoch on a retention schedule",
-				)
+			if known := len(b.knownEpochs); known > MaxKnownEpochs/2 {
+				b.recordLocked(func() {
+					slog.Error("quicraft/seal: the known-epoch set is approaching the "+
+						"load-time bound; a blob naming more than MaxKnownEpochs epochs "+
+						"CANNOT BE LOADED, and every restart adds one",
+						"known_epochs", known,
+						"limit", MaxKnownEpochs,
+						"remedy", "call PurgeEpochsBefore with the minimum live epoch on a retention schedule",
+					)
+				})
 			}
 			return
 		}
-		slog.Error("AEAD invocation count for the loaded epoch is unrecoverable and the rotation "+
-			"that would restore a provable budget failed; encryption is now refused",
-			"epoch", b.epoch,
-			"error", err,
-		)
+		// The lock is held: err is named by its type, for the reason rotateLocked
+		// gives.
+		attrs := []any{"epoch", b.epoch, "error_type", fmt.Sprintf("%T", err)}
+		// The type of a sentinel says nothing, and this one has a number an
+		// operator needs. Compared with ==: errors.Is could call a method of a
+		// foreign error, and rotateLocked returns this one unwrapped.
+		if err == ErrKnownEpochsExhausted {
+			attrs = append(attrs, "known_epochs", len(b.knownEpochs))
+		}
+		b.recordLocked(func() {
+			slog.Error("AEAD invocation count for the loaded epoch is unrecoverable and the rotation "+
+				"that would restore a provable budget failed; encryption is now refused", attrs...)
+		})
 	}
 
 	b.invocations.Seed(limit)
-	slog.Error("AEAD invocation budget for the current epoch is unrecoverable after restart and the "+
-		"epoch cannot rotate; encryption is refused until it does (decryption is unaffected)",
-		"epoch", b.epoch,
-		"seeded_count", limit,
-		"limit", limit,
-		"cause", ErrInvocationBudgetUnknown.Error(),
-		"remedy", "configure BarrierConfig.StatePersister so the epoch can rotate, or inject an "+
-			"InvocationCounter that persists its own count across restarts",
-	)
+	epoch := b.epoch
+	b.recordLocked(func() {
+		slog.Error("AEAD invocation budget for the current epoch is unrecoverable after restart and the "+
+			"epoch cannot rotate; encryption is refused until it does (decryption is unaffected)",
+			"epoch", epoch,
+			"seeded_count", limit,
+			"limit", limit,
+			"cause", ErrInvocationBudgetUnknown.Error(),
+			"remedy", "configure BarrierConfig.StatePersister so the epoch can rotate, or inject an "+
+				"InvocationCounter that persists its own count across restarts",
+		)
+	})
 }
 
 // seal zeroes the root key and all DEKs from memory, transitioning the
@@ -1408,9 +1729,11 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 // ErrBarrierSealed storms, or Host.EmergencySeal(), which deliberately does
 // not.
 func (b *Barrier) seal() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(b.sealLocked)
+}
 
+// sealLocked is the body of seal. The caller must hold b.mu (write lock).
+func (b *Barrier) sealLocked() error {
 	if b.state != barrierUnsealed {
 		return ErrBarrierSealed
 	}
@@ -1425,10 +1748,10 @@ func (b *Barrier) seal() error {
 	//
 	// It does NOT touch an enclave a previous Open handed out: those belong to
 	// their callers, which Destroy them on their own paths.
-	releaseSealed(b.rootKey, "root key")
-	releaseSealed(b.currentDEK, "current DEK")
+	b.releaseSealedLocked(b.rootKey, "root key")
+	b.releaseSealedLocked(b.currentDEK, "current DEK")
 	for epoch, dek := range b.deks {
-		releaseSealed(dek, "epoch DEK")
+		b.releaseSealedLocked(dek, "epoch DEK")
 		delete(b.deks, epoch)
 	}
 
@@ -1453,7 +1776,7 @@ func (b *Barrier) seal() error {
 	b.state = barrierSealed
 	b.setUnsealed(false)
 
-	slog.Info("barrier sealed")
+	b.recordLocked(func() { slog.Info("barrier sealed") })
 	return nil
 }
 
@@ -1557,6 +1880,8 @@ func (b *Barrier) Reset() error {
 	b.sealed = nil
 	b.hkdfVersion = currentHKDFVersion
 	b.loadGeneration = 0
+	b.claimedState = nil
+	b.verifiedEpochFloor = 0
 	b.invocationsAuthoritative = false
 	b.firstBoot = false
 	b.failedAttempts = 0
@@ -1571,18 +1896,25 @@ func (b *Barrier) Reset() error {
 
 	if b.invocations != nil {
 		if err := b.invocations.Reset(); err != nil {
-			slog.Warn("barrier reset but invocation counter reset failed; the next key will re-rotate earlier (fail-safe)",
-				"tracker", "invocation", "op", "reset", "error", err)
+			errorType := fmt.Sprintf("%T", err)
+			supervise.LogContained(func() {
+				slog.Warn("barrier reset but invocation counter reset failed; the next key will re-rotate earlier (fail-safe)",
+					"tracker", "invocation", "op", "reset", "error_type", errorType)
+			})
 		}
 	}
 	if b.nonceTracker != nil {
 		if err := b.nonceTracker.Clear(); err != nil {
-			slog.Warn("barrier reset but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
-				"tracker", "nonce", "op", "clear", "error", err)
+			errorType := fmt.Sprintf("%T", err)
+			supervise.LogContained(func() {
+				slog.Warn("barrier reset but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
+					"tracker", "nonce", "op", "clear", "error_type", errorType)
+			})
 		}
 	}
 
-	slog.Info("barrier reset to uninitialized")
+	// Through the same queue as the two warnings above, so it stays behind them.
+	supervise.LogContained(func() { slog.Info("barrier reset to uninitialized") })
 	return nil
 }
 
@@ -1927,7 +2259,7 @@ func (b *Barrier) encryptLocked(dst, plaintext []byte, epoch uint64, aead cipher
 	binary.BigEndian.PutUint64(out[:epochSize], epoch)
 
 	// Write algorithm identifier.
-	out[epochSize] = byte(b.config.Algorithm)
+	out[epochSize] = byte(b.algorithm)
 
 	payloadStart := epochSize + algIDSize
 
@@ -1968,7 +2300,7 @@ func (b *Barrier) encryptLocked(dst, plaintext []byte, epoch uint64, aead cipher
 
 	// A module-nonce AEAD reveals its nonce only in its output, so reuse is checked after Seal and the ciphertext withheld.
 	if wireNonceSize == 0 && b.nonceTracker != nil {
-		n := b.config.Algorithm.NonceSize()
+		n := b.algorithm.NonceSize()
 		if n > 0 && len(out) >= payloadStart+n {
 			if err := b.nonceTracker.CheckAndRecordNonce(out[payloadStart : payloadStart+n]); err != nil {
 				return nil, err
@@ -2165,12 +2497,12 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 	//
 	// activeNonceSize is the nonce WIDTH of the cipher in force, which the
 	// module-nonce AEAD cannot report (it accepts no caller nonce and answers
-	// zero), so the barrier's CONFIGURED algorithm fixes it instead — the header
+	// zero), so the barrier's algorithm IN FORCE fixes it instead — the header
 	// byte cannot be trusted to, and is compared against it below.
 	wireNonceSize := aead.NonceSize()
 	activeNonceSize := wireNonceSize
 	if activeNonceSize == 0 {
-		activeNonceSize = b.config.Algorithm.NonceSize()
+		activeNonceSize = b.algorithm.NonceSize()
 	}
 
 	// alg comes from the UNAUTHENTICATED algID header byte and never selects the
@@ -2258,9 +2590,9 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // minimum live epoch to make room.
 //
 // At the largest epoch (math.MaxUint64) Rotate fails closed with an error
-// wrapping ErrInvalidSealedEpoch, changing nothing: there is no next epoch,
+// wrapping ErrEpochExhausted, changing nothing: there is no next epoch,
 // and no purge can make one. This check runs before the known-epoch check, so
-// a barrier at both limits reports ErrInvalidSealedEpoch, and before the root
+// a barrier at both limits reports ErrEpochExhausted, and before the root
 // key is opened, so it is reported even when ctx has already ended.
 //
 // Ordering — derive, persist, commit, then fail-safe tracker reset:
@@ -2295,13 +2627,23 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 //   - A non-cleared nonce set only yields conservative false-positive reuse
 //     rejections; it never accepts a reused nonce.
 //
-// Returning an error alongside a committed new epoch is deliberately avoided: a
-// caller treating the error as "rotation failed" might retry, driving yet
-// another rotation. The degraded-but-safe tracker state is surfaced via the log
-// instead.
+// Returning an error alongside a committed new epoch is deliberately avoided
+// here: a caller treating the error as "rotation failed" might retry, driving
+// yet another rotation. The degraded-but-safe tracker state is surfaced via the
+// log instead.
+//
+// BarrierConfig.VerifiedEpochHook is the one exception. It is called last, once,
+// with the new epoch, and its error is returned (wrapped) TOGETHER WITH that
+// epoch: the rotation stands and the caller must not repeat it, but its record
+// of the current epoch is behind. Every other error comes with epoch 0.
+//
+// The hook also hears the new epoch, once, when a caller-supplied tracker panics
+// in step 4: the epoch is committed by then. The tracker's panic goes on to the
+// caller unchanged whatever the hook does; a hook error or panic is only logged.
+// A panic before the commit reports nothing.
 //
 // Concurrency note: Encrypt/encryptLocked (and Decrypt) acquire b.mu.RLock, and
-// Rotate holds b.mu.Lock for its full duration. No encryption can therefore
+// Rotate holds b.mu.Lock until the hook has returned. No encryption can therefore
 // observe the window between the epoch commit (step 2) and the tracker reset
 // (step 3); both happen under the exclusive write lock before any reader runs.
 //
@@ -2314,14 +2656,184 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // between a successful persist and the commit would leave the durable blob
 // describing an epoch this barrier never adopted.
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
+	newEpoch, hookErr, err := b.rotateAndReport(ctx)
+	if hookErr != nil {
+		// Built here, where b.mu is released: the hook's error may read the barrier.
+		return newEpoch, &verifiedEpochHookError{
+			text: fmt.Sprintf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %s",
+				newEpoch, b.errorText(hookErr)),
+			err: hookErr,
+		}
+	}
+	return newEpoch, b.finishPersistError(err)
+}
+
+// errorTextWait is how long takeErrorTextTurn waits for the turn. A text method
+// or a log handler that itself waits for a call on the same barrier would hold
+// up that call for ever without a limit.
+const errorTextWait = time.Second
+
+// takeErrorTextTurn waits up to errorTextWait for errorTextTurn and reports
+// whether it got it. The caller then gives it back with a receive.
+func (b *Barrier) takeErrorTextTurn() bool {
+	limit := time.NewTimer(errorTextWait)
+	defer limit.Stop()
+	select {
+	case b.errorTextTurn <- struct{}{}:
+		return true
+	case <-limit.C:
+		return false
+	}
+}
+
+// errorText returns the text of err, an error of the embedder's code. It calls
+// the text method of err once, on the calling goroutine, which must not hold the
+// barrier's lock: the method may use the barrier. One text is built at a time,
+// so that calls that got the same error do not run its method at once. When the
+// method panics, or the turn is not free within errorTextWait, the
+// result is the type of err instead: whatever the method does, the operation
+// that failed with err ends as it would have.
+func (b *Barrier) errorText(err error) (text string) {
+	text = fmt.Sprintf("%T", err)
+	if !b.takeErrorTextTurn() {
+		return text
+	}
+	defer func() {
+		<-b.errorTextTurn
+		// fmt puts a panic of the method into the text, but passes one on whose
+		// value panics as well when it is formatted.
+		_ = recover()
+	}()
+	return fmt.Sprintf("%v", err)
+}
+
+// finishPersistError builds the text of err when err is a *StatePersistError the
+// running method made, and returns err. The caller must not hold b.mu. The type
+// assertion is deliberate: errors.As could call a method of a foreign error, and
+// the barrier wraps no error of its own here. A nil *StatePersistError, which
+// embedder code can return as an error, is passed on as it is.
+func (b *Barrier) finishPersistError(err error) error {
+	if e, ok := err.(*StatePersistError); ok && e != nil && e.unfinished {
+		e.text = statePersistText(e.Op, e.Epoch, b.errorText(e.Err))
+		e.unfinished = false
+	}
+	return err
+}
+
+// rotateAndReport is the part of Rotate that holds the barrier's lock. It
+// rotates and hands the new epoch to BarrierConfig.VerifiedEpochHook. hookErr is
+// the hook's own error, which it does not format; err is the rotation's.
+func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr, err error) {
 	b.mu.Lock()
+	// Deferred, so a panic in a tracker or the hook cannot leave the lock held.
 	defer b.mu.Unlock()
-	return b.rotateLocked(ctx)
+
+	// Reported here and not in rotateLocked: Unseal's restart rotation starts
+	// from an epoch read from the loaded blob and must not reach the hook.
+	oldEpoch, returned := b.epoch, false
+	defer func() {
+		// rotateLocked did not return, but it had committed the new epoch.
+		if !returned && b.epoch != oldEpoch {
+			b.reportEpochDuringPanicLocked(b.epoch)
+		}
+	}()
+	newEpoch, err = b.rotateLocked(ctx)
+	returned = true
+	if err != nil {
+		return newEpoch, nil, err
+	}
+	return newEpoch, b.reportVerifiedEpochLocked(newEpoch), nil
+}
+
+// reportVerifiedEpochLocked hands a committed epoch to
+// BarrierConfig.VerifiedEpochHook, when one is set, and returns its error. The
+// caller of Rotate gets that error, so the record names only its type: its text
+// method may write to it, and two goroutines must not call it at once. The
+// caller must hold the exclusive write lock.
+func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
+	hook := b.config.VerifiedEpochHook
+	if hook == nil {
+		return nil
+	}
+	if err := hook(epoch); err != nil {
+		errorType := fmt.Sprintf("%T", err)
+		supervise.LogContained(func() { logVerifiedEpochHookError(slog.Error, epoch, "error_type", errorType) })
+		return err
+	}
+	return nil
+}
+
+// logVerifiedEpochHookError logs with log that the verified epoch hook returned
+// an error for epoch, with value, which describes it, under key. Its callers log
+// off their goroutine, for the reason rotateLocked gives.
+func logVerifiedEpochHookError(log logFunc, epoch uint64, key string, value any) {
+	log("key rotated but the verified epoch hook failed; the embedder's epoch record is behind",
+		"epoch", epoch, key, value)
+}
+
+// verifiedEpochHookError is the error of BarrierConfig.VerifiedEpochHook as
+// Rotate returns it. Its text is fixed when it is built, so any number of
+// goroutines may read it at once, whatever the text method of err does.
+type verifiedEpochHookError struct {
+	text string
+	err  error
+}
+
+// Error returns the epoch the barrier rotated to and the text of the hook's
+// error.
+func (e *verifiedEpochHookError) Error() string {
+	return e.text
+}
+
+// Unwrap returns the hook's error.
+func (e *verifiedEpochHookError) Unwrap() error {
+	return e.err
+}
+
+// reportEpochDuringPanicLocked is reportVerifiedEpochLocked for a deferred call
+// while another panic unwinds. That panic must reach the caller unchanged, so a
+// panic of the hook ends here, logged, and its error is logged only. Both go
+// through supervise.LogContained, so the log handler cannot replace that panic
+// or wait for the lock. The caller of Rotate does not get the hook's value, so
+// the record holds the value itself (writeValueRecord). The caller must hold the exclusive write lock.
+func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
+	hook := b.config.VerifiedEpochHook
+	if hook == nil {
+		return
+	}
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if value := recover(); value != nil {
+			supervise.LogContained(func() {
+				b.writeValueRecord(slog.LevelError, value, func(log logFunc, logged any) {
+					log("key rotated but the verified epoch hook panicked; the embedder's epoch record is behind",
+						"epoch", epoch, "panic", logged)
+				})
+			})
+		}
+	}()
+	err := hook(epoch)
+	returned = true
+	if err != nil {
+		supervise.LogContained(func() {
+			b.writeValueRecord(slog.LevelError, err, func(log logFunc, logged any) {
+				logVerifiedEpochHookError(log, epoch, "error", logged)
+			})
+		})
+	}
 }
 
 // rotateLocked is Rotate's body. It is factored out because Unseal must also be
 // able to rotate — see resolveInvocationBudget — while already holding b.mu.
-// The caller must hold the exclusive write lock.
+// Its records go through recordLocked: the log handler is the embedder's code,
+// and under the lock its panic or its use of the barrier must not reach the
+// caller. So is the text method of an error: this method calls
+// none, and its records name an error by its type. The embedder may use the same
+// value elsewhere, and two goroutines must not format it at once. The caller
+// must hold the exclusive write lock.
 func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
@@ -2352,7 +2864,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// that also holds MaxKnownEpochs epochs must report the error no purge can
 	// clear, not ErrKnownEpochsExhausted, which a caller repairs by purging.
 	if b.epoch == math.MaxUint64 {
-		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrInvalidSealedEpoch)
+		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrEpochExhausted)
 	}
 
 	// One more epoch would persist a blob SetSealedRootKey refuses to load
@@ -2379,7 +2891,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer releaseEnclave(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	// The root key is borrowed twice, each borrow scoped to the one call that
 	// reads it: the derivation here and the state MAC re-stamp in step 2. Neither
 	// borrow spans the sealing in step 1b, which may block on a provider.
@@ -2431,20 +2943,27 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if macErr := rootBuf.WithBytes(func(root []byte) error {
 		return b.restampStateMACLocked(root, candidate)
 	}); macErr != nil {
-		releaseSealed(dekPK, "rotated DEK")
+		b.releaseSealedLocked(dekPK, "rotated DEK")
 		return 0, macErr
 	}
 	if perr := persist(cloneSealedRootKey(candidate)); perr != nil {
-		releaseSealed(dekPK, "rotated DEK")
-		slog.Error("key rotation aborted: sealed state not persisted; previous epoch remains active",
-			"from_epoch", oldEpoch, "to_epoch", newEpoch, "error", perr)
-		return 0, &StatePersistError{Op: "rotate", Epoch: newEpoch, Err: perr}
+		b.releaseSealedLocked(dekPK, "rotated DEK")
+		errorType := fmt.Sprintf("%T", perr)
+		b.recordLocked(func() {
+			slog.Error("key rotation aborted: sealed state not persisted; previous epoch remains active",
+				"from_epoch", oldEpoch, "to_epoch", newEpoch, "error_type", errorType)
+		})
+		return 0, &StatePersistError{Op: "rotate", Epoch: newEpoch, Err: perr, unfinished: true}
 	}
 
 	// Step 3: commit the epoch switch — in-memory, infallible state mutations
 	// under the held write lock. After this point the NEW key is active and the
 	// rotation has succeeded; the trackers below are reset against the new epoch.
 	b.epoch = newEpoch
+	// The persister reported the new state durable and the root key stamped its
+	// StateMAC: the new epoch is verified. The floor rises with the epoch,
+	// before the caller's trackers run below.
+	b.raiseVerifiedEpochFloorLocked(newEpoch)
 	// An epoch above the first exists; Reset may no longer drop the floor.
 	b.firstBoot = false
 	b.currentDEK = dekPK
@@ -2470,19 +2989,37 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// caller does not retry into yet another rotation.
 	if b.invocations != nil {
 		if rerr := b.invocations.Reset(); rerr != nil {
-			slog.Warn("key rotated but invocation counter reset failed; new key will re-rotate earlier (fail-safe)",
-				"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error", rerr)
+			errorType := fmt.Sprintf("%T", rerr)
+			b.recordLocked(func() {
+				slog.Warn("key rotated but invocation counter reset failed; new key will re-rotate earlier (fail-safe)",
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error_type", errorType)
+			})
 		}
 	}
 	if b.nonceTracker != nil {
 		if cerr := b.nonceTracker.Clear(); cerr != nil {
-			slog.Warn("key rotated but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
-				"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error", cerr)
+			errorType := fmt.Sprintf("%T", cerr)
+			b.recordLocked(func() {
+				slog.Warn("key rotated but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error_type", errorType)
+			})
 		}
 	}
 
-	slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", b.config.Algorithm.String())
+	algorithm := b.algorithm.String()
+	b.recordLocked(func() {
+		slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", algorithm)
+	})
 	return newEpoch, nil
+}
+
+// raiseVerifiedEpochFloorLocked raises verifiedEpochFloor to epoch, an epoch a
+// root key has verified; it never lowers it. Caller must hold b.mu (write
+// lock).
+func (b *Barrier) raiseVerifiedEpochFloorLocked(epoch uint64) {
+	if epoch > b.verifiedEpochFloor {
+		b.verifiedEpochFloor = epoch
+	}
 }
 
 // PurgeEpochsBefore removes DEKs for epochs strictly less than minEpoch.
@@ -2508,9 +3045,17 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 // go-enclave may hand to a blocking provider. A context that ends there aborts
 // the purge before anything is persisted or dropped.
 func (b *Barrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	purged := 0
+	err := b.runLocked(func() (err error) {
+		purged, err = b.purgeEpochsBeforeLocked(ctx, minEpoch)
+		return err
+	})
+	return purged, err
+}
 
+// purgeEpochsBeforeLocked is the body of PurgeEpochsBefore. The caller must hold
+// b.mu (write lock).
+func (b *Barrier) purgeEpochsBeforeLocked(ctx context.Context, minEpoch uint64) (int, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
 	}
@@ -2568,18 +3113,21 @@ func (b *Barrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, 
 		return 0, macErr
 	}
 	if perr := persist(cloneSealedRootKey(candidate)); perr != nil {
-		slog.Error("epoch purge aborted: reduced sealed state not persisted; DEKs retained",
-			"min_epoch", minEpoch, "error", perr)
-		return 0, &StatePersistError{Op: "purge", Epoch: b.epoch, Err: perr}
+		errorType := fmt.Sprintf("%T", perr)
+		b.recordLocked(func() {
+			slog.Error("epoch purge aborted: reduced sealed state not persisted; DEKs retained",
+				"min_epoch", minEpoch, "error_type", errorType)
+		})
+		return 0, &StatePersistError{Op: "purge", Epoch: b.epoch, Err: perr, unfinished: true}
 	}
 
 	for _, epoch := range purgeable {
 		// Destroy the epoch's sealed DEK and drop its AEAD; the AEAD's key schedule copy lasts until GC.
-		releaseSealed(b.deks[epoch], "purged epoch DEK")
+		b.releaseSealedLocked(b.deks[epoch], "purged epoch DEK")
 		delete(b.deks, epoch)
 		delete(b.ciphers, epoch)
 		delete(b.knownEpochs, epoch)
-		slog.Info("old DEK purged", "epoch", epoch)
+		b.recordLocked(func() { slog.Info("old DEK purged", "epoch", epoch) })
 	}
 	b.sealed = candidate
 
@@ -2769,7 +3317,7 @@ func (b *Barrier) RootKey(ctx context.Context) ([]byte, error) {
 	// stranded enclave holds the PLAINTEXT root key mlock'd for the life of the
 	// process and consumes RLIMIT_MEMLOCK, which then refuses later locks. The
 	// cleanup of key material must not depend on the happy path.
-	defer releaseEnclave(buf, "root key")
+	defer b.releaseRootKey(buf)
 	keyCopy := make([]byte, buf.Size())
 	if err := buf.WithBytes(func(b []byte) error {
 		copy(keyCopy, b)
@@ -3028,35 +3576,195 @@ func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 	if b.sealed == nil {
 		return ErrNilSealedData
 	}
-	if len(b.sealed.StateMAC) == 0 {
-		slog.Error("quicraft/seal: unseal refused; sealed root key carries no metadata MAC",
-			"epoch", b.sealed.Epoch,
+	return b.verifyStateMACOf(rootKey, b.sealed, "unseal")
+}
+
+// requireStateMAC refuses a blob whose metadata tag is missing or is not exactly
+// as long as the MAC, which needs no root key to judge; op names the refused
+// operation in the log.
+func (b *Barrier) requireStateMAC(s *SealedRootKey, op string) error {
+	if len(s.StateMAC) == sha256.Size {
+		return nil
+	}
+	macLength, epoch := len(s.StateMAC), s.Epoch
+	b.recordLocked(func() {
+		slog.Error("quicraft/seal: sealed root key refused; its metadata MAC is missing or has the wrong length",
+			"op", op,
+			"mac_length", macLength,
+			"want_length", sha256.Size,
+			"epoch", epoch,
 			"deployment_id", b.config.DeploymentID,
 			"remedy", "restore the genuine sealed state; wipe and reseal only a blob in a format this build does not read",
 		)
-		return ErrSealedStateUnauthenticated
+	})
+	return ErrSealedStateUnauthenticated
+}
+
+// verifyStateMACOf checks s's metadata tag against rootKey; op names the
+// refused operation in the log. See verifySealedStateMAC for why a blob with no
+// tag is refused. The caller must hold b.mu.
+func (b *Barrier) verifyStateMACOf(rootKey []byte, s *SealedRootKey, op string) error {
+	if err := b.requireStateMAC(s, op); err != nil {
+		return err
 	}
-	want, err := sealedStateMAC(rootKey, b.config.DeploymentID, b.sealed)
+	want, err := sealedStateMAC(rootKey, b.config.DeploymentID, s)
 	if err != nil {
 		return err
 	}
-	if hmac.Equal(want, b.sealed.StateMAC) {
+	if hmac.Equal(want, s.StateMAC) {
 		return nil
 	}
 	// The read window is {sealedStateMACVersion, previousSealedStateMACVersion};
 	// the second tag is computed only once the two differ.
 	if previousSealedStateMACVersion != sealedStateMACVersion {
-		prev, prevErr := sealedStateMACAt(previousSealedStateMACVersion, rootKey, b.config.DeploymentID, b.sealed)
-		if prevErr == nil && hmac.Equal(prev, b.sealed.StateMAC) {
+		prev, prevErr := sealedStateMACAt(previousSealedStateMACVersion, rootKey, b.config.DeploymentID, s)
+		if prevErr == nil && hmac.Equal(prev, s.StateMAC) {
 			return nil
 		}
 	}
-	slog.Error("quicraft/seal: unseal refused; sealed root key metadata failed authentication",
-		"epoch", b.sealed.Epoch,
-		"deployment_id", b.config.DeploymentID,
-	)
+	epoch := s.Epoch
+	b.recordLocked(func() {
+		slog.Error("quicraft/seal: sealed root key refused; its metadata failed authentication",
+			"op", op,
+			"epoch", epoch,
+			"deployment_id", b.config.DeploymentID,
+		)
+	})
 	return ErrSealedStateUnauthenticated
 }
+
+// verifyLiveReloadLocked is verifyStateMACOf under the root key an UNSEALED
+// barrier holds in its enclave. It returns nil when the barrier is not unsealed
+// (its next Unseal performs the check) or is in no-encryption mode (it holds no
+// root key and its blob carries no MAC).
+//
+// checked reports whether the MAC check reached a verdict on the blob, so the
+// blob is authenticated exactly when checked is true and err is nil. checked
+// is false with a nil error when no check was due (sealed, uninitialized or
+// no-encryption), and false with an error when the error comes from reaching
+// this barrier's own root key rather than from the blob: no root key is held,
+// or its open failed or timed out. Either way the check decided nothing about
+// the blob. The caller must hold b.mu (write lock).
+func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked bool, err error) {
+	if b.state != barrierUnsealed || b.plaintextMode {
+		return false, nil
+	}
+	// A blob whose tag is missing or has the wrong length fails the check
+	// whatever the root key is, so it is refused before the key is needed.
+	if err := b.requireStateMAC(s, op); err != nil {
+		return true, err
+	}
+	if b.rootKey == nil {
+		return false, ErrNoRootKeyAvailable
+	}
+	// The caller holds b.mu for writing, so an open that waits on a device or
+	// remote key provider blocks every read, write and Seal. Bound it; on
+	// expiry the open fails with an error matching context.DeadlineExceeded.
+	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
+	defer cancel()
+	rootBuf, err := b.rootKey.Open(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer b.releaseRootKeyLocked(rootBuf)
+	// WithBytes returns ErrEnclaveDestroyed BEFORE it calls fn when the opened
+	// buffer is nil or wiped. That error comes from this barrier's own key,
+	// not from the blob, so the check is conclusive only once fn has run and
+	// reached a MAC verdict (#1684).
+	err = rootBuf.WithBytes(func(root []byte) error {
+		checked = true
+		return b.verifyStateMACOf(root, s, op)
+	})
+	return checked, err
+}
+
+// checkLiveReloadLocked runs the live-reload MAC check and then the
+// load-generation fence for a blob handed to SetSealedRootKey. A nil error
+// means the blob may be adopted; verified then reports whether this barrier's
+// root key checked its StateMAC (only an unsealed, encrypting barrier does).
+// The caller must hold b.mu (write lock).
+//
+// The MAC check runs first: the fence supersedes the barrier for good, so a
+// blob the root key does not authenticate returns its error with the barrier
+// unchanged and never reaches the fence.
+//
+// Every refusal for want of a verified StateMAC matches ErrLiveReloadKeyChange
+// and the cause, except the superseding one below, which does change the
+// barrier.
+//
+// A blob whose StateMAC is missing or has the wrong length is refused before the
+// root key is opened. For any other blob, a root key that cannot be opened decides nothing. The open
+// reads only this barrier's own enclave and never the blob, so the blob
+// cannot cause that failure. If the blob then names a generation above this
+// barrier's claim, the barrier fails closed and marks itself superseded, the
+// same as for an authentic claim: two writers on one sealed state can lose
+// data, while a wrongly superseded barrier still decrypts and recovers on a
+// restart. The returned error matches both ErrBarrierSuperseded and the open
+// error. Without a higher generation the reload is refused and nothing changes.
+func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) (verified bool, err error) {
+	checked, err := b.verifyLiveReloadLocked(sealed, "set_sealed_root_key")
+	if err != nil && checked {
+		return false, fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, err)
+	}
+	if b.loadGeneration > 0 && sealed.LoadGeneration > b.loadGeneration {
+		b.supersedeLocked(sealed, checked && err == nil, err)
+		superseded := &SupersededError{Observed: sealed.LoadGeneration, Claimed: b.loadGeneration}
+		if err != nil {
+			return false, errors.Join(superseded, err)
+		}
+		return false, superseded
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, err)
+	}
+	// A generation BELOW this barrier's claim is a rollback of the blob, not a
+	// competing claim, and it is the case BarrierConfig.MinEpoch and StateMAC
+	// own. Report it and carry on: refusing here would let anyone who can
+	// restore an old backup stop a node from writing.
+	if b.loadGeneration > 0 && sealed.LoadGeneration < b.loadGeneration {
+		observed, claimed, epoch := sealed.LoadGeneration, b.loadGeneration, sealed.Epoch
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: sealed root key load generation went BACKWARDS; the persisted "+
+				"state is older than the one this barrier claimed",
+				"observed_generation", observed,
+				"claimed_generation", claimed,
+				"epoch", epoch,
+				"deployment_id", b.config.DeploymentID,
+				"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, raised only from BarrierConfig.VerifiedEpochHook",
+			)
+		})
+	}
+	return checked, nil
+}
+
+// supersedeLocked marks the barrier superseded by sealed's higher load
+// generation. authenticated reports whether this barrier's root key verified
+// the blob's StateMAC before the fence ran; it is false both when the root key
+// could not be reached (openErr is then non-nil) and when no check was due
+// because the barrier is sealed or in no-encryption mode. The caller must hold
+// b.mu (write lock).
+func (b *Barrier) supersedeLocked(sealed *SealedRootKey, authenticated bool, openErr error) {
+	b.superseded.Store(true)
+	b.supersededBy = max(b.supersededBy, sealed.LoadGeneration)
+	observed, claimed, epoch := sealed.LoadGeneration, b.loadGeneration, b.epoch
+	b.recordValueLocked(slog.LevelError, openErr, func(log logFunc, logged any) {
+		log("quicraft/seal: sealed root key was claimed by another loader; this barrier is "+
+			"now refused encryption (decryption is unaffected)",
+			"observed_generation", observed,
+			"claimed_generation", claimed,
+			"epoch", epoch,
+			"deployment_id", b.config.DeploymentID,
+			"authenticated", authenticated,
+			"open_error", logged,
+			"remedy", "stop one of the two processes holding this sealed state; which instance "+
+				"should own it is an operator decision and is never resolved automatically",
+		)
+	})
+}
+
+// liveReloadOpenTimeout bounds the root-key open verifyLiveReloadLocked does
+// under the barrier's write lock. A variable so tests can shorten it.
+var liveReloadOpenTimeout = 30 * time.Second
 
 // restampStateMACLocked recomputes s.StateMAC from a plaintext root key. It is
 // called by every operation that changes a covered field. The caller must hold
@@ -3082,7 +3790,7 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 	if err != nil {
 		return err
 	}
-	defer releaseEnclave(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	return rootBuf.WithBytes(func(root []byte) error {
 		return b.restampStateMACLocked(root, s)
 	})
@@ -3106,6 +3814,11 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // Algorithm, Strategy) has its final value, and before persisting the blob:
 // the MAC covers exactly those fields, so stamping first and editing after
 // produces a blob that fails its own authentication.
+//
+// Stamping places no bound on the blob's Epoch and reports nothing to
+// BarrierConfig.VerifiedEpochHook: the rollback floor is enforced by the
+// SetSealedRootKey that later loads the blob, and the hook hears only of the
+// rotations that follow.
 //
 // The barrier must be unsealed, because the root key is the MAC key. A
 // StrategyNone deployment keeps no root key and expects no MAC; calling this
@@ -3170,6 +3883,9 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 //   - KnownEpochs must contain the current Epoch, must name no epoch above it,
 //     and must hold at most MaxKnownEpochs entries.
 //   - Algorithm, when recorded, must match the barrier's configured algorithm.
+//     A barrier with none configured takes the recorded one, which this build
+//     and mode must allow, and refuses a blob that records none with
+//     ErrUnsupportedAlgorithm, except the marker of StrategyNone.
 //   - Epoch must not go BACKWARDS: it must be at least BarrierConfig.MinEpoch
 //     and, on a barrier that already holds state, at least the epoch it already
 //     holds.
@@ -3206,6 +3922,25 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // so an unbounded set is a durable, passphrase-free denial of service against
 // every subsequent start.
 //
+// On an UNSEALED barrier (other than no-encryption mode) the blob's StateMAC is
+// verified under the active root key before anything is adopted, and a blob
+// that fails is refused with ErrLiveReloadKeyChange (the error also matches
+// ErrSealedStateUnauthenticated) and the barrier is unchanged: Rotate would
+// otherwise build on, persist and report through
+// BarrierConfig.VerifiedEpochHook an epoch no root key ever checked. A sealed
+// barrier has no root key in hand; its next Unseal performs the check. When
+// the unsealed barrier cannot open its own root key the reload is refused, and
+// a blob naming a higher LoadGeneration still supersedes the barrier: it fails
+// closed rather than keep writing beside a possible second writer. An
+// authenticated blob that changes Epoch or Salt, and any blob that names another
+// HKDFVersion (the error then also matches ErrUnsupportedHKDFVersion), is refused
+// with ErrLiveReloadKeyChange (the barrier keeps the keys Unseal derived; seal
+// first), and one below the barrier's claimed LoadGeneration is retained with
+// the claimed generation, re-stamped, after the StatePersister (when one is
+// configured) has written that copy; when the write fails the reload is refused
+// with *StatePersistError and the barrier is unchanged. A superseded barrier
+// writes no claim: it refuses such a blob with *SupersededError, unchanged.
+//
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
 // without silently changing the HKDF salt out from under every DEK derivation.
@@ -3214,9 +3949,12 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // from the persisted sealed key, preventing attackers from resetting the
 // backoff counter by restarting the process.
 func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(func() error { return b.setSealedRootKeyLocked(sealed) })
+}
 
+// setSealedRootKeyLocked is the body of SetSealedRootKey. The caller must hold
+// b.mu (write lock).
+func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	// Reject nil before any field access so a missing/corrupt persisted blob
 	// surfaces as a sentinel error instead of a nil-pointer panic.
 	if sealed == nil {
@@ -3229,20 +3967,23 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	}
 
 	// Reject an epoch that goes backwards. floor is the strongest lower bound
-	// available: the embedder's protected record of the current epoch, raised to whatever
-	// epoch this barrier already holds — reloading a state older than the one
-	// in hand is a rollback whether or not the embedder configured a floor.
-	floor := b.config.MinEpoch
-	if b.state != barrierUninitialized && b.epoch > floor {
-		floor = b.epoch
-	}
+	// available: the embedder's protected record of the current epoch, raised to
+	// the highest epoch a root key has verified in this process — reloading a state
+	// older than one already verified is a rollback whether or not the
+	// embedder configured a floor. It is NOT raised to b.epoch: that may come
+	// from an earlier reload into a sealed barrier that no key has checked,
+	// and one forged high-epoch blob would then refuse the genuine one.
+	floor := max(b.config.MinEpoch, b.verifiedEpochFloor)
 	if sealed.Epoch < floor {
-		slog.Error("quicraft/seal: sealed root key rejected; its epoch is below the rollback floor",
-			"blob_epoch", sealed.Epoch,
-			"floor", floor,
-			"configured_min_epoch", b.config.MinEpoch,
-			"deployment_id", b.config.DeploymentID,
-		)
+		blobEpoch := sealed.Epoch
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: sealed root key rejected; its epoch is below the rollback floor",
+				"blob_epoch", blobEpoch,
+				"floor", floor,
+				"configured_min_epoch", b.config.MinEpoch,
+				"deployment_id", b.config.DeploymentID,
+			)
+		})
 		return ErrSealedEpochRollback
 	}
 
@@ -3253,11 +3994,14 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 
 	// Bound the derivation work Unseal will do before doing any of it.
 	if len(sealed.KnownEpochs) > MaxKnownEpochs {
-		slog.Error("quicraft/seal: sealed root key rejected; KnownEpochs exceeds the derivation bound",
-			"known_epochs", len(sealed.KnownEpochs),
-			"limit", MaxKnownEpochs,
-			"epoch", sealed.Epoch,
-		)
+		known, epoch := len(sealed.KnownEpochs), sealed.Epoch
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: sealed root key rejected; KnownEpochs exceeds the derivation bound",
+				"known_epochs", known,
+				"limit", MaxKnownEpochs,
+				"epoch", epoch,
+			)
+		})
 		return ErrTooManyKnownEpochs
 	}
 
@@ -3298,64 +4042,91 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// than failing later with an opaque decryption error.
 	// A blob naming the retired v1 layout, or none at all (0), is refused the
 	// same way: this build derives under currentHKDFVersion only.
+	// On an unsealed barrier it also changes the active key's derivation.
 	if sealed.HKDFVersion != currentHKDFVersion {
+		if b.changesActiveKeyLocked(sealed, sealed.Algorithm) {
+			return fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, ErrUnsupportedHKDFVersion)
+		}
 		return ErrUnsupportedHKDFVersion
 	}
 
-	// Reject a data-path algorithm this barrier is not configured for. Without
-	// this the mismatch surfaces only as ErrDecryptionFailed on every read,
-	// which is indistinguishable from tampering and names nothing the operator
-	// could act on. A zero Algorithm is a blob written before the field existed
-	// and is accepted as "unrecorded".
-	if sealed.Algorithm != 0 && sealed.Algorithm != b.config.Algorithm {
-		return &AlgorithmMismatchError{Sealed: sealed.Algorithm, Configured: b.config.Algorithm}
+	alg, err := b.loadedAlgorithm(sealed)
+	if err != nil {
+		return err
 	}
 
-	// Load-generation fence, checked last: a generation above this barrier's claim supersedes it permanently, without adopting the state.
-	if b.loadGeneration > 0 && sealed.LoadGeneration > b.loadGeneration {
-		b.superseded.Store(true)
-		slog.Error("quicraft/seal: sealed root key was claimed by another loader; this barrier is "+
-			"now refused encryption (decryption is unaffected)",
-			"observed_generation", sealed.LoadGeneration,
-			"claimed_generation", b.loadGeneration,
-			"epoch", b.epoch,
-			"deployment_id", b.config.DeploymentID,
-			"remedy", "stop one of the two processes holding this sealed state; which instance "+
-				"should own it is an operator decision and is never resolved automatically",
-		)
-		return &SupersededError{Observed: sealed.LoadGeneration, Claimed: b.loadGeneration}
+	// An UNSEALED barrier adopts the replacement metadata live: Rotate then
+	// increments its Epoch, re-stamps it and reports the result through
+	// BarrierConfig.VerifiedEpochHook, so the epoch would reach the embedder's
+	// floor without any root key having checked it. Authenticate it under the
+	// active root key first, exactly as Unseal does for a sealed barrier, then
+	// apply the load-generation fence. See checkLiveReloadLocked for the order
+	// and for a root key that cannot be opened.
+	verified, err := b.checkLiveReloadLocked(sealed)
+	if err != nil {
+		return err
 	}
-	// A generation BELOW this barrier's claim is a rollback of the blob, not a
-	// competing claim, and it is the case BarrierConfig.MinEpoch and StateMAC
-	// own. Report it and carry on: refusing here would let anyone who can
-	// restore an old backup stop a node from writing.
-	if b.loadGeneration > 0 && sealed.LoadGeneration < b.loadGeneration {
-		slog.Error("quicraft/seal: sealed root key load generation went BACKWARDS; the persisted "+
-			"state is older than the one this barrier claimed",
-			"observed_generation", sealed.LoadGeneration,
-			"claimed_generation", b.loadGeneration,
-			"epoch", sealed.Epoch,
-			"deployment_id", b.config.DeploymentID,
-			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, raised after every rotation from the epoch Rotate returns, only when that Rotate started from an epoch set by Initialize or by an Unseal with no SetSealedRootKey since",
-		)
+
+	// An unsealed barrier encrypts under the cipher it derived from b.epoch,
+	// b.salt, b.hkdfVersion and b.algorithm. A blob that changes any of them would
+	// leave that cipher in place while Encrypt labels its output with the new epoch,
+	// so the record could not be read back, here or after a restart. The
+	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
+	if b.changesActiveKeyLocked(sealed, alg) {
+		blobEpoch, epoch := sealed.Epoch, b.epoch
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
+				"blob_epoch", blobEpoch,
+				"epoch", epoch,
+				"deployment_id", b.config.DeploymentID,
+				"remedy", "seal the barrier, load the blob, then unseal",
+			)
+		})
+		return ErrLiveReloadKeyChange
 	}
 
 	// Copy before retaining: b.salt would otherwise alias the caller's slice,
 	// and persistBackoffState would write into the caller's live struct.
 	sealed = cloneSealedRootKey(sealed)
+
+	// A verified blob below this barrier's claim is its own older state. The
+	// claim is carried into the retained copy and made durable before the copy
+	// is adopted, so every loader of the persisted state claims above it.
+	if verified && sealed.LoadGeneration < b.loadGeneration {
+		if err := b.carryClaimLocked(sealed); err != nil {
+			return err
+		}
+		b.claimedState = cloneSealedRootKey(sealed)
+	}
 	b.sealed = sealed
 	b.salt = sealed.Salt
 	b.epoch = sealed.Epoch
+	b.algorithm, b.maxPlaintext = alg, alg.MaxPlaintextSize()
+	if verified {
+		b.raiseVerifiedEpochFloorLocked(sealed.Epoch)
+	}
 	// A loaded root key ends first boot; see firstBoot.
 	b.firstBoot = false
 
 	// The loaded epoch's invocation count is unknown; see resolveInvocationBudget.
 	b.invocationsAuthoritative = false
 
-	// Adopt the blob's generation as the baseline the next Unseal increments.
-	// It is the on-disk state that is authoritative here, exactly as it is for
-	// KnownEpochs below.
-	b.loadGeneration = sealed.LoadGeneration
+	// Adopt the blob's generation as the generation the supersession check
+	// compares against, but only once this barrier's root key has verified the
+	// blob. A sealed or uninitialized barrier has checked nothing yet: a blob
+	// naming a lower generation must not lower the one this barrier claimed,
+	// or reloading its own claim afterwards would supersede it. The next
+	// Unseal claims from the loaded blob's generation (b.sealed) after its MAC
+	// check, so nothing is lost by waiting.
+	//
+	// Even a verified blob only RAISES it. Two authentic blobs can share an
+	// epoch and differ in generation (an in-process Seal/Unseal claims again
+	// without rotating), and the fence above already refused a higher one; a
+	// lower one is this barrier's own older state, re-stamped above with the
+	// claimed generation.
+	if verified {
+		b.loadGeneration = max(b.loadGeneration, sealed.LoadGeneration)
+	}
 
 	b.hkdfVersion = sealed.HKDFVersion
 
@@ -3373,8 +4144,10 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 
 	// Restore brute-force backoff state from persistence. Zero values
 	// (from v1 sealed keys without these fields) result in no backoff,
-	// preserving backward compatibility.
+	// preserving backward compatibility. A blob without a failure time clears
+	// the one held from an earlier attempt, or the next claim would store it.
 	b.failedAttempts = sealed.FailedAttempts
+	b.lastFailedAt = time.Time{}
 	if sealed.LastFailedUnixNano > 0 {
 		b.lastFailedAt = time.Unix(0, sealed.LastFailedUnixNano)
 	}
@@ -3385,22 +4158,125 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	return nil
 }
 
+// loadedAlgorithm returns the AEAD of a sealed root key: the configured
+// algorithm when one is set, which a record must not contradict, and the
+// recorded one otherwise. Without this check a mismatch surfaces only as
+// ErrDecryptionFailed on every read, which names nothing the operator could act
+// on.
+//
+// The marker of StrategyNone records no algorithm, because nothing is encrypted
+// under one, and loads with the default. The unauthenticated Strategy field
+// gives the load and nothing more: Unseal asks the constructed strategy.
+func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, error) {
+	recorded := sealed.Algorithm
+	if configured := b.config.Algorithm; configured != 0 {
+		if recorded != 0 && recorded != configured {
+			return 0, &AlgorithmMismatchError{Sealed: recorded, Configured: configured}
+		}
+		return configured, nil
+	}
+	if recorded == 0 && sealed.Strategy == StrategyNone {
+		return SelectOptimalAlgorithm(false), nil
+	}
+	if !recorded.Valid() {
+		return 0, ErrUnsupportedAlgorithm
+	}
+	return recorded, checkFIPSApproved(recorded)
+}
+
+// carryClaimLocked raises sealed, a private copy of a verified blob below this
+// barrier's claim, to the claimed load generation, re-stamps it and hands it to
+// the StatePersister when one is configured. Only the current holder of the
+// sealed state writes its claim: a superseded barrier is refused with
+// *SupersededError. On an error the barrier is unchanged and sealed must not be
+// adopted. The caller must hold b.mu (write lock).
+func (b *Barrier) carryClaimLocked(sealed *SealedRootKey) error {
+	if b.superseded.Load() {
+		return &SupersededError{Observed: b.supersededBy, Claimed: b.loadGeneration}
+	}
+	sealed.LoadGeneration = b.loadGeneration
+	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
+	defer cancel()
+	if err := b.restampStateMACFromEnclaveLocked(ctx, sealed); err != nil {
+		return err
+	}
+	persist := b.config.StatePersister
+	if persist == nil {
+		return nil
+	}
+	if err := persist(cloneSealedRootKey(sealed)); err != nil {
+		epoch, claim, errorType := sealed.Epoch, sealed.LoadGeneration, fmt.Sprintf("%T", err)
+		b.recordLocked(func() {
+			slog.Error("quicraft/seal: live reload refused; the load-generation claim was not persisted",
+				"epoch", epoch,
+				"claim", claim,
+				"error_type", errorType,
+			)
+		})
+		return &StatePersistError{Op: "claim", Epoch: sealed.Epoch, Err: err, unfinished: true}
+	}
+	return nil
+}
+
+// changesActiveKeyLocked reports whether the barrier is unsealed with a root
+// key and sealed, loaded under alg, names another epoch, salt, HKDF version or
+// algorithm than the ones its active cipher was derived from. Caller must hold
+// b.mu (write lock).
+func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey, alg SymmetricAlgorithm) bool {
+	return b.state == barrierUnsealed && !b.plaintextMode &&
+		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion ||
+			alg != b.algorithm)
+}
+
+// backoffStateLocked returns the brute-force backoff counters in the form a
+// SealedRootKey stores them. Caller must hold b.mu.
+func (b *Barrier) backoffStateLocked() (failedAttempts, lastFailedUnixNano int64) {
+	if b.lastFailedAt.IsZero() {
+		return b.failedAttempts, 0
+	}
+	return b.failedAttempts, b.lastFailedAt.UnixNano()
+}
+
+// sameStateBelowClaim reports whether loaded is claimed from before its claim:
+// loaded names a lower LoadGeneration and the two differ in nothing else but
+// the StateMAC, which covers the generation, and the backoff counters.
+func sameStateBelowClaim(loaded, claimed *SealedRootKey) bool {
+	return loaded.LoadGeneration < claimed.LoadGeneration &&
+		loaded.Strategy == claimed.Strategy &&
+		loaded.Version == claimed.Version &&
+		loaded.Epoch == claimed.Epoch &&
+		bytes.Equal(loaded.Salt, claimed.Salt) &&
+		bytes.Equal(loaded.Ciphertext, claimed.Ciphertext) &&
+		bytes.Equal(loaded.Metadata, claimed.Metadata) &&
+		slices.Equal(loaded.KnownEpochs, claimed.KnownEpochs) &&
+		loaded.KDFVersion == claimed.KDFVersion &&
+		loaded.HKDFVersion == claimed.HKDFVersion &&
+		loaded.Algorithm == claimed.Algorithm &&
+		bytes.Equal(loaded.Nonce, claimed.Nonce) &&
+		loaded.ShamirThreshold == claimed.ShamirThreshold &&
+		loaded.ShamirTotal == claimed.ShamirTotal &&
+		bytes.Equal(loaded.HardwarePayload, claimed.HardwarePayload) &&
+		loaded.CreatedAt.Equal(claimed.CreatedAt)
+}
+
 // persistBackoffState writes the current brute-force backoff counters to the
 // sealed key, so that SealedRootKeyData() returns them, and through
 // BarrierConfig.StatePersister when one is configured.
+//
+// The write keeps this barrier's claim: when the loaded blob is the claimed
+// state from before that claim (sameStateBelowClaim), the claimed state is
+// written with the counters. No root key is at hand to stamp the claim into any
+// other blob, so one that differs further is written as it was loaded.
 // Caller must hold b.mu (write lock).
 func (b *Barrier) persistBackoffState() {
 	if b.sealed == nil {
 		return
 	}
-	var lastFailed int64
-	if !b.lastFailedAt.IsZero() {
-		lastFailed = b.lastFailedAt.UnixNano()
-	}
-	if b.sealed.FailedAttempts == b.failedAttempts && b.sealed.LastFailedUnixNano == lastFailed {
+	failedAttempts, lastFailed := b.backoffStateLocked()
+	if b.sealed.FailedAttempts == failedAttempts && b.sealed.LastFailedUnixNano == lastFailed {
 		return
 	}
-	b.sealed.FailedAttempts = b.failedAttempts
+	b.sealed.FailedAttempts = failedAttempts
 	b.sealed.LastFailedUnixNano = lastFailed
 
 	// Write the change through, so the backoff survives a restart: without
@@ -3414,11 +4290,19 @@ func (b *Barrier) persistBackoffState() {
 	if persist == nil {
 		return
 	}
-	if err := persist(cloneSealedRootKey(b.sealed)); err != nil {
-		slog.Warn("quicraft/seal: unseal backoff state was not persisted; it resets on restart",
-			"failed_attempts", b.failedAttempts,
-			"error", err,
-		)
+	state := cloneSealedRootKey(b.sealed)
+	if b.claimedState != nil && sameStateBelowClaim(b.sealed, b.claimedState) {
+		state = cloneSealedRootKey(b.claimedState)
+		state.FailedAttempts, state.LastFailedUnixNano = failedAttempts, lastFailed
+	}
+	if err := persist(state); err != nil {
+		// The caller of Unseal does not get err, so the record holds it.
+		b.recordValueLocked(slog.LevelWarn, err, func(log logFunc, logged any) {
+			log("quicraft/seal: unseal backoff state was not persisted; it resets on restart",
+				"failed_attempts", failedAttempts,
+				"error", logged,
+			)
+		})
 	}
 }
 
@@ -3485,11 +4369,11 @@ func deriveDEK(rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAl
 }
 
 // deriveEpochCipher derives a DEK for the given epoch using the barrier's
-// configured algorithm and creates the corresponding AEAD cipher. On error,
+// algorithm in force and creates the corresponding AEAD cipher. On error,
 // any partially-derived key material is zeroed. This method reduces
 // duplication across Initialize, Unseal, and Rotate.
 func (b *Barrier) deriveEpochCipher(rootKey, salt []byte, epoch uint64) ([]byte, cipher.AEAD, error) {
-	alg := b.config.Algorithm
+	alg := b.algorithm
 	dek, err := deriveDEK(rootKey, salt, b.config.DeploymentID, epoch, alg, b.hkdfVersion)
 	if err != nil {
 		return nil, nil, err

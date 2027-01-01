@@ -27,17 +27,18 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // ---------------------------------------------------------------------------
 // TestE2E_MembershipChange_DuringLeaderElection
 // ---------------------------------------------------------------------------
 
-// TestE2E_MembershipChange_DuringLeaderElection kills the leader and
-// immediately attempts a membership change (add node). The test verifies
-// that the membership change either succeeds after the new leader is
-// elected or returns an appropriate error (NotLeader, SystemBusy, etc.),
-// and that the cluster reaches a consistent state with no data loss.
+// TestE2E_MembershipChange_DuringLeaderElection kills the leader, waits for
+// a new one and then requests a membership change (add node). The test
+// verifies that the membership change succeeds within failoverTimeout,
+// retrying transient errors (NotLeader, SystemBusy, etc.), and that the
+// cluster reaches a consistent state with no data loss.
 func TestE2E_MembershipChange_DuringLeaderElection(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()
@@ -141,7 +142,8 @@ func TestE2E_MembershipChange_DuringLeaderElection(t *testing.T) {
 // TestE2E_MembershipChange_ConcurrentWithProposals adds a node while
 // concurrent proposals are in-flight. It verifies that all proposals
 // before the membership change commit, the new node receives the full
-// log (or snapshot), and proposals during and after the change succeed.
+// log (or snapshot), at least two thirds of the concurrent proposals commit
+// and the proposals after the change succeed.
 // All nodes (including the new one) must have consistent state.
 func TestE2E_MembershipChange_ConcurrentWithProposals(t *testing.T) {
 	cluster := newTestCluster(t, 3)
@@ -191,7 +193,7 @@ func TestE2E_MembershipChange_ConcurrentWithProposals(t *testing.T) {
 					continue
 				}
 
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, err := leaderHost.Propose(ctx, shardID, cmd)
 				if err != nil {
@@ -294,9 +296,9 @@ func TestE2E_MembershipChange_ConcurrentWithProposals(t *testing.T) {
 // # What the write count asserts
 //
 // Each shard has one sequential writer with a budget of writesPerShard. The
-// kill is armed only once EVERY shard has committed a write and is parked, so
-// at the instant the host is stopped all three shards have the same amount of
-// work left and are actively proposing. From there the property is exact: a
+// kill is armed only once EVERY shard has committed a write and is parked. The
+// writers are then released together, and the host is stopped once each of them
+// has submitted its next proposal. From there the property is exact: a
 // leader-host kill costs a shard the ONE proposal that was in flight when the
 // host went away, and nothing else -- every later write goes to the shard's
 // new leader and must commit.
@@ -340,7 +342,7 @@ func TestE2E_MultiShardFailover_UnderLoad(t *testing.T) {
 	}
 	t.Logf("baseline data written to all shards")
 
-	// Find the node that is leader for the most shards (or any leader).
+	// Find the node that leads the first shard with a known leader.
 	// We want to kill a node that disrupts at least one shard's leadership.
 	leaderNode := -1
 	for _, sid := range shardIDs {
@@ -386,8 +388,8 @@ func TestE2E_MultiShardFailover_UnderLoad(t *testing.T) {
 	firstCommits := make(chan uint64, numShards)
 	killArmed := make(chan struct{})
 	// One send per shard, the moment that shard has SUBMITTED its next proposal
-	// and is waiting for it to commit. The kill is fired on this signal, so
-	// every shard has a proposal genuinely outstanding when the host goes away
+	// and is waiting for it to commit. The kill is fired once every shard has
+	// signalled, so every shard has resumed proposing when the host goes away
 	// -- which is what "under load" has to mean for the count below to be about
 	// the failover at all.
 	inFlight := make(chan uint64, numShards)
@@ -432,7 +434,7 @@ func TestE2E_MultiShardFailover_UnderLoad(t *testing.T) {
 				// cost of the failover this test measures, and re-sending it
 				// would make the test pass without the cluster recovering.
 				ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, propErr := leaderHost.Propose(ctx, shardID, cmd)
 				if propErr != nil {
@@ -487,7 +489,7 @@ func TestE2E_MultiShardFailover_UnderLoad(t *testing.T) {
 	//
 	// Two barriers, because "under load" needs both halves: every shard has
 	// committed a write (so the cluster is warm and the writers are level), and
-	// every shard then has a proposal actually outstanding at the kill instant.
+	// every shard has then submitted its next proposal before the kill.
 	close(writerStarted)
 	armGuard := time.NewTimer(failoverTimeout)
 	defer armGuard.Stop()
@@ -696,7 +698,7 @@ func TestE2E_LeaderTransfer_DuringConcurrentWrites(t *testing.T) {
 					continue
 				}
 
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, propErr := leaderHost.Propose(ctx, shardID, cmd)
 				if propErr != nil {

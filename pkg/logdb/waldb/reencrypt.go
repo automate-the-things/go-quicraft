@@ -53,7 +53,8 @@ func (e *ReencryptError) Unwrap() error { return e.Err }
 // those files can re-encrypt them. waldb owns LogDB records (entries, hard
 // state, bootstrap, and snapshot METADATA) and copies those itself.
 //
-// It is invoked once per node that has a snapshot. Returning an error aborts the
+// It is invoked once per node that has a snapshot when a barrier is involved on
+// either side, and never otherwise. Returning an error aborts the
 // migration. It may be nil only when no barrier is involved on either side
 // (plaintext-to-plaintext) or when no node has a snapshot; otherwise Reencrypt
 // fails closed with ErrSnapshotReencryptRequired.
@@ -84,8 +85,9 @@ var ErrSnapshotReencryptRequired = errors.New(
 // — into a freshly-opened LogDB at dstDir written through dstBarrier, returning
 // the number of Raft nodes (shard/replica pairs) copied.
 //
-// It performs a logical copy through the public LogDB surface: for every node it
-// reproduces the bootstrap record, the most recent snapshot metadata (which
+// It performs a logical copy through the public LogDB surface: it carries over the
+// retired replica IDs first, then for every node it reproduces the log hold,
+// the bootstrap record, the most recent snapshot metadata (which
 // carries cluster membership), the compaction floor, the full live log-entry
 // range in bounded batches, and finally the hard state. The source LogDB
 // decrypts each record under srcBarrier and the destination encrypts under

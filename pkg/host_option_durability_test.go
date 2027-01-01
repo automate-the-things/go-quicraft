@@ -29,21 +29,22 @@ import (
 // what an acknowledged write guarantees, with the reason. Each one must have a
 // row in docs/durable-by-default/README.md.
 var hostOptionsWeakeningDurability = map[string]string{
-	"WithMemoryLogDB": "replaces the WAL with an in-memory store: nothing is written to disk",
+	"WithMemoryLogDB": "keeps the Raft log and vote in memory; snapshots, the host identity, the lock file and an on-disk SM's own files are still written",
 	"WithLogDB":       "replaces the WAL with a caller's store, whose own write guarantee applies and to which NoSyncWAL and its refusal do not",
 }
 
 // hostOptionsNeutralToDurability names each exported HostOption that leaves
 // the default durability guarantee unchanged, with the reason.
 var hostOptionsNeutralToDurability = map[string]string{
-	"WithBarrier":        "encrypts what the WAL and snapshots store; when a write is acknowledged is unchanged",
-	"WithShardBarriers":  "encrypts each shard under its own barrier; when a write is acknowledged is unchanged",
-	"WithMetrics":        "observes the pipelines; it does not change when a write is synced or acknowledged",
-	"WithLogger":         "chooses where log lines go",
-	"WithoutEncryption":  "stores the log in plaintext; the WAL is still synced before acknowledgement",
-	"WithoutTransport":   "drops remote messages, so a multi-replica shard cannot reach a quorum and acknowledges nothing; it never acknowledges earlier",
-	"WithPeerVerifier":   "refuses unverified peers; it does not change what a quorum persists",
-	"WithNextWireWindow": "changes the wire version window, refused outside test binaries; storage is unchanged",
+	"WithBarrier":           "encrypts what the WAL and snapshots store; when a write is acknowledged is unchanged",
+	"WithShardBarriers":     "encrypts each shard under its own barrier; when a write is acknowledged is unchanged",
+	"WithMetrics":           "observes the pipelines; it does not change when a write is synced or acknowledged",
+	"WithLogger":            "chooses where log lines go",
+	"WithoutEncryption":     "stores the log in plaintext; the WAL is still synced before acknowledgement",
+	"WithoutTransport":      "drops remote messages, so a multi-replica shard cannot reach a quorum and acknowledges nothing; it never acknowledges earlier",
+	"WithPeerAuthenticator": "refuses unauthenticated peers; it does not change what a quorum persists",
+	"WithPeerVerifier":      "refuses unverified peers; it does not change what a quorum persists",
+	"WithNextWireWindow":    "changes the wire version window, refused outside test binaries; storage is unchanged",
 }
 
 // exportedHostOptions parses the non-test Go files in dir and returns the

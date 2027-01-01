@@ -1,4 +1,4 @@
-"""Tests for code-review v5.18.0 (owner order 2026-12-06: review only what is
+"""Tests for code-review v5.18.0 (review only what is
 ready) and code-review-on-ci.yml v1.1.0.
 
 Behavioural: the guard's event block is extracted from the workflow and run
@@ -39,7 +39,7 @@ WF_PATH = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "cod
 WF = WF_PATH.read_text()
 
 
-# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# v5.19.0 (B1): the head approval's env, HEAD_APPROVAL_JQ and
 # its inputs, read from the workflow; every approval_of reads it.
 def head_env(src):
     out = {}
@@ -69,7 +69,7 @@ def head_env(src):
 
 
 HEAD_ENV = head_env(WF)
-# The Tenant as GitHub's review API names it: its App's bot account, by id.
+# The second approver as GitHub's review API names it: an App's bot account, by id.
 TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 ONCI_PATH = WF_PATH.parent / "code-review-on-ci.yml"
 ONCI = ONCI_PATH.read_text() if ONCI_PATH.exists() else None
@@ -85,8 +85,8 @@ def check(name, ok, detail=""):
 
 
 START = "          # v5.18.0 (owner order 12-06): REVIEW ONLY WHAT IS READY."
-LIMIT = "          # THE ROUND LIMIT (v5.9.8"
-# v5.21.0 (Tenant rule): labels may ask for a round earlier, never be required for one, and a push is a round event,
+LIMIT = "          # THE ROUND LIMIT"
+# v5.21.0: labels may ask for a round earlier, never be required for one, and a push is a round event,
 # so the v5.18.0 event block (E, P, R, C) is gone; code-review-v5210-tests.py L tests what replaced it.
 check("P v5.21.0: the v5.18.0 event block is gone", WF.count(START) == 0)
 check("P v5.21.0: a push, an open and a reopen are round events", "synchronize:*|opened:*|reopened:*" in WF)

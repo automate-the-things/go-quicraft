@@ -34,8 +34,8 @@ type metricsCounts struct {
 }
 
 // countingMetrics is a LogDBMetrics sink that counts calls per method and
-// sums the bytes reported. It is safe for concurrent use: SaveState fsyncs
-// several WAL shards in parallel.
+// sums the bytes reported. It is safe for concurrent use: writers of
+// different WAL shards can report at the same time.
 type countingMetrics struct {
 	mu sync.Mutex
 	c  metricsCounts
@@ -205,6 +205,35 @@ func TestWALMetrics_NoSyncSkipsFsync(t *testing.T) {
 	}
 	if got.fsync != 0 {
 		t.Errorf("ObserveFsyncLatency calls = %d, want 0 under noSync", got.fsync)
+	}
+}
+
+// TestWALMetrics_CloseReportsTheSegmentClose checks that Close reports one
+// fsync latency for the one segment it closes, and none under noSync.
+func TestWALMetrics_CloseReportsTheSegmentClose(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		noSync bool
+		want   int
+	}{
+		{name: "synced", want: 1},
+		{name: "noSync", noSync: true, want: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sink := &countingMetrics{}
+			db := openWALMetricsDB(ctx, t, sink, tt.noSync)
+			if err := db.SaveState(walMetricsUpdate(ctx, t)); err != nil {
+				t.Fatalf("SaveState: %v", err)
+			}
+			base := sink.snapshot()
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := sink.snapshot().delta(base); got != (metricsCounts{fsync: tt.want}) {
+				t.Errorf("Close reported %+v, want %d fsync latencies and nothing else", got, tt.want)
+			}
+		})
 	}
 }
 

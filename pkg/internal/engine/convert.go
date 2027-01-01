@@ -26,7 +26,7 @@ import (
 // RespondedTo, OwnerID): they must survive the WAL round-trip or session dedup
 // (at-most-once delivery) silently breaks across crash recovery.
 //
-// This function is field-by-field and therefore does NOT fail to compile when a
+// This function is field-by-field and therefore does not fail to compile when a
 // field is added to either type — a new field simply stops being written, and
 // the omission surfaces only as a behaviour change after a restart. Every
 // addition to proto.Entry must be added here in the same change.
@@ -103,10 +103,11 @@ func protoMembershipToLogDB(m *proto.Membership) logdb.Membership {
 			result.Removed[k] = v
 		}
 	}
-	// Identities is the WRITE side of the snapshot-metadata round-trip: this
+	// Identities is the write side of the snapshot-metadata round-trip: this
 	// is the conversion a replica's own snapshot save goes through, so
-	// dropping it here leaves nothing for recovery to read back and the
-	// reloaded configuration silently authorizes by address alone. See
+	// dropping it here leaves nothing for recovery to read back, and under
+	// the reloaded configuration the receive gate refuses every member
+	// (committedSenderBinding in pkg/messagehandler.go). See
 	// logdb.Membership.Identities.
 	if len(m.Identities) > 0 {
 		result.Identities = make(map[uint64]string, len(m.Identities))
@@ -128,8 +129,8 @@ func protoMembershipToLogDB(m *proto.Membership) logdb.Membership {
 }
 
 // snapshotRecordPath converts a proto snapshot's Filepath, which names the
-// artifact's DATA FILE (<dir>/snapshot.dat, the file the send path opens), to
-// the DIRECTORY a LogDB snapshot record names; every reader of a record joins
+// artifact's data file (<dir>/snapshot.dat, the file the send path opens), to
+// the directory a LogDB snapshot record names; every reader of a record joins
 // snapshot.dat back on. The receive path records the directory itself, and
 // before the receive became two-phase its record was always written first, so
 // the one this conversion produced from raft's Update was discarded as out of

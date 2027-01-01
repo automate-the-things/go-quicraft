@@ -92,7 +92,7 @@ var (
 	// the ChaCha20-Poly1305 family.
 	//
 	// It exists because the underlying implementations do not return an error
-	// there — crypto/cipher and x/crypto both PANIC — so without this check an
+	// there — crypto/cipher and x/crypto both panic — so without this check an
 	// over-long frame would crash the embedding process from inside the cipher.
 	// A library must not kill its host over an input it can reject.
 	ErrPlaintextTooLarge = errors.New("quicraft/seal: plaintext exceeds the algorithm's maximum message size")
@@ -104,7 +104,7 @@ var (
 	// independent random-nonce sequences under one epoch DEK — the exact
 	// condition the NIST SP 800-38D invocation cap exists to bound.
 	//
-	// It is TERMINAL for the barrier instance and deliberately not recoverable
+	// It is terminal for the barrier instance and deliberately not recoverable
 	// in-process: which loader should own the blob is an operator decision, and
 	// a barrier that re-claimed it automatically would produce two instances
 	// taking turns stealing it back. Decryption is unaffected — a superseded
@@ -143,11 +143,8 @@ var (
 	// at 1 (Initialize) and only ever increment, so nothing was sealed under
 	// epoch 0 and a DEK for it can never be legitimate.
 	//
-	// Rotate returns it too (wrapped), but only when the active epoch is the
-	// largest one (math.MaxUint64): there is no next epoch, so the remedy there
-	// is a new barrier, not another blob. That holds whether or not the set of
-	// known epochs is also full. Below math.MaxUint64 a full set is
-	// ErrKnownEpochsExhausted, which needs no new barrier.
+	// It names only the epoch of a loaded blob. A Rotate that has no next epoch
+	// returns ErrEpochExhausted.
 	ErrInvalidSealedEpoch = errors.New("quicraft/seal: sealed root key has invalid epoch (must be > 0)")
 
 	// ErrInvalidSealedSalt is returned when SetSealedRootKey receives a
@@ -171,7 +168,7 @@ var (
 	// refused before anything is derived or persisted. PurgeEpochsBefore, called
 	// with the minimum live epoch, can make room: it drops the older epochs that
 	// no operation is using. When the active epoch is math.MaxUint64, room does
-	// not help and Rotate returns ErrInvalidSealedEpoch instead.
+	// not help and Rotate returns ErrEpochExhausted instead.
 	ErrKnownEpochsExhausted = errors.New("quicraft/seal: known-epoch set is at MaxKnownEpochs; call PurgeEpochsBefore before rotating")
 
 	// ErrKnownEpochAboveCurrent is returned when SetSealedRootKey receives a
@@ -188,7 +185,7 @@ var (
 	// restore the genuine sealed state; wipe and reseal only a blob in a format
 	// this build does not read.
 	//
-	// Only the root-key CIPHERTEXT is covered by the wrapping AEAD; Epoch,
+	// Only the root-key ciphertext is covered by the wrapping AEAD; Epoch,
 	// KnownEpochs, Salt, HKDFVersion, Algorithm and Strategy sit beside it in
 	// plaintext. The MAC is what binds them to the key they describe, so a
 	// mismatch means the state was edited by something that does not hold the
@@ -198,7 +195,7 @@ var (
 
 	// ErrSealedEpochRollback is returned by SetSealedRootKey when the blob's
 	// Epoch is below BarrierConfig.MinEpoch. Authentication cannot detect the
-	// REPLAY of an older, genuinely authenticated blob; only a floor the
+	// replay of an older, genuinely authenticated blob; only a floor the
 	// embedder derives from data the attacker would have to roll back in the
 	// same step can. After a replayed blob, Unseal (default counter, with a
 	// StatePersister) rotates to the next epoch, whose DEK is re-derived from
@@ -206,9 +203,27 @@ var (
 	// with an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
+	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an unsealed
+	// barrier when the loaded root key does not verify the blob's StateMAC (the
+	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
+	// when the blob changes what derives the active data key (Epoch,
+	// Salt or HKDFVersion). Nothing changes. The barrier keeps encrypting under the keys it
+	// derived at Unseal, so adopting new derivation inputs live would label
+	// ciphertext with an epoch whose key it was not written under. Seal, load
+	// the blob, then Unseal.
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, salt or HKDF version; seal first")
+
+	// ErrEpochExhausted is returned (wrapped) by Rotate when the current epoch is
+	// the largest representable one (math.MaxUint64): one more would wrap to
+	// epoch 0, which SetSealedRootKey refuses to load. Nothing is derived or
+	// persisted. The remedy is a new barrier, not a purge and not another blob;
+	// that holds whether or not the set of known epochs is also full. Below
+	// math.MaxUint64 a full set is ErrKnownEpochsExhausted.
+	ErrEpochExhausted = errors.New("quicraft/seal: the current epoch is the largest representable one; it cannot rotate")
+
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot
 	// establish how much of the current epoch's NIST SP 800-38D invocation
-	// budget has already been spent AND cannot rotate to a fresh epoch. It is
+	// budget has already been spent and cannot rotate to a fresh epoch. It is
 	// defined so tests and embedders can name the condition; the barrier's
 	// observable behaviour is that Encrypt fails with
 	// ErrInvocationLimitExceeded until the epoch is rotated.
@@ -283,12 +298,12 @@ var (
 			"(delegated encryptor does not implement AADSymmetricEncrypter, or no-encryption mode is selected)")
 
 	// ErrAADProbeRoundTrip reports that a delegated encryptor claiming
-	// AADSymmetricEncrypter could not even round-trip a probe under the SAME
+	// AADSymmetricEncrypter could not even round-trip a probe under the same
 	// aad — it is broken, not merely unbinding.
 	ErrAADProbeRoundTrip = errors.New("quicraft/seal: AAD probe did not round-trip under the same AAD")
 
 	// ErrAADProbeNotBound reports that a delegated encryptor claiming
-	// AADSymmetricEncrypter DECRYPTED a probe under a different aad than it was
+	// AADSymmetricEncrypter decrypted a probe under a different aad than it was
 	// sealed with: the aad argument is accepted and dropped, so the positional
 	// binding the interface promises does not exist.
 	ErrAADProbeNotBound = errors.New(
@@ -363,21 +378,41 @@ func (e *TrackerError) Unwrap() error {
 
 // StatePersistError is returned when BarrierConfig.StatePersister fails to
 // durably write the sealed root-key state. The operation that triggered the
-// write (rotation, purge, the Unseal load-generation claim) is aborted with the
-// previous epoch fully intact.
+// write (rotation, purge, the load-generation claim of Unseal or of a live
+// SetSealedRootKey) is aborted with the previous epoch fully intact.
 type StatePersistError struct {
 	// Op is the aborted operation: "rotate", "purge", or "claim" (the
-	// load-generation claim Unseal persists).
+	// load-generation claim that Unseal, or SetSealedRootKey on an unsealed
+	// barrier, persists).
 	Op string
 	// Epoch is the epoch the aborted operation tried to persist.
 	Epoch uint64
 	// Err is the underlying persistence error.
 	Err error
+
+	// text is the finished text of an error a Barrier method returned. It is
+	// empty in a value built elsewhere.
+	text string
+	// unfinished marks a value whose text the running Barrier method still has to
+	// build (Barrier.finishPersistError). It is false in every returned value.
+	unfinished bool
 }
 
-// Error returns a human-readable description of the persistence failure.
+// Error returns a human-readable description of the persistence failure. In an
+// error returned by a Barrier method the text is fixed, so any number of
+// goroutines may read it at once, whatever the text method of Err does. In a
+// value built elsewhere each call formats Err.
 func (e *StatePersistError) Error() string {
-	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", e.Op, e.Epoch, e.Err)
+	if e.text != "" {
+		return e.text
+	}
+	return statePersistText(e.Op, e.Epoch, e.Err)
+}
+
+// statePersistText is the text of a StatePersistError; cause is its Err, or the
+// text of it.
+func statePersistText(op string, epoch uint64, cause any) string {
+	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", op, epoch, cause)
 }
 
 // Unwrap returns the underlying error.
@@ -393,7 +428,11 @@ func (e *StatePersistError) Unwrap() error {
 // It unwraps to ErrBarrierSuperseded, so errors.Is(err, ErrBarrierSuperseded)
 // matches both this and the bare sentinel the hot paths return.
 type SupersededError struct {
-	// Observed is the LoadGeneration carried by the blob just presented.
+	// Observed is the LoadGeneration this barrier lost its claim to. It is the
+	// one the blob just presented carries when that blob supersedes the
+	// barrier. When the barrier was superseded before this call and the blob is
+	// below its claim, it is the highest one an earlier call presented, not
+	// this blob's.
 	Observed uint64
 	// Claimed is the generation this barrier claimed when it last loaded or
 	// initialized the blob.
@@ -416,16 +455,15 @@ func (e *SupersededError) Unwrap() error { return ErrBarrierSuperseded }
 // configured with.
 //
 // It exists because the algorithm is not a preference but part of the key
-// derivation: it is an HKDFV2 domain separator AND the cipher Decrypt selects
+// derivation: it is an HKDFV2 domain separator and the cipher Decrypt selects
 // by epoch (never from the ciphertext header's algID). Loading a blob under the
 // wrong algorithm therefore produces a different DEK, or the same DEK used as a
 // key for a different primitive, and every read fails with the deliberately
 // generic ErrDecryptionFailed — indistinguishable from tampering.
 //
-// The message names BOTH algorithms so the operator can pin the right one
-// explicitly via BarrierConfig.Algorithm rather than guessing (the usual cause
-// is a restore onto a host whose CPU makes SelectOptimalAlgorithm choose
-// differently; see its documentation).
+// The message names both algorithms so the operator can set
+// BarrierConfig.Algorithm to the right one rather than guess. A barrier with no
+// configured algorithm follows the sealed root key and never returns it.
 type AlgorithmMismatchError struct {
 	// Sealed is the algorithm recorded in the persisted sealed root key.
 	Sealed SymmetricAlgorithm

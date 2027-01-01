@@ -33,6 +33,8 @@ import (
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
+// contractTimeout is the limit of one step of a test, not of the test: a
+// slow machine may need longer for all the steps together.
 const contractTimeout = 20 * time.Second
 
 // recordingSM records every command it applies, in order.
@@ -125,11 +127,26 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 	return nh
 }
 
+// contractSteadyID is the replica contractCluster.leader makes the leader.
+const contractSteadyID = 1
+
+// contractStartupStep fails the test when the startup deadline of ctx passed
+// during step. NewNodeHost and StartReplica take no context, so a step that
+// overran is found when it returns.
+func contractStartupStep(ctx context.Context, t *testing.T, step string) {
+	t.Helper()
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("cluster startup passed its deadline during %s: %v", step, err)
+	}
+}
+
 // newContractCluster starts a three-replica shard whose leader keeps its
-// office however slow the machine is. Without CheckQuorum a leader cut off
-// from its followers does not step down, so a test may stop them and take
-// any time over its next step. With PreVote, and an election timeout of at
-// least a second, a follower that is short of CPU does not depose it.
+// office however slow the machine is. A leader cut off from its followers
+// steps down after its own election timeout, and replica contractSteadyID
+// has one of a minute, three times the limit of a step: once it leads, a test
+// may stop the followers and take its time over the next step. With PreVote,
+// and an election timeout of at least a second, a follower that is short of
+// CPU does not depose it.
 func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
@@ -145,14 +162,19 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 		c.sms[id] = &recordingSM{}
 		members[id] = nh.RaftAddress()
 		identities[id] = nh.NodeIdentity()
+		contractStartupStep(ctx, t, fmt.Sprintf("the creation of NodeHost %d", id))
 	}
 	for id, nh := range c.hosts {
 		rec := c.sms[id]
+		electionRTT := uint64(50)
+		if id == contractSteadyID {
+			electionRTT = 3000
+		}
 		if err := nh.StartReplica(members, false, func(uint64, uint64) sm.IStateMachine { return rec }, config.Config{
 			ShardID:          contractShardID,
 			ReplicaID:        id,
 			MemberIdentities: identities,
-			ElectionRTT:      50,
+			ElectionRTT:      electionRTT,
 			HeartbeatRTT:     1,
 			PreVote:          true,
 		}); err != nil {
@@ -165,13 +187,16 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 				t.Errorf("StopShard on replica %d at the end of the test: %v", id, err)
 			}
 		})
+		contractStartupStep(ctx, t, fmt.Sprintf("StartReplica %d", id))
 	}
 	return c
 }
 
-// leader waits for a leader that every replica agrees on.
+// leader waits until every replica agrees that contractSteadyID leads, and
+// returns it. Another replica that is elected first is asked to hand over.
 func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 	t.Helper()
+	var transferErr error
 	for {
 		var agreed uint64
 		ok := true
@@ -183,14 +208,64 @@ func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 			}
 			agreed = id
 		}
-		if ok && agreed != 0 {
+		if ok && agreed == contractSteadyID {
 			return agreed
+		}
+		if ok && agreed != 0 {
+			transferErr = c.hosts[agreed].RequestLeaderTransfer(contractShardID, contractSteadyID)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("no leader agreed by every replica before the deadline")
-		case <-time.After(10 * time.Millisecond):
+			t.Fatalf("replica %d is not the agreed leader before the deadline: last transfer error: %v", contractSteadyID, transferErr)
+		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+// startContractCluster starts a cluster and waits for its leader, each with
+// its own deadline, and returns both.
+func startContractCluster(t *testing.T) (*contractCluster, uint64) {
+	t.Helper()
+	startCtx, cancelStart := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancelStart()
+	c := newContractCluster(startCtx, t)
+	leaderCtx, cancelLeader := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancelLeader()
+	return c, c.leader(leaderCtx, t)
+}
+
+// contractPropose makes one synchronous proposal with its own deadline.
+func contractPropose(nh *NodeHost, cmd []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	_, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), cmd)
+	return err
+}
+
+// contractSnapshot requests one snapshot synchronously with its own deadline.
+func contractSnapshot(nh *NodeHost, opt SnapshotOption) (uint64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	return nh.SyncRequestSnapshot(ctx, contractShardID, opt)
+}
+
+// awaitApplied waits until replica id has applied n commands and returns
+// what it applied. It fails when the replica applies no further command for
+// contractTimeout.
+func (c *contractCluster) awaitApplied(t *testing.T, id uint64, n int) [][]byte {
+	t.Helper()
+	last, progress := 0, time.Now()
+	for {
+		got := c.sms[id].applied()
+		if len(got) >= n {
+			return got
+		}
+		if len(got) > last {
+			last, progress = len(got), time.Now()
+		} else if time.Since(progress) > contractTimeout {
+			t.Fatalf("replica %d applied %d of %d commands, and no further one for %v", id, len(got), n, contractTimeout)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -198,10 +273,7 @@ func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 // command buffer as soon as Propose or SyncPropose returns. Overwriting it
 // at once must not change what any of the three replicas applies.
 func TestContract_ProposeCopiesCommand(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	c := newContractCluster(ctx, t)
-	leaderID := c.leader(ctx, t)
+	c, leaderID := startContractCluster(t)
 	nh := c.hosts[leaderID]
 	session := nh.GetNoOPSession(contractShardID)
 
@@ -214,32 +286,31 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 			buf[j] = byte(i + 1)
 		}
 		want = append(want, bytes.Clone(buf))
-		rs, err := nh.Propose(session, buf, contractTimeout)
+		// All n are in flight together, so the last one may wait behind
+		// the others. The limit of a step applies to the wait for each result.
+		rs, err := nh.Propose(session, buf, n*contractTimeout)
 		if err != nil {
 			t.Fatalf("Propose %d: %v", i, err)
 		}
+		// Whatever ends the test, also a failure before this result is
+		// awaited. Release may be called again after awaitResult.
+		t.Cleanup(rs.Release)
 		for j := range buf {
 			buf[j] = 0xFF
 		}
 		states = append(states, rs)
 	}
 	for i, rs := range states {
-		select {
-		case r := <-rs.ResultC():
-			if !r.Completed() {
-				t.Fatalf("Propose %d: result %v", i, r)
-			}
-		case <-ctx.Done():
-			t.Fatalf("Propose %d: no result before the deadline", i)
+		if r := awaitResult(t, fmt.Sprintf("Propose %d", i), rs); !r.Completed() {
+			t.Fatalf("Propose %d: result %v", i, r)
 		}
-		rs.Release()
 	}
 	for i := 0; i < n; i++ {
 		for j := range buf {
 			buf[j] = byte(0x80 + i)
 		}
 		want = append(want, bytes.Clone(buf))
-		if _, err := nh.SyncPropose(ctx, session, buf); err != nil {
+		if err := contractPropose(nh, buf); err != nil {
 			t.Fatalf("SyncPropose %d: %v", i, err)
 		}
 		for j := range buf {
@@ -247,41 +318,24 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 		}
 	}
 
-	for id, rec := range c.sms {
-		for {
-			got := rec.applied()
-			if len(got) >= len(want) {
-				for i := range want {
-					if !bytes.Equal(got[i], want[i]) {
-						t.Fatalf("replica %d applied command %d as %x..., want %x...", id, i, got[i][:4], want[i][:4])
-					}
-				}
-				break
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("replica %d applied %d of %d commands before the deadline", id, len(got), len(want))
-			case <-time.After(10 * time.Millisecond):
+	for id := range c.sms {
+		got := c.awaitApplied(t, id, len(want))
+		for i := range want {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Fatalf("replica %d applied command %d as %x..., want %x...", id, i, got[i][:4], want[i][:4])
 			}
 		}
 	}
 }
 
 // queryLog runs QueryRaftLog and returns its resolved result.
-func queryLog(ctx context.Context, t *testing.T, nh *NodeHost, first, last uint64) RequestResult {
+func queryLog(t *testing.T, nh *NodeHost, first, last uint64) RequestResult {
 	t.Helper()
 	rs, err := nh.QueryRaftLog(contractShardID, first, last, 1<<30)
 	if err != nil {
 		t.Fatalf("QueryRaftLog(%d, %d): %v", first, last, err)
 	}
-	defer rs.Release()
-	select {
-	case r := <-rs.ResultC():
-		return r
-	case <-ctx.Done():
-		t.Fatalf("QueryRaftLog(%d, %d): no result before the deadline", first, last)
-	}
-	return RequestResult{}
+	return awaitResult(t, fmt.Sprintf("QueryRaftLog(%d, %d)", first, last), rs)
 }
 
 // TestContract_QueryRaftLogCommittedOnly: Dragonboat's QueryRaftLog returns
@@ -289,12 +343,9 @@ func queryLog(ctx context.Context, t *testing.T, nh *NodeHost, first, last uint6
 // committed part, and a leader cut off from its quorum does not return the
 // entry it appended but could not commit.
 func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	c := newContractCluster(ctx, t)
-	leaderID := c.leader(ctx, t)
+	c, leaderID := startContractCluster(t)
 	nh := c.hosts[leaderID]
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+	if err := contractPropose(nh, []byte("committed")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
 	reader, err := nh.GetLogReader(contractShardID)
@@ -303,7 +354,7 @@ func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
 	}
 	first, last := reader.GetRange()
 
-	r := queryLog(ctx, t, nh, first, last+100)
+	r := queryLog(t, nh, first, last+100)
 	if !r.Completed() {
 		t.Fatalf("QueryRaftLog past the end: result %v, want Completed", r)
 	}
@@ -325,19 +376,20 @@ func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
 	}
 	defer rs.Release()
 	var pending uint64
+	appendLimit := time.After(contractTimeout)
 	for pending == 0 {
 		if _, l := reader.GetRange(); l > last {
 			pending = l
 			break
 		}
 		select {
-		case <-ctx.Done():
+		case <-appendLimit:
 			t.Fatal("the cut-off leader did not append the proposal before the deadline")
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
 
-	r = queryLog(ctx, t, nh, first, pending+1)
+	r = queryLog(t, nh, first, pending+1)
 	if !r.Completed() {
 		t.Fatalf("QueryRaftLog on the cut-off leader: result %v, want Completed", r)
 	}
@@ -347,7 +399,7 @@ func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
 			t.Fatalf("QueryRaftLog returned entry %d, which was never committed (commit index %d)", e.Index, last)
 		}
 	}
-	if r = queryLog(ctx, t, nh, pending, pending+1); !r.RequestOutOfRange() {
+	if r = queryLog(t, nh, pending, pending+1); !r.RequestOutOfRange() {
 		t.Fatalf("QueryRaftLog of only the uncommitted entry: result %v, want RequestOutOfRange", r)
 	}
 }
@@ -366,11 +418,9 @@ func recordingFactory(uint64, uint64) sm.IStateMachine { return &recordingSM{} }
 // TestContract_ExportedEmptyPath: Dragonboat checks the export directory
 // whenever Exported is set, so an empty ExportPath is ErrDirNotExist.
 func TestContract_ExportedEmptyPath(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	nh := newSingleContractHost(ctx, t, recordingFactory)
+	nh := newSingleContractHost(context.Background(), t, recordingFactory)
 	opt := SnapshotOption{Exported: true}
-	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, opt); !errors.Is(err, ErrDirNotExist) {
+	if _, err := contractSnapshot(nh, opt); !errors.Is(err, ErrDirNotExist) {
 		t.Fatalf("SyncRequestSnapshot(Exported, no path) = %v, want ErrDirNotExist", err)
 	}
 	if rs, err := nh.RequestSnapshot(contractShardID, opt, contractTimeout); !errors.Is(err, ErrDirNotExist) {
@@ -385,31 +435,23 @@ func TestContract_ExportedEmptyPath(t *testing.T) {
 // nothing new since the last snapshot takes none, which Dragonboat
 // reports as ErrRejected (Sync) and RequestRejected (async).
 func TestContract_RepeatSnapshotRejected(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	nh := newSingleContractHost(ctx, t, recordingFactory)
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+	nh := newSingleContractHost(context.Background(), t, recordingFactory)
+	if err := contractPropose(nh, []byte("x")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
-	idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{})
+	idx, err := contractSnapshot(nh, SnapshotOption{})
 	if err != nil || idx == 0 {
 		t.Fatalf("first SyncRequestSnapshot = %d, %v, want a snapshot", idx, err)
 	}
-	if idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{}); !errors.Is(err, ErrRejected) {
+	if idx, err := contractSnapshot(nh, SnapshotOption{}); !errors.Is(err, ErrRejected) {
 		t.Fatalf("repeat SyncRequestSnapshot = %d, %v, want ErrRejected", idx, err)
 	}
 	rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
 	if err != nil {
 		t.Fatalf("repeat RequestSnapshot: %v", err)
 	}
-	defer rs.Release()
-	select {
-	case r := <-rs.ResultC():
-		if !r.Rejected() {
-			t.Fatalf("repeat RequestSnapshot: result %v, want Rejected", r)
-		}
-	case <-ctx.Done():
-		t.Fatal("repeat RequestSnapshot: no result before the deadline")
+	if r := awaitResult(t, "repeat RequestSnapshot", rs); !r.Rejected() {
+		t.Fatalf("repeat RequestSnapshot: result %v, want Rejected", r)
 	}
 }
 
@@ -419,9 +461,7 @@ func TestContract_RepeatSnapshotRejected(t *testing.T) {
 // Exported request without a path fails at once, and a snapshot after a new
 // entry completes at a higher index.
 func TestContract_RequestSnapshotAsync(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	nh := newSingleContractHost(ctx, t, recordingFactory)
+	nh := newSingleContractHost(context.Background(), t, recordingFactory)
 	request := func(what string) RequestResult {
 		t.Helper()
 		rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
@@ -430,7 +470,7 @@ func TestContract_RequestSnapshotAsync(t *testing.T) {
 		}
 		return awaitResult(t, what, rs)
 	}
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+	if err := contractPropose(nh, []byte("x")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
 	first := request("first snapshot")
@@ -441,9 +481,12 @@ func TestContract_RequestSnapshotAsync(t *testing.T) {
 		t.Fatalf("repeat snapshot: result %v, want Rejected", r)
 	}
 	if rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{Exported: true}, contractTimeout); !errors.Is(err, ErrDirNotExist) || rs != nil {
+		if rs != nil {
+			rs.Release()
+		}
 		t.Fatalf("exported snapshot without a path: %v, %v, want a nil RequestState and ErrDirNotExist", rs, err)
 	}
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("y")); err != nil {
+	if err := contractPropose(nh, []byte("y")); err != nil {
 		t.Fatalf("second SyncPropose: %v", err)
 	}
 	second := request("snapshot after a new entry")
@@ -457,14 +500,12 @@ func TestContract_RequestSnapshotAsync(t *testing.T) {
 // asynchronous form resolves as Aborted and the Sync form returns an
 // *AdapterError wrapping *quicraft.SnapshotFailedError.
 func TestContract_RequestSnapshotExportNothingNew(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	nh := newSingleContractHost(ctx, t, recordingFactory)
+	nh := newSingleContractHost(context.Background(), t, recordingFactory)
 	export := SnapshotOption{Exported: true, ExportPath: t.TempDir()}
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+	if err := contractPropose(nh, []byte("x")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
-	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{}); err != nil {
+	if _, err := contractSnapshot(nh, SnapshotOption{}); err != nil {
 		t.Fatalf("SyncRequestSnapshot: %v", err)
 	}
 	rs, err := nh.RequestSnapshot(contractShardID, export, contractTimeout)
@@ -474,7 +515,7 @@ func TestContract_RequestSnapshotExportNothingNew(t *testing.T) {
 	if r := awaitResult(t, "export with nothing new", rs); !r.Aborted() {
 		t.Fatalf("export with nothing new: result %v, want Aborted", r)
 	}
-	_, err = nh.SyncRequestSnapshot(ctx, contractShardID, export)
+	_, err = contractSnapshot(nh, export)
 	var adapterErr *AdapterError
 	var failed *quicraft.SnapshotFailedError
 	if !errors.As(err, &adapterErr) || !errors.As(err, &failed) {
@@ -560,10 +601,11 @@ func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
 
 // TestContract_StopShardEndsRequests: through the public calls, a config
 // change, a session close, a session registration, a proposal and
-// a snapshot in flight when StopShard stops their shard. Dragonboat
-// reports the first five as RequestTerminated, and its Sync calls return
-// ErrShardClosed; a snapshot request keeps RequestAborted, which there
-// also means retry.
+// a snapshot issued before StopShard stops their shard. All are in flight
+// at the stop but the registration, which runs in its own goroutine and may
+// not have reached the shard yet. Dragonboat reports the first four as
+// RequestTerminated, and its Sync calls return ErrShardClosed; a snapshot
+// request keeps RequestAborted, which there also means retry.
 func TestContract_StopShardEndsRequests(t *testing.T) {
 	type pending struct {
 		what string
@@ -591,6 +633,7 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", what, err)
 			}
+			t.Cleanup(rs.Release)
 			async = append(async, pending{what, rs, want})
 		}
 		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
@@ -653,14 +696,11 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 // from its quorum, which cannot confirm it, ends with StopShard as
 // RequestTerminated.
 func TestContract_StopShardEndsRead(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
-	c := newContractCluster(ctx, t)
-	leaderID := c.leader(ctx, t)
+	c, leaderID := startContractCluster(t)
 	nh := c.hosts[leaderID]
 	// A leader refuses reads until it has committed an entry of its term,
 	// which it cannot do once its followers are stopped.
-	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+	if err := contractPropose(nh, []byte("committed")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
 	for id, h := range c.hosts {
@@ -674,6 +714,7 @@ func TestContract_StopShardEndsRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadIndex on the cut-off leader: %v", err)
 	}
+	defer rs.Release()
 	if err := nh.StopShard(contractShardID); err != nil {
 		t.Fatalf("StopShard on the leader: %v", err)
 	}
@@ -704,10 +745,8 @@ func TestContract_SyncGetSessionRefusedIsRejected(t *testing.T) {
 // the removal succeeds. StopShard returns only after the state machine's
 // Close, so the replica is still stopping while Close is held.
 func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
-	defer cancel()
 	entered, release := make(chan struct{}), make(chan struct{})
-	nh := newSingleContractHost(ctx, t, func(uint64, uint64) sm.IStateMachine {
+	nh := newSingleContractHost(context.Background(), t, func(uint64, uint64) sm.IStateMachine {
 		return &adapterBlockedCloseSM{entered: entered, release: release}
 	})
 	releaseClose := sync.OnceFunc(func() { close(release) })
@@ -717,7 +756,12 @@ func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
 	if err := nh.SyncRemoveData(context.Background(), contractShardID, 1); !errors.Is(err, ErrDeadlineNotSet) {
 		t.Fatalf("SyncRemoveData without a deadline = %v, want ErrDeadlineNotSet", err)
 	}
-	if err := nh.SyncRemoveData(ctx, contractShardID, 1); !errors.Is(err, ErrShardNotStopped) {
+	removeData := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+		defer cancel()
+		return nh.SyncRemoveData(ctx, contractShardID, 1)
+	}
+	if err := removeData(); !errors.Is(err, ErrShardNotStopped) {
 		t.Fatalf("SyncRemoveData on a running replica = %v, want ErrShardNotStopped", err)
 	}
 
@@ -725,11 +769,11 @@ func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
 	go func() { stopped <- nh.StopShard(contractShardID) }()
 	select {
 	case <-entered:
-	case <-ctx.Done():
+	case <-time.After(contractTimeout):
 		t.Fatal("StopShard did not call the state machine's Close")
 	}
 	removed := make(chan error, 1)
-	go func() { removed <- nh.SyncRemoveData(ctx, contractShardID, 1) }()
+	go func() { removed <- removeData() }()
 	// Long enough for several retries.
 	select {
 	case err := <-removed:

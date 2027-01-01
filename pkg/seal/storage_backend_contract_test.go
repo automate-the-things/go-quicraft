@@ -227,9 +227,6 @@ func TestCompareAndDeleteStopsAStaleReleaserFromRemovingTheNextHolder(t *testing
 	}
 }
 
-// The guarantee is only as good as its serialization: concurrent releasers all
-// holding the same observed value must produce exactly one winner, the same
-// property PutIfAbsent has on the acquire side.
 // TestCompareAndDeleteNilExpectedIsAValueNotAWildcard pins the nil semantics,
 // which is the one part of this contract an implementer is most likely to get
 // wrong by importing an assumption from elsewhere.
@@ -314,6 +311,9 @@ func TestCompareAndDeleteNilExpectedIsAValueNotAWildcard(t *testing.T) {
 	})
 }
 
+// The guarantee is only as good as its serialization: concurrent releasers all
+// holding the same observed value must produce exactly one winner, the same
+// property PutIfAbsent has on the acquire side.
 func TestCompareAndDeleteHasExactlyOneWinnerUnderConcurrency(t *testing.T) {
 	ctx := context.Background()
 	s := newReferenceStore()
