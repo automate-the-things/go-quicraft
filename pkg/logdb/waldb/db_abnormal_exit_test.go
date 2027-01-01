@@ -1,0 +1,438 @@
+// Copyright 2026 Jeremy Hahn
+// SPDX-License-Identifier: Apache-2.0
+
+package waldb
+
+import (
+	"context"
+	"errors"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+)
+
+// Messages of the log calls these tests end abnormally.
+const (
+	msgFallocateFailed = "waldb: fallocate failed"
+	msgRepreallocate   = "waldb: re-preallocate after discard failed"
+	msgStoreStopped    = "waldb: fsync failure"
+)
+
+// abnormalAcked is the number of entries every store below holds, all
+// acknowledged, before the write that ends abnormally.
+const abnormalAcked = uint64(5)
+
+var errAbnormalFault = errors.New("simulated segment file failure")
+
+// tripOnce ends the first call of trip abnormally and lets later ones return.
+type tripOnce struct {
+	exit  abnormalExit
+	fired atomic.Bool
+}
+
+func (o *tripOnce) trip() {
+	if !o.fired.CompareAndSwap(false, true) {
+		return
+	}
+	if o.exit == exitGoexit {
+		runtime.Goexit()
+	}
+	panic("application code ended abnormally")
+}
+
+// onLog ends the first log call whose message starts with prefix.
+func (o *tripOnce) onLog(t *testing.T, prefix string) {
+	t.Helper()
+	setLogHook(t, func(msg string) {
+		if strings.HasPrefix(msg, prefix) {
+			o.trip()
+		}
+	})
+}
+
+// hookFile is a segment file with a hook before each call; an error the hook
+// returns is the result of the call. It pre-allocates nothing.
+type hookFile struct {
+	File
+	writeAt, sync func() error
+}
+
+func (f *hookFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.writeAt != nil {
+		if err := f.writeAt(); err != nil {
+			return 0, err
+		}
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f *hookFile) Sync() error {
+	if f.sync != nil {
+		if err := f.sync(); err != nil {
+			return err
+		}
+	}
+	return f.File.Sync()
+}
+
+func (f *hookFile) PreAllocate(int64) error { return errAbnormalFault }
+
+// hookSegment wraps the file of the shard's active segment.
+func hookSegment(db *DB, shardID uint64) *hookFile {
+	shard := db.getShard(shardID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	f := &hookFile{File: shard.activeSegment.f}
+	shard.activeSegment.f = f
+	return f
+}
+
+// limitSegment leaves room bytes in the shard's active segment.
+func limitSegment(db *DB, shardID uint64, room int64) {
+	shard := db.getShard(shardID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.activeSegment.maxFileSize = shard.activeSegment.Size() + room
+}
+
+func abnormalEntries(first, last uint64, cmdLen int) []logdb.Entry {
+	entries := make([]logdb.Entry, 0, last-first+1)
+	for i := first; i <= last; i++ {
+		entries = append(entries, syncMetricsEntry(i, cmdLen))
+	}
+	return entries
+}
+
+// abnormalWrite is one public write of the store. room is the space its test
+// leaves in the active segment before the write has to rotate.
+type abnormalWrite struct {
+	name string
+	room int64
+	run  func(db *DB) error
+}
+
+// batchWrite is a SaveState whose first record fits the active segment and
+// whose second one does not.
+var batchWrite = abnormalWrite{"SaveState", 400, func(db *DB) error {
+	return db.SaveState([]logdb.Update{
+		{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+		{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(7, 7, 3000)},
+	})
+}}
+
+var abnormalWrites = []abnormalWrite{
+	batchWrite,
+	{"SaveSnapshot", 0, func(db *DB) error {
+		return db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 3, Term: 1, Filepath: strings.Repeat("s", 3000)})
+	}},
+	{"RemoveEntriesTo", 0, func(db *DB) error { return db.RemoveEntriesTo(1, 2, 1) }},
+	{"RemoveEntriesTo rewriting a log hold", 0, func(db *DB) error { return db.RemoveEntriesTo(1, 1, 1) }},
+	{"SaveBootstrap", 0, func(db *DB) error {
+		return db.SaveBootstrap(1, 1, logdb.Bootstrap{Addresses: map[uint64]string{1: "b"}})
+	}},
+	{"SaveLogHold", 0, func(db *DB) error {
+		return db.SaveLogHold(1, 1, logdb.LogHold{Index: 9, Term: 1, Cause: logdb.LogHoldCauseRepair})
+	}},
+	{"ClearLogHold", 0, func(db *DB) error { return db.ClearLogHold(1, 1) }},
+	{"RelocateNode", 0, func(db *DB) error { return db.RelocateNode(1, 1, "moved", "") }},
+}
+
+// seedAbnormal acknowledges a bootstrap record, a log hold and abnormalAcked
+// entries of replica 1, and one entry of replica 2, which has no log hold.
+// The records before the rotation lie in an older segment.
+func seedAbnormal(t *testing.T, db *DB) {
+	t.Helper()
+	if err := db.SaveBootstrap(1, 1, logdb.Bootstrap{Addresses: map[uint64]string{1: "a"}}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	if err := db.SaveLogHold(1, 1, logdb.LogHold{Index: 8, Term: 1, Cause: logdb.LogHoldCauseRepair}); err != nil {
+		t.Fatalf("SaveLogHold: %v", err)
+	}
+	rotateTo(t, db, 1)
+	if err := db.SaveEntries(1, 2, abnormalEntries(1, 1, 16)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if err := db.SaveEntries(1, 1, abnormalEntries(1, abnormalAcked, 1000)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+}
+
+// runWriteAbnormal runs the write and fails unless trip ended it.
+func runWriteAbnormal(t *testing.T, db *DB, w abnormalWrite, trip *tripOnce) {
+	t.Helper()
+	var returned atomic.Bool
+	runAbnormal(t, w.name, func() {
+		_ = w.run(db)
+		returned.Store(true)
+	})
+	if !trip.fired.Load() || returned.Load() {
+		t.Fatalf("%s: call reached: %v, returned: %v; want true, false", w.name, trip.fired.Load(), returned.Load())
+	}
+}
+
+// assertStoppedAndReopens checks that every later write is refused, that Close
+// returns, and that a reopened store holds every acknowledged record.
+func assertStoppedAndReopens(t *testing.T, db *DB, dir string, opts ...Option) {
+	t.Helper()
+	runAbnormal(t, "a later write", func() {
+		for _, w := range abnormalWrites {
+			if err := w.run(db); !errors.Is(err, ErrDBPoisoned) {
+				t.Errorf("%s after the abnormal exit = %v, want ErrDBPoisoned", w.name, err)
+			}
+		}
+	})
+	runAbnormal(t, "Close", func() { _ = db.Close() })
+
+	reopened := openReplacedDB(t, dir, opts...)
+	defer func() { _ = reopened.Close() }()
+	checkEntries(t, reopened, 1, abnormalAcked)
+	if got, err := reopened.GetEntries(1, 2, 1, 2, 0); err != nil || len(got) != 1 {
+		t.Errorf("GetEntries(replica 2) = %d entries, %v; want 1, nil", len(got), err)
+	}
+	if _, ok, err := reopened.GetBootstrap(1, 1); err != nil || !ok {
+		t.Errorf("GetBootstrap = %v, %v; want true, nil", ok, err)
+	}
+	if _, ok, err := reopened.GetLogHold(1, 1); err != nil || !ok {
+		t.Errorf("GetLogHold = %v, %v; want true, nil", ok, err)
+	}
+}
+
+// TestWrite_AbnormalExitInRotationStopsStore ends a log call or a disk monitor
+// callback abnormally while a write rotates the segment. The store takes no
+// write after it, and a reopened one holds every acknowledged record.
+func TestWrite_AbnormalExitInRotationStopsStore(t *testing.T) {
+	const diskMax = 1000
+	for _, w := range abnormalWrites {
+		for _, caller := range []string{"log handler", "disk monitor"} {
+			for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+				t.Run(w.name+"/"+caller+"/"+exit.String(), func(t *testing.T) {
+					trip := &tripOnce{exit: exit}
+					var diskUsed atomic.Uint64
+					fsys := &closeCountFS{dirSyncFailFS: &dirSyncFailFS{FS: defaultFS()}}
+					dir := t.TempDir()
+					db := openReplacedDB(t, dir, WithFS(fsys), WithDiskMonitorOpts(diskMax,
+						WithDiskUsageFunc(func(string) (uint64, error) { return diskUsed.Load(), nil }),
+						WithOnFull(func(uint64, uint64) { trip.trip() })))
+					defer func() { _ = db.Close() }()
+					seedAbnormal(t, db)
+					limitSegment(db, 1, w.room)
+					fsys.arm(func() { fsys.failPrealloc = true })
+					if caller == "log handler" {
+						trip.onLog(t, msgFallocateFailed)
+					} else {
+						setLogHook(t, func(msg string) {
+							if strings.HasPrefix(msg, msgFallocateFailed) {
+								diskUsed.Store(diskMax)
+							}
+						})
+					}
+
+					runWriteAbnormal(t, db, w, trip)
+					diskUsed.Store(0)
+					assertStoppedAndReopens(t, db, dir)
+				})
+			}
+		}
+	}
+}
+
+// TestWrite_AbnormalExitInRollbackStopsStore fails a write part-way, so that
+// its records are discarded, and ends a log call of the rollback abnormally.
+func TestWrite_AbnormalExitInRollbackStopsStore(t *testing.T) {
+	for _, w := range abnormalWrites[:2] {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(w.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				dir := t.TempDir()
+				db := openReplacedDB(t, dir)
+				defer func() { _ = db.Close() }()
+				seedAbnormal(t, db)
+				var writes int
+				hookSegment(db, 1).writeAt = func() error {
+					if writes++; writes == 2 {
+						return errAbnormalFault
+					}
+					return nil
+				}
+				trip.onLog(t, msgRepreallocate)
+
+				runWriteAbnormal(t, db, w, trip)
+				assertStoppedAndReopens(t, db, dir)
+			})
+		}
+	}
+}
+
+// TestSaveState_AbnormalExitOfStopLogCall fails the sync of a batch that
+// touches one shard or two and ends the log call of the stop abnormally. The
+// exit reaches the goroutine that called SaveState, which waits for nothing.
+func TestSaveState_AbnormalExitOfStopLogCall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shards []uint64
+	}{
+		{"one shard", []uint64{1}},
+		{"two shards", []uint64{1, 2}},
+	} {
+		for _, exit := range []abnormalExit{exitGoexit, exitPanic} {
+			t.Run(tc.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				dir := t.TempDir()
+				db := openReplacedDB(t, dir)
+				defer func() { _ = db.Close() }()
+				seedAbnormal(t, db)
+				var updates []logdb.Update
+				for _, shardID := range tc.shards {
+					if shardID != 1 {
+						if err := db.SaveEntries(shardID, 1, abnormalEntries(1, 5, 16)); err != nil {
+							t.Fatalf("SaveEntries: %v", err)
+						}
+					}
+					hookSegment(db, shardID).sync = func() error { return errAbnormalFault }
+					updates = append(updates, logdb.Update{ShardID: shardID, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)})
+				}
+				trip.onLog(t, msgStoreStopped)
+
+				runWriteAbnormal(t, db, abnormalWrite{name: "SaveState", run: func(db *DB) error {
+					return db.SaveState(updates)
+				}}, trip)
+				assertStoppedAndReopens(t, db, dir)
+			})
+		}
+	}
+}
+
+// TestWrite_StoreStoppedBeforeLockReleased ends a write abnormally while a
+// second writer waits for the shard. The second writer is refused.
+func TestWrite_StoreStoppedBeforeLockReleased(t *testing.T) {
+	for _, w := range abnormalWrites[:2] {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(w.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				fsys := &closeCountFS{dirSyncFailFS: &dirSyncFailFS{FS: defaultFS()}}
+				db := openReplacedDB(t, t.TempDir(), WithFS(fsys))
+				defer func() { _ = db.Close() }()
+				seedAbnormal(t, db)
+				limitSegment(db, 1, w.room)
+				fsys.arm(func() { fsys.failPrealloc = true })
+
+				entered := make(chan struct{})
+				var entries atomic.Int64
+				db.gateHook = func(stage gateStage) {
+					// The second pass of the entry gate is the second writer's.
+					if stage == gateEntry && entries.Add(1) == 2 {
+						close(entered)
+					}
+				}
+				var second error
+				var wg sync.WaitGroup
+				setLogHook(t, func(msg string) {
+					if !strings.HasPrefix(msg, msgFallocateFailed) || trip.fired.Load() {
+						return
+					}
+					wg.Go(func() { second = db.ClearLogHold(1, 1) })
+					<-entered
+					trip.trip()
+				})
+
+				runWriteAbnormal(t, db, w, trip)
+				runAbnormal(t, "the second writer", wg.Wait)
+				if !errors.Is(second, ErrDBPoisoned) {
+					t.Fatalf("the waiting writer got %v, want ErrDBPoisoned", second)
+				}
+			})
+		}
+	}
+}
+
+// TestWrite_AbnormalExitKeepsSealEpochs ends the first write of an encrypted
+// store abnormally at the points where a record may be on disk. The epoch it
+// was sealed under stays below the floor, and no seal pin is lost or released
+// twice: once the shard closes, a purge drops the epoch.
+func TestWrite_AbnormalExitKeepsSealEpochs(t *testing.T) {
+	batch := func(db *DB) error {
+		return db.SaveState([]logdb.Update{
+			{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(1, 1, 16)},
+			{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(2, 2, 3000)},
+		})
+	}
+	snapshot := func(db *DB) error {
+		return db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 3, Term: 1, Filepath: strings.Repeat("s", 3000)})
+	}
+	onSecondWrite := func(f *hookFile, end func() error) {
+		var writes int
+		f.writeAt = func() error {
+			if writes++; writes == 2 {
+				return end()
+			}
+			return nil
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(db *DB) error
+		arm  func(t *testing.T, f *hookFile, trip *tripOnce)
+	}{
+		{"SaveState, in the write", batch, func(_ *testing.T, f *hookFile, trip *tripOnce) {
+			onSecondWrite(f, func() error { trip.trip(); return nil })
+		}},
+		{"SaveSnapshot, in the write", snapshot, func(_ *testing.T, f *hookFile, trip *tripOnce) {
+			onSecondWrite(f, func() error { trip.trip(); return nil })
+		}},
+		{"SaveState, in the rollback", batch, func(t *testing.T, f *hookFile, trip *tripOnce) {
+			onSecondWrite(f, func() error { return errAbnormalFault })
+			trip.onLog(t, msgRepreallocate)
+		}},
+		{"SaveState, in the stop after a failed sync", batch, func(t *testing.T, f *hookFile, trip *tripOnce) {
+			f.sync = func() error { return errAbnormalFault }
+			trip.onLog(t, msgStoreStopped)
+		}},
+		{"SaveSnapshot, in the stop after a failed sync", snapshot, func(t *testing.T, f *hookFile, trip *tripOnce) {
+			f.sync = func() error { return errAbnormalFault }
+			trip.onLog(t, msgStoreStopped)
+		}},
+	} {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(tc.name+"/"+exit.String(), func(t *testing.T) {
+				ctx := context.Background()
+				trip := &tripOnce{exit: exit}
+				barrier := newTestBarrier(t)
+				db := openReplacedDB(t, t.TempDir(), WithBarrier(barrier))
+				defer func() { _ = db.Close() }()
+				shard := db.getShard(1)
+				shard.mu.Lock()
+				err := shard.ensureActiveSegment()
+				shard.mu.Unlock()
+				if err != nil {
+					t.Fatalf("ensureActiveSegment: %v", err)
+				}
+				assertEpochFloor(t, db, 0)
+				tc.arm(t, hookSegment(db, 1), trip)
+
+				runWriteAbnormal(t, db, abnormalWrite{name: tc.name, run: tc.run}, trip)
+				if !db.poisoned.Load() {
+					t.Error("the store still takes writes")
+				}
+				assertEpochFloor(t, db, 1)
+
+				if _, err := barrier.Rotate(ctx); err != nil {
+					t.Fatalf("barrier.Rotate: %v", err)
+				}
+				if _, err := barrier.Rotate(ctx); err != nil {
+					t.Fatalf("barrier.Rotate: %v", err)
+				}
+				if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 0 {
+					t.Errorf("PurgeEpochsBefore(2) = %d, %v with the shard open; want 0, nil", n, err)
+				}
+				runAbnormal(t, "Close", func() { _ = db.Close() })
+				if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 1 {
+					t.Errorf("PurgeEpochsBefore(2) = %d, %v once closed; want 1, nil", n, err)
+				}
+			})
+		}
+	}
+}
