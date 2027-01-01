@@ -2063,8 +2063,8 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 			"replica_id", req.replicaID,
 			"error", recErr,
 		)
-	} else if gcErr := gcSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID, recorded,
-		node.GCSparedSnapshotDirs()...); gcErr != nil {
+	} else if gcErr := gcUnheldSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID, recorded,
+		node.IsSnapshotDirPinned, node.GCSparedSnapshotDirs()...); gcErr != nil {
 		slog.Warn("snapshot GC failed",
 			"shard_id", req.shardID,
 			"replica_id", req.replicaID,
@@ -2519,11 +2519,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	if snapshotDir == "" {
 		return 0, nil // no snapshot to recover
 	}
-	defer func() {
-		node.LockSnapshotDir()
-		node.UnpinSnapshotDir(snapshotDir)
-		node.UnlockSnapshotDir()
-	}()
+	defer node.UnpinSnapshotDir(snapshotDir)
 
 	// Evaluate both apply-frontier bounds BEFORE the snapshotter is touched.
 	// Running RecoverFromSnapshot first and checking afterwards leaves the
@@ -5299,14 +5295,30 @@ func GCSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 	return gcSnapshotDirs(baseDir, shardID, replicaID, recorded, spare...)
 }
 
-// gcSnapshotDirs removes old snapshot directories, keeping only the
+// GCUnheldSnapshotDirs is GCSnapshotDirs for a loaded node. pinned is asked
+// right before each removal (Node.IsSnapshotDirPinned): a snapshot send pins
+// its directory without waiting for the clean-up, so spare can be out of date
+// by then.
+func GCUnheldSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string,
+	pinned func(dir string) bool, spare ...string) error {
+	return gcUnheldSnapshotDirs(baseDir, shardID, replicaID, recorded, pinned, spare...)
+}
+
+// gcSnapshotDirs is gcUnheldSnapshotDirs with no node to ask.
+func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, spare ...string) error {
+	return gcUnheldSnapshotDirs(baseDir, shardID, replicaID, recorded,
+		func(string) bool { return false }, spare...)
+}
+
+// gcUnheldSnapshotDirs removes old snapshot directories, keeping only the
 // most recent maxSnapshotsRetained. Returns nil if no cleanup is needed.
 //
 // A directory that cannot be removed does not stop the cleanup: the others are
 // still removed and the base directory is still flushed. The returned error
 // joins the error of every failed removal, each naming its directory, and that
 // of the flush.
-func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, spare ...string) error {
+func gcUnheldSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string,
+	pinned func(dir string) bool, spare ...string) error {
 	dirs, err := listSnapshotDirs(baseDir, shardID, replicaID)
 	if err != nil {
 		return err
@@ -5333,12 +5345,13 @@ func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 			)
 			continue
 		}
-		// Likewise a directory a recovery is reading (Node.PinSnapshotDir):
-		// it chose the recorded snapshot of its moment, and a newer record
-		// landing since does not make that artifact safe to delete under it.
+		// Likewise a directory a recovery is reading or a send is about to open
+		// (Node.PinSnapshotDir): it chose the recorded snapshot of its moment,
+		// and a newer record landing since does not make that artifact safe to
+		// delete under it. A send can have pinned it since spare was read.
 		// And one a receive has published but raft has not yet adopted
 		// (Node.ClaimSnapshotDir): it is unrecorded only until the verdict.
-		if slices.Contains(spare, filepath.Clean(d.path)) {
+		if slices.Contains(spare, filepath.Clean(d.path)) || pinned(d.path) {
 			continue
 		}
 		if err := os.RemoveAll(d.path); err != nil {
