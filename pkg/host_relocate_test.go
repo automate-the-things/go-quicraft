@@ -699,13 +699,14 @@ func TestRelocate_KilledAtEveryDestinationSync(t *testing.T) {
 }
 
 // TestRelocate_SyncsDirectoriesOfLinks: a new path that passes symbolic links
-// is durable only when every directory that holds a link and every directory
-// above a link's target is. Each of them is synced before the record: with
-// each sync failed in turn the call is refused and no record changes.
+// is durable only when every directory that holds a link, every directory
+// between the new root and the first link and every directory above a link's
+// target is. Each of them is synced before the record: with each sync failed in
+// turn the call is refused and no record changes.
 func TestRelocate_SyncsDirectoriesOfLinks(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		old, new string // DataDirs below the test's directory
+		old, new string // DataDirs below the test's directory; new "" is DataDir ""
 		// links are made in order after the copy; a target that does not
 		// exist yet takes what lies at the link's place.
 		links [][2]string // name, target
@@ -728,16 +729,34 @@ func TestRelocate_SyncsDirectoriesOfLinks(t *testing.T) {
 			links: [][2]string{{"l", "disk/of/l"}},
 			want:  []string{"disk/of/l", "disk/of", "disk", "."},
 		},
+		{
+			// The directories between the new root and the link hold the
+			// entries on the way to it.
+			name: "LinkedReplicaDir", old: "a", new: "x/b",
+			links: [][2]string{{"x/b/shard-1/shard-1/replica-1", "far/replica"}},
+			want:  []string{"x/b/shard-1/shard-1", "x/b/shard-1", "x/b", "x", "far", "."},
+		},
+		{
+			name: "LinkedReplicaDirUnderNodeHostDir", old: "a", new: "",
+			links: [][2]string{{"node/snapshots/shard-1/shard-1/replica-1", "far/replica"}},
+			want:  []string{"node/snapshots/shard-1/shard-1", "node/snapshots/shard-1", "node/snapshots", "node", "far", "."},
+		},
 	} {
 		for _, snapshot := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/snapshot=%t", tc.name, snapshot), func(t *testing.T) {
 				root, d := newRelocateDirs(t)
-				old, dataDir := filepath.Join(root, tc.old), filepath.Join(root, tc.new)
+				old, dataDir := filepath.Join(root, tc.old), ""
+				newTree := filepath.Join(d.node, "snapshots")
+				if tc.new != "" {
+					dataDir = filepath.Join(root, tc.new)
+					newTree = dataDir
+				}
 				seedRelocateReplica(t, d, old, snapshot)
-				if err := os.MkdirAll(filepath.Join(old, "shard-1"), 0o750); err != nil {
+				if err := os.MkdirAll(engine.ReplicaSnapshotDir(
+					shardSnapshotBaseDir(d.node, old, relocateShard), relocateShard, relocateReplica), 0o750); err != nil {
 					t.Fatal(err)
 				}
-				copyTree(t, old, dataDir)
+				copyTree(t, old, newTree)
 				for _, l := range tc.links {
 					name, target := filepath.Join(root, l[0]), filepath.Join(root, l[1])
 					for _, dir := range []string{filepath.Dir(name), filepath.Dir(target)} {
