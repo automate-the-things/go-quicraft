@@ -183,7 +183,10 @@ func Try(
 	cmd []byte,
 	timeout time.Duration,
 ) (quicraft.RequestResult, error) {
-	return TryWith(resolve, shardID, cmd, timeout, IsNotLeaderRejection)
+	return driveProposal(resolve, shardID, timeout,
+		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
+			return Once(h, shardID, cmd, budget)
+		})
 }
 
 // TryWith is Try's general form: it re-resolves the target before every
@@ -295,6 +298,17 @@ func driveRead[T any](
 	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
 ) (T, error) {
 	return drive(resolve, shardID, timeout, readRefusal, attempt)
+}
+
+// driveProposal is drive with the retry set of Try, proposalRefusal. It is
+// apart from Try so that the unit tests can script the attempt.
+func driveProposal[T any](
+	resolve Resolver,
+	shardID uint64,
+	timeout time.Duration,
+	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
+) (T, error) {
+	return drive(resolve, shardID, timeout, proposalRefusal, attempt)
 }
 
 // Once submits cmd to h and waits for the entry to commit, returning the first
@@ -479,6 +493,11 @@ func readIndexOnce(
 func IsNotLeaderRejection(err error) bool {
 	_, ok := quicraft.NotLeader(err)
 	return ok
+}
+
+// proposalRefusal is the Retryable of Try and ToLeader.
+func proposalRefusal(err error) bool {
+	return IsNotLeaderRejection(err)
 }
 
 // readRefusal is the Retryable of the re-resolving read loops, TryRead and
