@@ -286,8 +286,8 @@ func (f fieldBlindStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRoo
 // key of another strategy whose Strategy field was changed to none, and whose
 // algorithm was removed, loads and opens nothing: the strategy refuses it, and
 // where one does not look at the field, the StateMAC does. The earlier form has
-// no record; one with a record is refused at load, because its last entry does
-// not name the missing algorithm.
+// no record; a blob with one is refused at load, because the strategy none has
+// no record.
 func TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed(t *testing.T) {
 	blob, s, ct := sealedUnder(t, AlgAES256GCM, []byte("data"))
 	recorded := cloneSealedRootKey(blob)
