@@ -248,6 +248,19 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 	denseShort := append([]byte{}, dense[:len(dense)-8]...)
 	binary.BigEndian.PutUint32(denseShort[4:8], binary.BigEndian.Uint32(dense[4:8])-8)
 	f.Add(uint8(1), denseShort)
+	// Two chunks whose data is most of the per-peer budget: the second frame
+	// is read into the buffer of the first, and the data of each is copied.
+	// One copy more, or a buffer for each frame, lands past allocBound.
+	large := seedSnapshotChunks(hdr)
+	for i := range large {
+		large[i].Data = bytes.Repeat([]byte{0x5A}, 200<<10)
+		large[i].ChunkSize = uint64(len(large[i].Data))
+	}
+	largeFrames, err := encodeSnapshotChunkFrames(f, large)
+	if err != nil {
+		f.Fatalf("large data seed: %v", err)
+	}
+	f.Add(uint8(len(large)), largeFrames)
 
 	f.Fuzz(func(t *testing.T, chunkCount uint8, data []byte) {
 		handler := newTestHandler()
@@ -257,37 +270,39 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 		h.ChunkCount = uint64(chunkCount % 8)
 		stopC := make(chan struct{})
 
-		// admitted is at least the sum of the frame lengths receiveChunks
-		// reserves against the budget, computed by walking a copy of the
-		// stream (fuzzAdmittedFrameBytes). A frame buffer is allocated only
-		// after reserveChunkMemory admits its length (snapshot_recv.go), so
-		// a buffer allocated before that check, or for a frame the budget
-		// refuses, lands past allocBound.
-		admitted, meta := fuzzAdmittedFrameBytes(sr, &h, data)
-		// k is 1: SnapshotChunk.UnmarshalFromWindow aliases Data into the
-		// frame buffer (pkg/proto getBytes returns a sub-slice) rather than
-		// copying it, so Data costs nothing beyond its frame buffer. The rest
-		// of a decoded frame, meta, is not aliased: Membership maps and
-		// copied strings are built from it, and proto.MaxDecodeMemoryFactor
-		// is the decoder's stated bound on that expansion per wire byte, so
-		// meta is charged at that factor. A frame that fails to decode is
-		// charged its whole length as meta: the decoder may have built the
-		// maps before the failing field. allocSlack covers the chunk
-		// slice, the timer, errors and log records, and stays below every
-		// rejected seed frame's length.
-		const k, allocSlack = 1, 64 << 10
-		allocBound := uint64(k*admitted + proto.MaxDecodeMemoryFactor*meta + allocSlack)
+		// What the receiver allocates for a frame it admits (chunkFile.read):
+		//
+		//   - the buffer, which is as long as the longest frame so far. A
+		//     longer frame gets a new one of its own length; any other is
+		//     read into the one that is there;
+		//   - a copy of the data of the chunk, because the next frame
+		//     overwrites the buffer;
+		//   - what the decoder builds from the rest of the chunk, its path,
+		//     its membership and its file record. proto.MaxDecodeMemoryFactor
+		//     is the decoder's stated bound on that for each encoded byte. It
+		//     holds the copy of the metadata of the file record too.
+		//
+		// fuzzFrameAllocations adds these up over a copy of the stream. A
+		// buffer exists only after the budget admitted the length of its frame,
+		// so one that is allocated before that check, or for a frame the budget
+		// refuses, lands past allocBound. allocSlack covers what does not grow
+		// with a frame, the chunk slice, the timer, digests, errors and log
+		// records, and stays below the length of every seed frame that the
+		// budget refuses.
+		const allocSlack = 64 << 10
+		buffers, copied, meta := fuzzFrameAllocations(sr, &h, data)
+		allocBound := uint64(buffers + copied + proto.MaxDecodeMemoryFactor*meta + allocSlack)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		sr.receiveChunks(&testChunkReader{data: data}, &h, fuzzSnapshotPeer, PeerAuth{}, stopC)
 		runtime.ReadMemStats(&after)
 		if delta := after.TotalAlloc - before.TotalAlloc; delta > allocBound {
-			if admitted == 0 {
+			if buffers == 0 {
 				t.Fatalf("receiveChunks allocated %d bytes from a %d byte stream refused before any frame buffer was admitted, bound %d",
 					delta, len(data), allocBound)
 			}
-			t.Fatalf("receiveChunks allocated %d bytes from a %d byte stream with %d frame bytes admitted, bound %d",
-				delta, len(data), admitted, allocBound)
+			t.Fatalf("receiveChunks allocated %d bytes from a %d byte stream, bound %d: %d of buffers, %d of copied data, %d encoded bytes decoded",
+				delta, len(data), allocBound, buffers, copied, meta)
 		}
 
 		if got := sr.memoryBudget.Load(); got != fuzzSnapshotMemory {
@@ -328,58 +343,73 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 	})
 }
 
-// fuzzAdmittedFrameBytes returns the sum of the frame lengths receiveChunks
-// reserves against its memory budget for data, walking a copy of the stream
-// with the receiver's own header, budget, decode and validation steps. A
-// frame the budget refuses is refused before its buffer exists, so it is not
-// counted; a frame that is admitted and then fails to read, decode or
-// validate is counted and ends the walk. The walk does not apply the receiver's
-// refusal of a compressed frame, so for a stream with one the sum is an upper
-// bound.
+// Every frame the fuzz receiver admits goes through the buffer of its transfer:
+// the per-peer budget is no larger than the longest frame that does. This does
+// not compile when a larger budget lets a frame keep an allocation of its own,
+// which fuzzFrameAllocations does not count.
+const _ = uint(snapshotFrameBufferBytes - fuzzSnapshotMemory/2)
+
+// allocatedFor is what the runtime allocates for a slice of n bytes, n rounded
+// up to its size class: append gives the whole of it as capacity.
+func allocatedFor(n int) int {
+	return cap(append([]byte(nil), make([]byte, n)...))
+}
+
+// fuzzFrameAllocations returns what receiveChunks allocates for the frames it
+// admits from data, by walking a copy of the stream with the receiver's own
+// header, budget, decode and validation steps:
 //
-// meta is, for each admitted frame that decodes, its length minus
-// len(chunk.Data): the bytes the decoder expands rather than aliases. A
-// frame admitted and then failing to decode is charged its whole length as
-// meta, since UnmarshalFromWindow may build the Membership maps before a
-// later field fails. A frame admitted and then failing to read adds to
-// admitted only.
-func fuzzAdmittedFrameBytes(sr *snapshotReceiver, h *SnapshotHeader, data []byte) (admitted, meta int) {
+//   - buffers, the memory frames are read into: each frame longer than all
+//     before it, also when its body is cut short;
+//   - copied, the data of each chunk that decodes, copied out of the buffer;
+//   - meta, the encoded bytes the decoder builds other memory from: for a frame
+//     that decodes, those of the chunk without its data, and not what follows
+//     the chunk in the frame, which the decoder ignores. For one that does not
+//     decode it is the whole frame, since the decoder may have built the
+//     membership before a later field failed.
+//
+// A frame the budget refuses is refused before its buffer exists and ends the
+// walk uncounted. As in the receiver, a frame is charged whole until it is
+// decoded, and then only for what the transfer keeps of it. The allowance for
+// records and buffers is not applied: it holds every chunk a fuzzed header can
+// declare.
+func fuzzFrameAllocations(sr *snapshotReceiver, h *SnapshotHeader, data []byte) (buffers, copied, meta int) {
 	r := bytes.NewReader(data)
+	var file chunkFile
 	var charged int64
+	var longest uint32
 	for i := uint64(0); i < h.ChunkCount; i++ {
-		length, _, err := readFrameHeaderWindow(r, sr.wire)
-		if err != nil {
+		length, flags, err := readFrameHeaderWindow(r, sr.wire)
+		if err != nil || flags&FlagCompressed != 0 {
 			break
 		}
 		if length == 0 {
 			continue
 		}
-		charge := int64(length) + snapshotChunkStructBytes
-		if charged+charge > sr.maxPerPeerMemory || charged+charge > fuzzSnapshotMemory {
+		// The per-peer budget is the smaller one, and this the only transfer.
+		if charged+int64(length)+snapshotChunkStructBytes > sr.maxPerPeerMemory {
 			break
 		}
-		charged += charge
-		admitted += int(length)
-		if r.Len() < int(length) {
+		if length > longest {
+			longest = length
+			buffers += allocatedFor(int(length))
+		}
+		chunk, kept, trailer, err := file.read(r, length, sr.wire.Proto)
+		if err != nil {
+			var cutShort *chunkReadError
+			if !errors.As(err, &cutShort) {
+				meta += int(length)
+			}
 			break
 		}
-		body := make([]byte, length)
-		_, _ = r.Read(body)
-		var chunk proto.SnapshotChunk
-		if _, err := chunk.UnmarshalFromWindow(body, sr.wire.Proto); err != nil {
-			// The decoder may have built the Membership maps before a
-			// later field failed, so the whole frame is charged as meta.
-			meta += int(length)
-			break
-		}
-		// The frame decoded: everything in it but Data (membership,
-		// header fields, filepath) is what the decoder may expand.
-		meta += int(length) - len(chunk.Data)
+		copied += allocatedFor(len(chunk.Data))
+		meta += int(length) - len(trailer) - len(chunk.Data)
 		if err := sr.validateChunk(&chunk, h); err != nil {
 			break
 		}
+		charged += kept
 	}
-	return admitted, meta
+	return buffers, copied, meta
 }
 
 // FuzzSnapshotChunkRoundTrip builds a chunk from fuzzed fields, frames it with
