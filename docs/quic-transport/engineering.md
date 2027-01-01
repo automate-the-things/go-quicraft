@@ -1261,8 +1261,9 @@ ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
 **Transfer liveness:** three bounds end a transfer that does not move on. Each
 chunk frame must arrive within 30 s (`config.SnapshotChunkReadTimeout`). After
-the first minute a transfer must have moved at least 4 KB/s on average
-(`minSnapshotReceiveBytesPerSec`). And the whole transfer has a limit
+the first minute a transfer must have moved at least 4 KB/s on average over the
+last minute (`minSnapshotReceiveBytesPerSec`, `snapshotProgressWindow`): a fast
+start does not make up for a standstill later. And the whole transfer has a limit
 (`transferLimit`), the longer of two: what the declared work takes at
 `MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour
 (`transferBudget`), and 16 s for each declared chunk, which can pass the hour.
