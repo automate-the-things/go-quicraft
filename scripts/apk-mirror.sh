@@ -9,7 +9,8 @@
 # (never COPYs it) and the repositories file is restored however apk ends, so
 # no layer keeps the mirror; a secret, unlike a build argument, is in no
 # history entry either. apk still checks the signed APKINDEX and every
-# package's hash. apk-index-sum.sh v2 reads the indexes through it too.
+# package's hash. apk-index-sum.sh does not use the mirror: it always reads the
+# indexes from the public repositories.
 #
 #   usage (in a Dockerfile RUN): apk-mirror <apk arguments...>
 #

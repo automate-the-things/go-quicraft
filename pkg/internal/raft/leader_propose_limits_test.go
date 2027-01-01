@@ -38,6 +38,7 @@ func limitsLeader(t *testing.T, maxProposal, maxEntry uint64, ct config.Compress
 		t.Fatalf("newRaft: %v", err)
 	}
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	if r.state != leader {
 		t.Fatalf("replica 1 is %v, want leader", r.state)
 	}

@@ -105,8 +105,8 @@ func TestNewHost_ShardBarriersWithPlaintextLogDBRefused(t *testing.T) {
 }
 
 // TestNewHost_ShardBarriersWithEncryptedLogDBAccepted is the positive half of
-// The same construction with the WAL actually encrypted must be accepted,
-// so the guard above discriminates on the at-rest property and not merely on
+// the refusal above: the same construction with the WAL actually encrypted must
+// be accepted, so the guard above discriminates on the at-rest property and not merely on
 // the presence of a caller-supplied LogDB.
 func TestNewHost_ShardBarriersWithEncryptedLogDBAccepted(t *testing.T) {
 	cfg := testHostConfig(t)

@@ -498,7 +498,8 @@ func findMaxOps(suites map[string]*BenchmarkSuite, scenarios []string) float64 {
 	return maxOps
 }
 
-// orderedSystemKeys returns system keys in preferred display order.
+// orderedSystemKeys returns the known system keys in preferred display order,
+// then any others in no particular order.
 func orderedSystemKeys(suites map[string]*BenchmarkSuite) []string {
 	preferred := []string{"quicraft", "etcd", "dragonboat", "openraft"}
 	var result []string

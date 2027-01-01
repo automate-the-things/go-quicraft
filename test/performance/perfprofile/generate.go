@@ -160,8 +160,9 @@ func (p *Profile) Generate(now time.Time) (*GenerateResult, error) {
 	return result, nil
 }
 
-// writeCharts regenerates every SVG for the profile: one per system, one
-// combined comparison, and one per pair.
+// writeCharts writes the profile's SVGs: one per system that has results, one
+// combined comparison when more than one has, and one per system paired with the
+// baseline. It does not remove the charts of a system that no longer has results.
 func (p *Profile) writeCharts(suites map[string]*perfresult.BenchmarkSuite) error {
 	if err := os.MkdirAll(p.ChartsDir(), 0755); err != nil {
 		return err

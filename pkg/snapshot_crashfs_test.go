@@ -737,7 +737,7 @@ func (i crashFileInfo) ModTime() time.Time { return time.Time{} }
 func (i crashFileInfo) IsDir() bool        { return i.dir }
 func (i crashFileInfo) Sys() any           { return nil }
 
-// itoa avoids pulling strconv into this file's import set for one call.
+// itoa avoids pulling strconv into this file's import set.
 func itoa(n int) string {
 	if n == 0 {
 		return "0"
@@ -762,12 +762,12 @@ var (
 // itself.
 //
 // Rename tombstones every child at its old path and installs it at the new one.
-// Crash resurrected any tombstone whose entry was durable, unconditionally, so
-// when the destination's entry became durable under a DIFFERENT parent — the
-// old parent's tombstones are not cleared by an fsync of the new parent — the
-// same file came back under BOTH names. rename(2) cannot produce that tree, and
-// a durability test written against this double would have been asserting
-// against a state the production filesystem never reaches.
+// If Crash resurrected every tombstone whose entry was durable, then when the
+// destination's entry became durable under a DIFFERENT parent — the old
+// parent's tombstones are not cleared by an fsync of the new parent — the same
+// file would come back under BOTH names. rename(2) cannot produce that tree, and
+// a durability test written against this double would be asserting against a
+// state the production filesystem never reaches.
 //
 // Both directions are pinned: a rename the crash COVERS moves, and one it does
 // not reverts.

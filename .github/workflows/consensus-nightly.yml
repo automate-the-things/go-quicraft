@@ -273,13 +273,13 @@ jobs:
   fuzz:
     name: Mutation fuzzing of the consensus packages
     runs-on: ubuntu-latest
-    # Ten targets (4 raft, 4 session, 2 engine) at FUZZ_TIME each make the
-    # 60 minutes of docs/plans/1466.md; 30 more for checkout, setup and a
-    # build per target. A new target needs a new FUZZ_TIME:
+    # Eleven targets (5 raft, 4 session, 2 engine) at FUZZ_TIME each make the
+    # 60 minutes of docs/plans/1466.md, rounded up to whole seconds per
+    # target; 30 more for checkout, setup and a build per target. A new target needs a new FUZZ_TIME:
     # TestConsensusNightly_Lengths counts them.
     timeout-minutes: 90
     env:
-      FUZZ_TIME: "360s"
+      FUZZ_TIME: "328s"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

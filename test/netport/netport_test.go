@@ -37,10 +37,10 @@ func plainListen(addr string) (net.Listener, error) {
 	return lc.Listen(context.Background(), "tcp", addr)
 }
 
-// plainListenPacket binds a UDP socket with no socket options of its own,
-// which is how the QUIC transport binds its listener on every platform
-// (pkg/internal/transport/sockopt_unix.go, sockopt_windows.go), so a test can
-// stand in for a live host holding a port.
+// plainListenPacket binds a UDP socket with no socket options of its own. The
+// QUIC transport sets at most the buffer sizes on its listener and no
+// address-reuse option (pkg/internal/transport/sockopt_unix.go,
+// sockopt_windows.go), so a test can stand in for a live host holding a port.
 func plainListenPacket(addr string) (net.PacketConn, error) {
 	var lc net.ListenConfig
 	return lc.ListenPacket(context.Background(), "udp", addr)
@@ -75,7 +75,7 @@ func rewindTo(port int) {
 
 // kernelEphemeralRange reports the range the kernel assigns from for bind(:0)
 // and for the local port of an outbound connection, falling back to the Linux
-// defaults where the sysctl is unreadable.
+// defaults where the sysctl cannot be read or parsed.
 func kernelEphemeralRange(t *testing.T) (lo, hi int) {
 	t.Helper()
 	data, err := os.ReadFile(ephemeralRangeFile)
@@ -135,7 +135,7 @@ func TestReserveUDPAvoidsTheKernelEphemeralRange(t *testing.T) {
 	t.Logf("checked %d reservations against ephemeral range %d-%d", reservations, lo, hi)
 }
 
-// TestReserveUDPNeverRepeatsAPort binds the concurrent case: a cluster asks for several addresses at once and must not be handed one twice.
+// TestReserveUDPNeverRepeatsAPort covers the concurrent case: a cluster asks for several addresses at once and must not be handed one twice.
 func TestReserveUDPNeverRepeatsAPort(t *testing.T) {
 	const (
 		goroutines   = 8
@@ -314,8 +314,8 @@ func TestReserveTCPAndUDPShareOneWindow(t *testing.T) {
 // built for — five ports reserved up front, then five servers started, the last
 // binding long after the first was handed out — and it comes over from
 // test/performance/benchutil, which uses this window rather than its own.
-// A skip test proves the probe REFUSES a held port; only this proves it does
-// not also refuse, or hand out, a port that cannot be bound.
+// A skip test proves the probe REFUSES a held port; this proves that the ports
+// it does hand out can be bound.
 func TestReserveTCPAddressesAreBindable(t *testing.T) {
 	const nodes = 5
 
@@ -449,13 +449,13 @@ func TestParsePortRange(t *testing.T) {
 	}
 }
 
-// TestStartOffsetStaysInTheWindow checks the PID seed lands in range for every
-// PID the kernel can produce, including the multiplication overflowing.
+// TestStartOffsetStaysInTheWindow checks the PID seed lands in range for small
+// and large PIDs, including, on a 64-bit int, the multiplication overflowing.
 func TestStartOffsetStaysInTheWindow(t *testing.T) {
 	const span = 4536
 	// The largest PID is math.MaxInt rather than a 62-bit literal so the
-	// table compiles on a 32-bit int; the overflow case is still exercised
-	// because the product with the scramble constant exceeds 32 bits.
+	// table compiles on a 32-bit int; there the product with the scramble
+	// constant exceeds 32 bits but not the uint64 it is computed in.
 	for _, pid := range []int{0, 1, 2, 999, 4194304, 1 << 22, 1<<31 - 1, math.MaxInt} {
 		off := startOffset(pid, span)
 		if off < 0 || off >= span {
@@ -467,7 +467,7 @@ func TestStartOffsetStaysInTheWindow(t *testing.T) {
 	}
 }
 
-// TestErrorsCarryTheirContext checks the typed errors say enough to act on.
+// TestErrorsCarryTheirContext checks that no typed error has an empty message.
 func TestErrorsCarryTheirContext(t *testing.T) {
 	for _, err := range []error{
 		&WindowExhaustedError{Lo: 61000, Hi: 65535},
@@ -635,10 +635,10 @@ func TestSaturatedWindowFailsRatherThanReissuingAnInFlightPort(t *testing.T) {
 		"then refused with: %v", free, span, err)
 }
 
-// TestFreeWindowSpreadsReservationsAcrossItsSpan pins the cursor's own
-// contribution, which the saturated case deliberately holds still: over a
-// window with room, successive reservations march across the whole span rather
-// than circling a handful of ports at one end.
+// TestFreeWindowSpreadsReservationsAcrossItsSpan covers a window with room:
+// as many successive reservations as it has ports cover the whole span rather
+// than circling a handful of ports at one end. The scan cursor and the taken
+// set each give that on their own, so this does not tell them apart.
 func TestFreeWindowSpreadsReservationsAcrossItsSpan(t *testing.T) {
 	const (
 		lo   = 61300

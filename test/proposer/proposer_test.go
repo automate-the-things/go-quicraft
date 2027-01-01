@@ -25,7 +25,7 @@ import (
 
 // These tests pin the ONE loop every exported form is built on. They script
 // the attempt rather than standing up a cluster, so they run untagged under
-// go test ./... and guard the loop on every CI job; the netfault fixture in
+// go test ./... and guard the loop in the unit suite; the netfault fixture in
 // test/integration/host proves the same rule against a real deposed leader.
 
 // host is a resolvable target the scripted attempts never dereference.

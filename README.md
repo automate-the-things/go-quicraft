@@ -15,8 +15,8 @@ differences:
 - **QUIC instead of TCP.** All inter-node traffic, including snapshot
   streaming, runs over [quic-go](https://github.com/quic-go/quic-go), with
   multiplexed streams and TLS 1.3 built into the protocol. There is no TCP
-  fallback. 0-RTT is not used: the dialer never sends early data, and frames
-  that arrive as early data are refused because they are replayable.
+  fallback. Early data (0-RTT) is not available: no setting enables it, and
+  every reconnect is a full handshake.
 - **Identity-bound membership.** Each member is authorized by its node
   identity, a hash of its certificate's public key, not by its address.
 - **At-rest encryption.** WAL entries and snapshots are sealed by a barrier
@@ -310,24 +310,24 @@ what each setting gives up.
 ## Encryption at rest
 
 Pass `quicraft.WithBarrier(barrier)` to `NewHost` and the WAL and snapshots are
-encrypted with an AEAD: AES-256-GCM by default, or ChaCha20-Poly1305 on a
-CPU without hardware AES. `BarrierConfig.Algorithm` also takes AES-128-GCM,
-AES-192-GCM and XChaCha20-Poly1305; a `-tags fips` build compiles in only the
-AES-GCM family. The barrier holds a random
+encrypted with an AEAD: AES-256-GCM by default, on every machine.
+`BarrierConfig.Algorithm` also takes AES-128-GCM, AES-192-GCM,
+ChaCha20-Poly1305 and XChaCha20-Poly1305; a `-tags fips` build compiles in only
+the AES-GCM family. The barrier holds a random
 root key, derives a data key per epoch, and supports rotation and purging of
 old epochs. The root key is sealed by a `SealingStrategy`. This module ships
 the passphrase strategy (`seal.NewSoftwareStrategy`, Argon2id, or PBKDF2 under
 FIPS) and `StrategyNone`. Hardware and cloud KMS strategies plug into the same
 interface from outside this module.
 
-Two settings matter in every real deployment:
+One setting matters in every real deployment:
 
 - Set `BarrierConfig.StatePersister`. The barrier stores nothing itself.
   Without a persister it cannot rotate (`ErrNoStatePersister`), and after a
   restart it can decrypt but refuses to encrypt.
-- Pin `BarrierConfig.Algorithm` for any data that may move between machines.
-  The automatic choice depends on the local CPU, and the algorithm is part of
-  the key derivation.
+
+`BarrierConfig.Algorithm` can stay unset: existing data keeps the algorithm its
+sealed root key records, also on another machine.
 
 [docs/seal-barrier/user.md](docs/seal-barrier/user.md) has complete
 initialize, unseal, rotate and purge examples. FIPS 140-3 builds are covered in
@@ -360,7 +360,9 @@ most recent full run is the
 [`bench-01` profile](test/performance/profiles/bench-01/), a dual-socket
 Xeon Gold 6258R server, which measured QuicRaft 0.17.0 with every engine on one
 common configuration (same timing, keys, warmup, durability and TLS; Dragonboat
-on its Tan LogDB). The current version, 1.0.0-rc.2, has not
+on its Tan LogDB), except that the etcd warmup and the OpenRaft
+heartbeat of that run do not follow the current fairness rules.
+The current version, 1.0.0-rc.2, has not
 been measured. Treat the results as one machine's numbers, and read the
 [fairness rules](test/performance/README.md#fairness),
 which list where an engine could not match the common configuration, before

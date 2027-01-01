@@ -546,9 +546,11 @@ func (p *snapshotPool) abandonRequest(req snapshotRequest) {
 // node stopped (the caller was refused the node's write lease), declined as
 // stale, rejected before the state machine restore began, or failed — and
 // lowers the recovering gate. It reports whether the recovery was abandoned,
-// in which case no callback may report it, and whether it was rejected, in
-// which case it is reported as OnSnapshotRejected rather than completed.
-func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bool) (abandoned, rejected bool) {
+// in which case no callback may report it, whether it was rejected, in which
+// case it is reported as OnSnapshotRejected rather than completed, and whether
+// it waits for a sealed barrier, in which case it is neither: the same
+// recovery runs again after the unseal and is reported then.
+func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bool) (abandoned, rejected, waiting bool) {
 	var (
 		stale    *SnapshotRecoveryStaleError
 		rejectBy *recoveryRejectedError
@@ -599,6 +601,7 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 			"snapshot_index", stale.SnapshotIndex,
 			"last_applied", stale.LastApplied,
 		)
+		req.node.redrive.endSealedWait()
 	case errors.As(err, &rejectBy):
 		// NOT a shard failure: the recovery stopped before the state
 		// machine's RecoverFromSnapshot was invoked (LogDB read, artifact
@@ -611,6 +614,13 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 		// fails it. Entries above the snapshot stay held until a
 		// recovery succeeds (Node.snapshotAdoptionPending), so the untouched
 		// state machine is never applied onto with a hole beneath it.
+		// A refusal by a sealed barrier is not an attempt: it is re-driven
+		// the same way, uncounted, until the barrier is unsealed or the
+		// artifact is found lost or changed.
+		if p.settleSealedRecovery(req, rejectBy.err) {
+			waiting = true
+			break
+		}
 		if p.settleRejectedRecovery(req, rejectBy.err) {
 			slog.Error("snapshot recovery rejected before the state machine "+
 				"restore began, and no attempts remain; failing the shard",
@@ -669,7 +679,7 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 	if p.workSignal != nil {
 		p.workSignal.Notify(req.shardID)
 	}
-	return abandoned, rejected
+	return abandoned, rejected, waiting
 }
 
 // rejectBeforeRestore classifies err, returned by a recovery step before the
@@ -933,9 +943,9 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	}
 	abandoned := !leased
 	progress.abandoned = abandoned
-	rejected := false
+	rejected, waiting := false, false
 	if !req.save {
-		abandoned, rejected = p.settleRecovery(req, err, !leased)
+		abandoned, rejected, waiting = p.settleRecovery(req, err, !leased)
 		progress.abandoned = abandoned
 	} else if err != nil && !abandoned {
 		// A failed save does NOT fail the shard: the state machine was only
@@ -968,7 +978,7 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// released, so no later snapshot of this shard can be admitted, run and
 	// reported ahead of it: listeners see this shard's snapshots, and the
 	// compactions they made possible, in the order they happened.
-	if p.callback != nil && !abandoned && !rejected {
+	if p.callback != nil && !abandoned && !rejected && !waiting {
 		p.reportCompleted(req, index, compaction, err)
 	}
 	// Record a byte-triggered save's backoff before its slots are released,
@@ -2522,6 +2532,14 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		return 0, err
 	}
 
+	// A recovery already waiting for the unseal does not hash the whole file on
+	// every poll. It compares the record and the files with what it verified,
+	// and makes every check below when they differ, when the last verification
+	// is too long ago, and once the barrier is unsealed.
+	if verified := p.sealedWaitContinues(req, snapshotDir, logdbSnap); verified != nil {
+		return 0, sealedBarrierRefusal(req, verified, ErrSnapshotEncryptedBarrierUnavailable)
+	}
+
 	// When the snapshot was encrypted at rest (non-zero epoch) and a barrier
 	// is available, decrypt it to an anonymous (already unlinked) scratch file
 	// in the replica's own snapshot directory and recover from that handle,
@@ -2550,6 +2568,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	// ErrSnapshotArtifactMissing FIRST, before its snapshot.meta is consulted:
 	// a directory lost whole has no record either, and the missing artifact is
 	// the actionable fact (see the open below).
+	artifact := describeSealedArtifact(snapshotDir, logdbSnap)
 	if _, statErr := os.Stat(dataPath); os.IsNotExist(statErr) {
 		return 0, &SnapshotError{
 			ShardID:   req.shardID,
@@ -2566,6 +2585,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 			Err:       verifyErr,
 		}
 	}
+	artifact.verifiedAt = time.Now()
 
 	// Sweep stale scratch files, then retry the reclaim of import staging
 	// directories — both left by a crash — before this recovery writes its own.
@@ -2596,27 +2616,9 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	SweepStaleDecryptTmp(snapshotDir)
 	SweepStaleImportStageDirs(node.SnapshotDir(), req.shardID, req.replicaID)
 
-	// An encrypted artifact with no usable barrier fails CLOSED, matching
-	// Host.StartShard on the identical predicate. Falling through would hand
-	// the raw ciphertext to RecoverFromSnapshot; the leader must re-send
-	// instead. Reachable whenever the barrier is sealed or torn down between
-	// the snapshot receive and the (asynchronous, retried) recovery.
-	barrier, barrierErr := p.barrierForShard(req.shardID)
+	barrier, barrierErr := p.recoveryBarrier(req, artifact)
 	if barrierErr != nil {
-		return 0, &SnapshotError{
-			ShardID:   req.shardID,
-			ReplicaID: req.replicaID,
-			Save:      false,
-			Err:       barrierErr,
-		}
-	}
-	if logdbSnap.Epoch > 0 && (barrier == nil || barrier.IsSealed()) {
-		return 0, &SnapshotError{
-			ShardID:   req.shardID,
-			ReplicaID: req.replicaID,
-			Save:      false,
-			Err:       ErrSnapshotEncryptedBarrierUnavailable,
-		}
+		return 0, barrierErr
 	}
 	// The plaintext is read back through the open handle: an encrypted
 	// artifact is decrypted into an anonymous scratch file, unlinked before
@@ -2628,6 +2630,13 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		scratch, decryptErr := p.decryptSnapshotToAnonymousScratch(
 			node.ReplicaSnapshotDir(), dataPath, req.shardID, req.replicaID, artifactIndex, logdbSnap.Epoch, barrier)
 		if decryptErr != nil {
+			// A barrier sealed under the decryption refuses it as well. The
+			// error decides, not the barrier's state by now: an unseal since
+			// does not turn the refusal into a fault, and a seal since does
+			// not turn a fault into a refusal.
+			if isSealedRefusal(decryptErr) {
+				return 0, sealedBarrierRefusal(req, artifact, decryptErr)
+			}
 			return 0, &SnapshotError{
 				ShardID:   req.shardID,
 				ReplicaID: req.replicaID,
@@ -4307,6 +4316,10 @@ func (p *snapshotPool) keptSuffixByBytes(req snapshotRequest, low, high, budget 
 		// Cut short: the batch holds more than the budget still free, so the
 		// first entry that does not fit is in it.
 		for i := high; i > lo; i-- {
+			if kept >= budget {
+				// No entry fits any more: do not copy one only to drop it.
+				return n, true
+			}
 			one, _, err := p.logdb.IterateEntries(buf[:0], 0, req.shardID, req.replicaID, i-1, i, 0)
 			if err != nil || len(one) != 1 {
 				return 0, false
@@ -4973,18 +4986,20 @@ func writeSnapshotExport(srcDataPath, exportPath string, metaBytes []byte) error
 // pair is published over it.
 const exportBackupPattern = ".snapshot-export-prev-*"
 
-// exportRename and exportSyncDir are the rename and the directory fsync the
-// export's publication performs. They are variables solely so tests can fail
-// a chosen step and observe which directories are fsynced: a rename refused
-// between the two halves of a pair, or a directory entry lost to a power
-// failure, cannot be produced on demand against a real filesystem — and
-// unprivileged tricks that refuse a rename do not refuse it for root, which is
-// how the suite runs in a CI container.
+// exportRename, exportSyncDir and exportReadDir are the rename, the directory
+// fsync and the directory listing the export's publication and its sweep
+// perform. They are variables solely so tests can fail a chosen step and
+// observe which directories are fsynced: a rename refused between the two
+// halves of a pair, a directory entry lost to a power failure, or a listing
+// refused once the previous pair is removed, cannot be produced on demand
+// against a real filesystem — and unprivileged tricks that refuse a rename do
+// not refuse it for root, which is how the suite runs in a CI container.
 //
 // Production code must never assign to them.
 var (
 	exportRename  = os.Rename
 	exportSyncDir = fsutil.SyncDir
+	exportReadDir = os.ReadDir
 )
 
 // publishSnapshotExport renames the staged dataTmp and metaTmp onto
@@ -5068,7 +5083,7 @@ func sweepExportOrphans(exportPath string, removed bool) {
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
 	// could miss this directory's leftovers and remove a sibling's.
-	entries, err := os.ReadDir(exportPath)
+	entries, err := exportReadDir(exportPath)
 	if err != nil {
 		slog.Warn("snapshot export: failed to list the export directory for a crashed export's leftovers",
 			"path", exportPath,

@@ -121,7 +121,8 @@ const (
 	ScenarioKVQUICDeleteConc8 = "kv_quic_delete_conc8"
 )
 
-// CoreScenarios lists the scenario keys that every system should implement.
+// CoreScenarios lists the single-node election, propose and commit latency
+// scenario keys. Not every system runs all of them: see requiredScenarios.
 var CoreScenarios = []string{
 	ScenarioElectionWAL,
 	ScenarioElectionMemory,
@@ -348,8 +349,8 @@ func ReadSuiteFromOutput(output []byte) (*BenchmarkSuite, error) {
 }
 
 // raftRows returns every cluster layout of the given scenario kinds that a
-// harness measures on both single-node log stores and on the 3- and 5-node WAL
-// clusters.
+// harness measures on the single-node WAL log store, on the in-memory one when
+// memory is true, and on the 3- and 5-node WAL clusters.
 func raftRows(memory bool, kinds ...[4]string) []string {
 	var rows []string
 	for _, k := range kinds {

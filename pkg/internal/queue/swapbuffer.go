@@ -24,8 +24,9 @@ import "sync"
 // and the consumer calls Swap to collect all accumulated items.
 //
 // After the first Swap, the previously returned slice's backing array is
-// recycled as the new write buffer (cleared via [:0]), eliminating
-// steady-state allocations. The caller MUST NOT retain the returned
+// recycled as the new write buffer (truncated via [:0]; its old items stay
+// referenced until overwritten), eliminating steady-state allocations.
+// The caller MUST NOT retain the returned
 // slice beyond the next Swap call.
 type SwapBuffer[T any] struct {
 	mu       sync.Mutex
@@ -66,7 +67,7 @@ func (sb *SwapBuffer[T]) Add(item T) bool {
 // returning the accumulated items. If no items have been added, returns nil.
 //
 // The returned slice is valid until the next Swap call. After the first
-// cycle, Swap reuses the previous read buffer's backing array (cleared
+// cycle, Swap reuses the previous read buffer's backing array (truncated
 // via [:0]) instead of allocating, achieving zero allocations in steady
 // state.
 func (sb *SwapBuffer[T]) Swap() []T {

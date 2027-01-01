@@ -186,9 +186,10 @@ func TestRegisterSessionClientIDReservedSessionExpiredIsRefused(t *testing.T) {
 }
 
 // TestRegisterSessionClientIDReregisterAfterClose checks (b): after
-// CloseSession the client ID registers again, and an entry rebuilt from the
-// earlier session with its old series ID is answered as expired and is not
-// applied a second time.
+// CloseSession, and before the client ID is registered again, an entry
+// rebuilt from the earlier session with its old series ID is answered as
+// expired and is not applied a second time; then the client ID registers
+// again.
 func TestRegisterSessionClientIDReregisterAfterClose(t *testing.T) {
 	const clientID = uint64(0x939B0001)
 	h, csm := startRegisterSessionShard(t, testShardConfig(1, 1))

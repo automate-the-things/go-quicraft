@@ -163,7 +163,7 @@ func TestTypedErrorContracts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestSnapshotAbortErrors_SentinelIdentity pins the errors.Is contract for the
-// typed abort errors. Callers (and the receive-side rejection accounting)
+// typed abort errors. Callers
 // distinguish an abort reason by matching the sentinel, not by string: an
 // error whose Is does not report its own sentinel would be silently
 // misclassified, and one that matched a FOREIGN sentinel would send the caller

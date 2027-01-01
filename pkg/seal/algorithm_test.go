@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 	"testing"
+
+	"golang.org/x/sys/cpu"
 )
 
 // unknownAlg is a SymmetricAlgorithm value that is not registered in the
@@ -39,9 +41,9 @@ func randKey(t *testing.T, size int) []byte {
 
 // ----- TestSymmetricAlgorithm_Accessors -------------------------------------
 
-// TestSymmetricAlgorithm_Accessors checks every registry-backed accessor of each
-// registered algorithm. The unregistered side of the same accessors is asserted
-// by TestUnregisteredAlgorithmsAreRefused.
+// TestSymmetricAlgorithm_Accessors checks Valid, KeySize, NonceSize and String of
+// each registered algorithm. The unregistered side of the same accessors is
+// asserted by TestUnregisteredAlgorithmsAreRefused.
 func TestSymmetricAlgorithm_Accessors(t *testing.T) {
 	for _, tc := range knownAlgorithms {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,8 +166,6 @@ func TestUnregisteredAlgorithmsAreRefused(t *testing.T) {
 	}
 }
 
-// ----- TestHasAESNI ----------------------------------------------------------
-
 // ----- TestSelectOptimalAlgorithm --------------------------------------------
 
 func TestSelectOptimalAlgorithm(t *testing.T) {
@@ -176,13 +176,51 @@ func TestSelectOptimalAlgorithm(t *testing.T) {
 		}
 	})
 
-	t.Run("non-hardware backed returns AES256GCM or ChaCha20Poly1305", func(t *testing.T) {
-		// On CPUs with AES-NI, AES256GCM is preferred; on others, ChaCha20-Poly1305.
+	t.Run("non-hardware backed always selects AES256GCM", func(t *testing.T) {
 		got := SelectOptimalAlgorithm(false)
-		if got != AlgAES256GCM && got != AlgChaCha20Poly1305 {
-			t.Fatalf("SelectOptimalAlgorithm(false) = %s, want AES-256-GCM or ChaCha20-Poly1305", got)
+		if got != AlgAES256GCM {
+			t.Fatalf("SelectOptimalAlgorithm(false) = %s, want AES-256-GCM", got)
 		}
 	})
+}
+
+// TestSelectOptimalAlgorithm_IsAES256GCMOnEveryMachine sets the CPU's AES flags
+// both ways, so it must not run in parallel with other tests.
+func TestSelectOptimalAlgorithm_IsAES256GCMOnEveryMachine(t *testing.T) {
+	x86, arm := cpu.X86.HasAES, cpu.ARM64.HasAES
+	t.Cleanup(func() { cpu.X86.HasAES, cpu.ARM64.HasAES = x86, arm })
+	for _, hasAES := range []bool{false, true} {
+		cpu.X86.HasAES, cpu.ARM64.HasAES = hasAES, hasAES
+		for _, hardware := range []bool{false, true} {
+			if got := SelectOptimalAlgorithm(hardware); got != AlgAES256GCM {
+				t.Errorf("SelectOptimalAlgorithm(%v) with CPU AES %v = %s, want %s", hardware, hasAES, got, AlgAES256GCM)
+			}
+		}
+	}
+}
+
+// TestSymmetricAlgorithmByName checks that every algorithm of the build is
+// found by its exact name, and that any other name is refused.
+func TestSymmetricAlgorithmByName(t *testing.T) {
+	for _, tc := range knownAlgorithms {
+		got, err := SymmetricAlgorithmByName(tc.name)
+		if err != nil || got != tc.alg {
+			t.Errorf("SymmetricAlgorithmByName(%q) = (%s, %v), want (%s, nil)", tc.name, got, err, tc.alg)
+		}
+	}
+	refused := []string{"", "aes-256-gcm", "AES-256-GCM ", "AES256GCM", "unknown(0xff)"}
+	for _, alg := range unregisteredAlgorithms {
+		refused = append(refused, alg.String())
+	}
+	if !AlgChaCha20Poly1305.Valid() {
+		refused = append(refused, "ChaCha20-Poly1305", "XChaCha20-Poly1305")
+	}
+	for _, name := range refused {
+		got, err := SymmetricAlgorithmByName(name)
+		if !errors.Is(err, ErrUnsupportedAlgorithm) || got != 0 {
+			t.Errorf("SymmetricAlgorithmByName(%q) = (%s, %v), want ErrUnsupportedAlgorithm", name, got, err)
+		}
+	}
 }
 
 // ----- TestNewAESGCM_InvalidKeyWrapsCipherError ------------------------------
@@ -202,7 +240,7 @@ func TestNewAESGCM_InvalidKeyWrapsCipherError(t *testing.T) {
 	}
 }
 
-// ----- TestAlgorithmRoundtrip ------------------------------------------------
+// ----- TestAlgorithmRoundtrip_TamperingFails ---------------------------------
 
 // TestAlgorithmRoundtrip_TamperingFails verifies, for every registered
 // algorithm, that the authentication tag rejects both a flipped ciphertext

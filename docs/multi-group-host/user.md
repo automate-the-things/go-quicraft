@@ -1,7 +1,7 @@
 # Multi-Group Host — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — deploying, configuring,
-> monitoring and operating a `Host` · Last verified: 2026-11-12
+> monitoring and operating a `Host` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -115,7 +115,9 @@ want discovery (static, multicast, DNS SRV or token), quorum checks and
 bootstrap orchestration, use go-qrdb's cluster formation (`cluster.BootstrapShard`
 or its `qrdbd` daemon), which ends by calling `StartShard` for you.
 
-To do it yourself, for a three-node cluster:
+A shard is founded with **one** node, and the others are added to it, one at a
+time. A shard that runs on one node today and gets more nodes later takes the
+same path. To do it yourself, for a three-node cluster:
 
 1. Create one CA for the cluster. On each node, generate a key and have the CA
    issue a certificate for it whose SAN covers that node's `RaftAddress` host
@@ -124,11 +126,18 @@ To do it yourself, for a three-node cluster:
    ([minimal setup](../seal-barrier/user.md#minimal-correct-setup)). A
    development cluster can pass `WithoutEncryption()` instead.
 3. On each node, call `NewHost` and record what `host.NodeIdentity()` returns.
-4. Give all three identities to every node.
-5. On each node, call `StartShard` with the same `members`, the same
-   `MemberIdentities` and the same shard settings, changing only `ReplicaID`.
-6. Wait for `host.ShardReadReady(shardID)` to report `ready`. Two of the three
-   nodes must be running for a leader to be elected.
+4. On node 1, found the shard: call `StartShard` with a member map that names
+   node 1 alone. Wait for `host.ShardReadReady(shardID)` to report `ready`.
+5. On node 2, start the shard with `join = true` and `IsObserver` set, and with
+   node 1's identity in `MemberIdentities`.
+6. On the leader, add node 2 as an observer, wait until its `Match` has reached
+   the leader's last log index, and promote it
+   ([Promote an observer to a voter](../membership-changes/user.md#promote-an-observer-to-a-voter)).
+7. Do steps 5 and 6 for node 3, whose `MemberIdentities` names nodes 1 and 2.
+
+Found the shard on a host with a transport, so that the shard records node 1's
+identity. The shard survives the loss of no node until node 3 is a voter: with
+one voter it needs that one, and with two it needs both.
 
 On node 1:
 
@@ -148,35 +157,69 @@ if err != nil {
     return err
 }
 
-members := map[uint64]string{
-    1: "node1.example.com:63100",
-    2: "node2.example.com:63100",
-    3: "node3.example.com:63100",
-}
+founder := map[uint64]string{1: "node1.example.com:63100"}
 shardCfg := config.Config{
-    ShardID:   100,
-    ReplicaID: 1, // 2 on node2, 3 on node3
-    MemberIdentities: map[uint64]string{
-        1: node1Identity, // each node's host.NodeIdentity()
-        2: node2Identity,
-        3: node3Identity,
-    },
+    ShardID:          100,
+    ReplicaID:        1,
+    MemberIdentities: map[uint64]string{1: node1Identity}, // host.NodeIdentity()
 }
-if err := host.StartShard(members, false, sm.NewCreateFunc(newStore), shardCfg); err != nil {
+if err := host.StartShard(founder, false, sm.NewCreateFunc(newStore), shardCfg); err != nil {
     return err
 }
 ```
 
-**Give every founder identical input.** The initial membership, identities,
-witness policy and session limits are committed as the shard's first log entry,
-written independently by each founder. Founders that disagree write different
-first entries, and the shard can never reconcile them.
+On node 2, with its own `hostCfg` and the same shard settings:
+
+```go
+shardCfg := config.Config{
+    ShardID:          100,
+    ReplicaID:        2,
+    IsObserver:       true,
+    MemberIdentities: map[uint64]string{1: node1Identity},
+}
+if err := host.StartShard(nil, true, sm.NewCreateFunc(newStore), shardCfg); err != nil {
+    return err
+}
+```
+
+On the leader, the add, and the promotion once node 2 has caught up:
+
+```go
+m, err := host.SyncGetShardMembership(ctx, 100)
+if err != nil {
+    return err
+}
+if err := host.SyncRequestAddObserverWithIdentity(ctx, 100, 2,
+    "node2.example.com:63100", node2Identity, m.ConfigChangeID,
+    quicraft.WithBoundConfigChangeIndex()); err != nil {
+    return err
+}
+// Wait: ShardInfo(100).Replicas lists replica 2 with a Match at the last index.
+if m, err = host.SyncGetShardMembership(ctx, 100); err != nil {
+    return err
+}
+err = host.SyncRequestAddNodeWithIdentity(ctx, 100, 2,
+    "node2.example.com:63100", node2Identity, m.ConfigChangeID,
+    quicraft.WithBoundConfigChangeIndex())
+```
+
+**Name only the founder in the founding map.** The initial membership,
+identities, witness policy and session limits are committed as the shard's first
+log entry, which the founder writes. The other nodes learn them from the log.
+Planned (#1463): a first
+start whose founding map names more than one voter is refused with
+`*MultipleFoundersError`, and the call that adds a voter does the observer step, the wait and the promotion
+itself.
 
 `DeploymentID` keeps clusters from talking to each other by accident. It is not a
 security boundary; give each cluster its own CA for that.
 
-On restart, call `StartShard` the same way, with the same `Config.DataDir`. Membership comes from the shard's own
-log, not from the map you pass.
+**On a restart,** use the same `Config.DataDir`. Membership comes from the shard's
+own log, not from the map you pass. Once the shard has a second member, start it
+with `join = true` on every node, node 1 included, and name the other members in
+`MemberIdentities`. A node whose directory was emptied then founds nothing. A
+shard that has one member only restarts with `join = false` and its own entry in
+the map.
 
 ## Change membership
 
@@ -198,7 +241,8 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, shardID, 4,
 ```
 
 Pass 0 instead of `ConfigChangeID` to skip the check. One change is in flight
-per shard at a time.
+per shard at a time. A second one, or one made before the leader has committed an
+entry of its own term, gets `ErrRejected`: retry it.
 
 | Task | Call |
 |---|---|
@@ -224,10 +268,9 @@ Each `Sync*` call has an async `Request*` form returning a `*RequestState`.
    snapshot keeps reporting true, so do not wait on it alone: check the replica's
    `Match` in `ShardInfo` on the leader.
 
-Start witnesses and observers this way too. Never list them in the `members` map
-of a bootstrap: that map is the voting set. Only the witness's or observer's own
-`StartShard` refuses it (`*NonVotingRoleInMembersError`). The other founders
-cannot tell, and commit the replica as a voter, which raises the quorum.
+Start witnesses and observers this way too. The `members` map of a founding start
+names the founder alone: that map is the voting set, and a witness or an observer
+that is listed in it is refused (`*NonVotingRoleInMembersError`).
 An observer you later promote becomes a voter in
 place; nothing needs restarting, and restarting it with `IsObserver` still set is
 harmless.
@@ -241,7 +284,7 @@ again.
 1. Remove it from the shard and wait for the change to commit.
 2. Stop it on its host with `host.StopShard(shardID)`, then call
    `host.RemoveData(shardID, replicaID)`. A running shard is refused with
-   `*ShardNotStoppedError`, one still unloading with `ErrShardNotReady`: retry.
+   `*ShardNotStoppedError`, one still starting or unloading with `ErrShardNotReady`: retry.
 3. If the shard uses an on-disk `sm.DiskStateMachine`, delete the state machine's
    own files. `RemoveData` does not: it removes the replica's log, snapshots and
    metadata. Every replica ID of the shard on this host gets the same directory in
@@ -252,17 +295,55 @@ again.
 (`*ReplicaRetiredError`) from then on. The removal also tombstones the node's
 identity in the shard, so the same keypair is refused under any replica ID
 (`ErrRemovedMemberIdentity`). To bring the machine back, give it a new replica ID
-and a new key.
+and a new key. For a machine that stays and lost only its storage, see
+[Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost).
 
 ### Replace a replica whose storage is lost
 
 When a replica's storage is lost or damaged, or must be emptied, do not start
-the replica again under its old replica ID. Remove it from the shard as above,
-then add it back as a new replica, with a new replica ID and a new key, on empty
-storage ([Join a new replica](#join-a-new-replica)); it catches up from the
-leader. When the shard has lost its majority, follow the
+the replica again under its old replica ID. Bring it back as a new replica, with
+a new replica ID, on empty storage. On another host it has that host's key:
+
+1. Add the new replica as an observer
+   ([Join a new replica](#join-a-new-replica)), wait until it has caught up from
+   the leader, and promote it
+   ([learner first, then promote](../membership-changes/user.md#replace-a-replica-learner-first-then-promote)).
+2. Remove the lost replica
+   ([Remove a replica for good](#remove-a-replica-for-good)).
+
+Add before you remove, where the shard has its majority. After the promotion the
+shard counts the lost replica and the new one: a shard of three then has four
+voters and needs three of them, so remove the lost one at once. Remove first only
+when the new replica takes the lost one's address: two members cannot hold one
+address (`ErrDuplicateMemberAddress`).
+
+**On the same host,** the plain removal of step 2 bans the host's key in this
+shard, so the host needs a new key, and with it a new replica in every shard it
+runs. Planned (#1463): a
+replace call, `SyncRequestReplaceNode`, that keeps the key and the address.
+While the shard has its
+majority:
+
+1. On the host, call `RemoveData` for the lost replica ID and delete an on-disk
+   state machine's own files.
+2. Start the shard there under the new replica ID, with `join = true`.
+3. On the leader, make the replace call with the lost ID and the new one. It
+   adds, catches up, promotes and removes. If it returns an error, make the same
+   call again.
+
+Use it only for a machine you still trust. To shut a machine out, remove its
+replica: a plain removal bans the key
+([what each call does](../membership-changes/user.md#replace-a-replica-learner-first-then-promote)).
+
+When the shard has lost its majority, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
-instead.
+instead. A shard of two voters needs both, so the loss of either one is such a
+case. When no voter is healthy, what a lost replica still holds is the source:
+see [Recover a damaged segment](../log-storage/user.md#recover-a-damaged-segment).
+Planned (#1463): a call for the operator, `ExportLostReplica`, makes the export
+from the store of a
+lost replica without starting it, up to the last entry the store proves, and
+records who admitted the loss in `data-loss-admission.json` beside the export.
 
 ## Read and write
 
@@ -300,7 +381,7 @@ operations idempotent. `ProposeWithSession` accepts a `NoOPSession` on no shard
 (`ErrInvalidSession`).
 
 `LeaseRead: true` lets the leader answer linearizable reads without a heartbeat
-round while its lease holds. It needs `CheckQuorum` (on by default) and clocks
+round while its lease holds. It needs `CheckQuorum` (always on) and clocks
 whose rates differ by no more than `MaxClockDrift` (default 1%). Configure `ElectionRTT`, `RTTMillisecond` and
 `LeaseRead` alike on every replica for lease reads to be fast: a follower that
 promises a shorter vote window backs no lease, which is still safe, and reads
@@ -322,7 +403,7 @@ decisions most deployments need to make:
 | `MaxInMemLogSize` | 0 (off) | per-shard limit in bytes, counted the same way; reaching it refuses proposals with `*BusyError`. A limit below 32 MiB (two frames) is logged once at start. See [Log memory limits](#log-memory-limits) |
 | `MaxWALDiskSize` | 0 (off) | in bytes, the used space allowed on the whole filesystem that holds the WAL; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
 | `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: at 0 a rotation purges no old key, and only a saved snapshot does ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
-| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
+| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` turns off this trigger only: `SnapshotLogBytes` (default half of `MaxInMemLogSize` when set) and `MaxTotalInMemLogSize` still trigger snapshots; manual only needs `SnapshotLogBytes = config.NoLimit` as well. Must exceed `CompactionOverhead` |
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
 | `NoSyncWAL` | false | tests only: `NewHost` refuses it outside a `go test` binary with `config.ErrNoSyncWALOutsideTest` |
@@ -452,7 +533,11 @@ host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
   barrier is unsealed. The shard then carries on by itself; `OnShardFailed`
   does not fire and nothing needs a restart. Only the sealed refusal is held:
   a write that also hits a disk fault (a failed fsync, a poisoned log, a
-  rollback that did not complete) still fails the shard.
+  rollback that did not complete) still fails the shard. A snapshot recovery
+  that needs the sealed key waits the same way and runs after the unseal, with
+  one log line and no `OnSnapshotRejected`. A recovery refused for any other
+  reason, also while the barrier is sealed, is reported and still fails the
+  shard at the fifth attempt.
 - **Planned seal.** To seal a running shard with no log, apply or snapshot work
   in flight, call `host.PauseShard(ctx, shardID)`, seal the barrier once it
   returns, unseal it, then call `host.ResumeShard(ctx, shardID)`. If other shards
@@ -495,7 +580,8 @@ per bucket plus two, so per-shard labels multiply quickly:
 | default (`PerShardMetrics: false`) | 2 | about 20,000 |
 | `PerShardMetrics: true` | 116 | about 1,160,000 |
 
-Each distinct proposal drop reason a shard reports adds one more. A million
+Each distinct `reason` a drop or security counter records for a shard adds one
+more, at most 25. A million
 series from one host can destabilize a shared Prometheus for every
 tenant on it. Turn per-shard labels on for small deployments or while chasing one
 shard's latency:
@@ -591,7 +677,8 @@ leaderless shard, watch for the `not-ready` [health](#health) status.
 A freshly elected leader cannot serve linearizable reads until it has committed
 an entry of its own term, and `ReadIndex` returns `ErrReadIndexNotReady` until
 then. Wait for `OnLeaderReady` instead of retrying: it fires on every replica
-except a witness (the leader, followers and observers), once that commit is
+except a witness (the leader, followers and observers) or one whose configured
+witness role disagrees with the membership, once that commit is
 known there, and from
 then on reads issued on that replica are not refused for that reason. The next
 `OnLeaderUpdated` ends it — including the same leader re-elected at a higher
@@ -893,7 +980,7 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | `ErrDropped` from `Propose` | the shard's proposal queue is full; back off and retry |
 | `ErrDiskFull` | usage of the WAL's filesystem reached 90% of `MaxWALDiskSize` (the WAL itself refuses writes at 95%); free space or raise the limit |
 | `ErrShardFailed` | the state machine returned an error or panicked, or a log write failed (disk fault, or the 95% disk limit); read the cause in `OnShardFailed`. The shard is offline until restarted or recovered from a snapshot |
-| `Close` does not return | a state machine `Update` is blocked |
+| `Close` does not return | a state machine `Update` or `Close` is blocked, or the reader given to `ImportSnapshot` is blocked in `Read` |
 | `ShardHealth` JSON fails to decode | an unknown value is rejected, not read as `healthy` |
 
 ## FIPS builds

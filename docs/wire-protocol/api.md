@@ -1,6 +1,6 @@
 # Wire Protocol — API
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -123,7 +123,10 @@ func IsFreeOrder(m *Message) bool
 message may be sent **before** the state it promises is durable. It is
 `IsFreeOrderMessage` on the type, plus a `ReadIndexResp` with `Reject` set. The
 engine sends free-order messages from the step worker and holds the rest for the
-commit worker. `IsFreeOrderMessage` looks at the type alone.
+commit worker, with three exceptions the raft package adds: a `Replicate` waits
+until the leader's term and vote are durable, and neither a leader's log-memory
+refusal (a `RateLimit`) nor a `HeartbeatResp` with nothing left to persist
+waits. `IsFreeOrderMessage` looks at the type alone.
 
 `ExampleMessageTypeName` in
 [`pkg/proto/example_test.go`](../../pkg/proto/example_test.go) prints a known
@@ -133,7 +136,8 @@ name, `Unknown(9999)`, and `IsFreeOrderMessage` for `Replicate` (true) and
 ### Constants: the protocol's bounds
 
 ```go
-const WireVersion uint64 = 1
+const WireVersion         uint64 = 1
+const PreviousWireVersion uint64 = WireVersion
 
 const MaxEntrySize            uint32 = 8 * 1024 * 1024
 const MaxBatchSize            uint64 = 64 * 1024 * 1024
@@ -155,8 +159,8 @@ const MaxLogIndex             uint64 = math.MaxUint64 - 1024
 codec accepts any `uint64`, and the values are refused where they are admitted.
 `raft.step` refuses a wire term with raft's internal `ErrTermCeilingExceeded`,
 which does not wrap `ErrTermOutOfRange`. `Snapshot.CheckBounds` on every
-snapshot admission path (chunk validation, LogDB `SaveSnapshot` and `SaveState`,
-`handleSnapshot`), a leader's proposals that would pass `MaxLogIndex`, and a
+snapshot admission path (chunk validation, snapshot import, LogDB
+`SaveSnapshot` and `SaveState`, `handleSnapshot`), a leader's proposals that would pass `MaxLogIndex`, and a
 follower's check of a replicated batch (last index, and each entry's term
 between 1 and the message term) use `ErrTermOutOfRange` /
 `ErrLogIndexOutOfRange`. Persisted
@@ -252,7 +256,8 @@ the window that refused it. Full table in
   while both stamp the same version.
 - **Bump `WireVersion` in every release that changes the layout of any type
   reachable from `MessageBatch` or `SnapshotChunk`, including the embedded
-  persisted ones,** and set `PreviousWireVersion` to the value it replaced. It
+  persisted ones, or the set of message, entry or config-change types,** and
+  set `PreviousWireVersion` to the value it replaced. It
   is a supremum, not a transport-only counter.
 - **Bump the persisted version when a persisted layout changes.** The new build
   decodes both the old and the new layout.

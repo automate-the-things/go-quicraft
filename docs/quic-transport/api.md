@@ -25,18 +25,20 @@ package. There is deliberately no `Transport` interface, no exported transport
 type, and no way to substitute an implementation; see
 [`architecture.md`](architecture.md).
 
-What an embedder controls is configuration and two host options:
+What an embedder controls is configuration and three host options:
 
 ```go
 func WithoutTransport() HostOption
 func WithPeerVerifier(v PeerVerifier) HostOption
+func WithPeerAuthenticator(a PeerAuthenticator) HostOption
 ```
 
 `WithoutTransport` disables the transport entirely: the QUIC transport is not
 constructed, and mTLS validation is skipped because there is nothing to
 validate. This is "no transport", not "QUIC without TLS". Use it for
-single-node embedded deployments and tests. `WithPeerVerifier` installs a check
-of each peer that runs after the mTLS handshake.
+single-node embedded deployments and tests. `WithPeerVerifier` and
+`WithPeerAuthenticator` each install a check of every peer that runs after the
+mTLS handshake; a host takes one of them.
 
 ## Configuration surface
 
@@ -60,12 +62,12 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `MessageReceiveBudgetFrames` | `int` | 4 | maximum-size frames the derived `MaxMessageReceiveMemory` default admits at once; ignored when `MaxMessageReceiveMemory` is set |
 | `MaxSnapshotReceiveRate` | `int64` | 256 MB/s | inbound bandwidth of each snapshot transfer, not of the host; the host-wide ceiling is this times `MaxConcurrentSnapshotReceives`. A non-zero value below 64 KB/s is rejected. The wait per chunk is at most 5 s, so with 2 MB chunks a rate below about 410 KB/s is exceeded. |
 | `MaxConcurrentSnapshotReceives` | `int` | 4 | concurrent inbound snapshot transfers |
-| `MaxSnapshotReceiveMemory` | `int64` | 1 GB | in-flight snapshot chunk memory |
+| `MaxSnapshotReceiveMemory` | `int64` | 1 GB | in-flight snapshot chunk memory; a transfer is held in memory, and one peer gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than about twice your largest snapshot; a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) is refused |
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default. A negative value skips go-quicraft's own `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB, so these settings are useful only to ask for more. |
-| `Enable0RTT` | `bool` | false | No effect: early data needs a resumed TLS session and members resume none. Still accepted, and still requires `MTLSConfig`; the receive path still refuses message frames and snapshots that arrive over 0-RTT. |
 | `DisableCompression` | `bool` | false | turn off Snappy for message frames (benchmarking) |
+| `AdmissionCheck` | `AdmissionCheck` | nil | asked for every new inbound connection before its TLS handshake; an error refuses it. See [Admission check](#admission-check) |
 | `TransportDisabled` | `bool` | false | set by `WithoutTransport()`; skips mTLS validation and does not build the transport |
 
 ### `MTLSConfig`
@@ -122,11 +124,11 @@ handshake signature per side. Replacing a CA is the [CA rollover runbook](ca-rol
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `CRLPaths` | `[]string` | none | PEM CRL files, hot-reloaded on SHA-256 content change |
+| `CRLPaths` | `[]string` | none | PEM CRL files, read and verified again at every `CheckInterval`; the SHA-256 content hash only decides whether `CRL reloaded` is logged |
 | `OCSPResponderURL` | `string` | none | OCSP responder |
 | `OCSPCacheSeconds` | `int` | 300 | response cache TTL; the cache holds 4096 entries |
 | `OCSPTimeoutSeconds` | `int` | 5 | per-query HTTP timeout |
-| `CheckInterval` | `time.Duration` | 60s | CRL reload poll |
+| `CheckInterval` | `time.Duration` | 60s | interval at which every CRL file is re-read and re-verified |
 | `Mode` | `string` | `"any"` | `"crl"`, `"ocsp"`, `"both"`, `"any"`; any other value is rejected |
 | `AllowSoftFail` | `bool` | false | Unknown status fails closed by default. Setting this admits peers whose status cannot be determined. |
 | `OnCertRevoked` | `func(serial string)` | nil | called with the lowercase hex serial when a handshake finds a revoked certificate |
@@ -188,11 +190,77 @@ does not stop the host. `ErrNoCRLForIssuer` reads `revocation: no loaded CRL is
 signed by the certificate's issuer; revocation status unknown`; `ErrCRLStale`
 reads `revocation: no fresh CRL loaded; revocation status unknown`.
 
+### Admission check
+
+`TransportConfig.AdmissionCheck` sets the host's one admission check. It
+decides which addresses may start a TLS handshake with this host.
+
+```go
+type AdmissionCheck interface {
+	AdmitConnection(remote net.Addr) error
+}
+```
+
+The transport asks it for every new inbound connection, before any TLS work. A
+nil error lets the handshake start. An error refuses the connection: the dialer
+gets the QUIC error `CONNECTION_REFUSED`, and the error's text is neither sent
+nor logged. A check that panics or calls `runtime.Goexit` refuses the
+connection too, and the transport logs at most one such line every 10 seconds.
+Connections this host dials are not asked about. Without a check, every address
+gets a handshake.
+
+- **It is a filter, not authentication.** `remote` is the source address of a
+  UDP packet, which the transport does not validate first and a sender can
+  forge. Every admitted connection still passes mTLS, identity binding and the
+  connection limits.
+- **`remote` is a `*net.UDPAddr`.** A member dials from the UDP socket it
+  listens on, so without address translation in between it is that member's
+  listen address.
+- **It must return fast and do no I/O.** The transport makes one call at a time
+  and accepts no other new connection until it returns. Packets of new
+  connections wait in a bounded queue and are dropped when it is full.
+  Established connections do not wait, but closing the host does.
+- **It can be asked more than once for one attempt.** A refusal is not
+  remembered, so each further packet that would start the connection is asked
+  about again. The first call can come before `NewHost` has returned. A value
+  shared by several hosts must be safe for concurrent use.
+- **Use a pointer or another comparable type**, so that `TransportConfig`
+  values can still be compared with `==`.
+
+It has no effect on a host without a transport. See
+[the usage guide](user.md#task-refuse-connections-before-the-handshake).
+
 ### Peer verification
 
-`quicraft.WithPeerVerifier(v quicraft.PeerVerifier) quicraft.HostOption` sets
-the host's one peer-verification hook. It is set once, when the host is built,
-and is never changed while it runs.
+The exchange has two versions, and a host runs the one its hook belongs to:
+
+| Option | Hook | What each end sends |
+|---|---|---|
+| `WithPeerVerifier(v)` | `PeerVerifier` | one proof over a TLS exporter value |
+| `WithPeerAuthenticator(a)` | `PeerAuthenticator` | one request, and one authenticator that answers the peer's request |
+
+A host takes one hook. It is set once, when the host is built, and is never
+changed while it runs. Without a hook nothing is sent or expected.
+
+Both ends of a connection must run the same version. A host with a hook and a
+host without one refuse each other in both directions, and so do a host with a
+`PeerVerifier` and a host with a `PeerAuthenticator`: the accepting end reports
+`PeerVerificationUnknownVersion` and the dialing end
+`PeerVerificationRefusedByPeer`. See
+[the usage guide](user.md#task-verify-every-peer-with-a-hook).
+
+`NewHost` refuses these before it touches the disk:
+
+| Refused | Error |
+|---|---|
+| a nil hook, or a nil pointer in the interface | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrNilPeerAuthenticator` |
+| both hooks | `quicraft.ErrPeerHookConflict` |
+| a hook on a host without a transport (`WithoutTransport` or `TransportConfig.TransportDisabled`) | `quicraft.ErrPeerVerifierWithoutTransport`, `quicraft.ErrPeerAuthenticatorWithoutTransport` |
+
+`ReloadMTLS` leaves live connections and what they proved alone; a connection
+made after it runs the exchange again.
+
+#### `PeerVerifier`
 
 ```go
 type PeerVerifier interface {
@@ -218,16 +286,60 @@ peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
 and versioned; see [Peer verification](engineering.md#peer-verification) and
 [Frame flags](engineering.md#frame-flags).
 
-Without the option nothing is sent or expected. A host with a hook and a host
-without one refuse each other in both directions; see
-[the usage guide](user.md#task-verify-every-peer-with-a-hook).
+#### `PeerAuthenticator`
 
-`NewHost` refuses `WithPeerVerifier(nil)` with `quicraft.ErrNilPeerVerifier`,
-and the option on a host without a transport (`WithoutTransport` or
-`TransportConfig.TransportDisabled`) with
-`quicraft.ErrPeerVerifierWithoutTransport`, before it touches the disk.
-`ReloadMTLS` leaves live connections and their proofs alone; a connection made
-after it runs the exchange again.
+This version carries what an exported authenticator (RFC 9261) needs: a request
+from each end, and the TLS state from which the hook derives its own exporter
+values.
+
+```go
+type PeerAuthenticator interface {
+	// Begin starts the authentication of one connection.
+	Begin(ctx context.Context, conn PeerConnection) (PeerAuthentication, error)
+}
+
+type PeerAuthentication interface {
+	// Request returns the request this end sends to the peer.
+	Request(ctx context.Context) ([]byte, error)
+	// Authenticate answers the peer's request with this end's authenticator.
+	Authenticate(ctx context.Context, request []byte) ([]byte, error)
+	// Verify checks the authenticator the peer sent for this end's request.
+	Verify(ctx context.Context, authenticator []byte) error
+}
+
+type PeerConnection struct {
+	Dialer bool                // true on the end that dialed, the TLS client
+	TLS    tls.ConnectionState // the completed TLS 1.3 handshake
+}
+```
+
+`PeerConnection.TLS` gives the exporter (`ExportKeyingMaterial`), the cipher
+suite, the peer's verified chain (`VerifiedChains`) and the certificate this
+end presented (`LocalCertificate`). Do not modify what it refers to.
+
+On every connection, in both directions, after the TLS 1.3 handshake and before
+any Raft message is accepted:
+
+1. The dialer calls `Begin` and `Request` and sends its request.
+2. The acceptor, once that request has arrived, calls `Begin` and `Request` and
+   sends its own.
+3. The dialer calls `Authenticate` with the acceptor's request and sends the
+   authenticator.
+4. The acceptor calls `Verify` and, only if it accepts, `Authenticate`, and
+   sends its authenticator.
+5. The dialer calls `Verify`.
+
+A nil error from `Verify` accepts the peer. The calls of one connection never
+overlap; calls for different connections may run concurrently. All of them run
+under the exchange's context: the handshake and both ends' calls share one
+5-second dial timeout, and a call that outlives it refuses the peer.
+
+A request is 1 to `quicraft.MaxPeerRequestSize` (65,535) bytes and an
+authenticator 1 to `quicraft.MaxPeerAuthenticatorSize` (262,144) bytes. The
+transport never reads either, and go-quicraft names no algorithm. So the
+transport cannot tell whether an authenticator belongs to its connection: the
+hook must bind it to the exporter values, the certificate and the role of
+`PeerConnection`, and to the request it answers.
 
 ### Closing one member's connections
 
@@ -238,7 +350,8 @@ code `0xB` (`QUICErrMemberClosed`), and returns how many open connections it
 closed. Connections with every other peer are not touched, and membership is
 not consulted or changed. The call is local to the host it runs on.
 `quicraft.NodeIdentityFromCertificate(leaf)` gives a leaf's identity, so a
-`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`.
+`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`; a
+`PeerAuthenticator` has the leaf in `PeerConnection.TLS.VerifiedChains[0][0]`.
 
 The order is: change what the hook answers for the member first, then call.
 A connection not yet registered when the call sweeps is not closed; its
@@ -263,10 +376,12 @@ snapshot being sent to it is aborted and sent again. See
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound message, refused an inbound frame as a protocol violation, or refused a peer in the peer-verification exchange (both `protocol_violation`, shard and target 0). Frames dropped because the receive memory budget is full are not counted: they show only in sampled WARN lines that end in `receive memory budget exhausted`; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
-| `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event. A loss that a send notices first is followed by a re-dial without this event |
+| `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event, nor does a target without a host such as `":5000"`. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
-| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
+| `quicraft.ErrNilPeerAuthenticator`, `quicraft.ErrPeerAuthenticatorWithoutTransport` | the same for `WithPeerAuthenticator` |
+| `quicraft.ErrPeerHookConflict` | `NewHost` was given `WithPeerVerifier` and `WithPeerAuthenticator` |
+| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
 Host-level errors and the full vocabulary are in
 [`../multi-group-host/api.md`](../multi-group-host/api.md).

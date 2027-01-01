@@ -82,8 +82,8 @@ func TestBuildxBuilderPinnedImage(t *testing.T) {
 }
 
 // TestBuildxBuilderPerJobRemoved checks that each build's builder is named for
-// its job and is removed when the recipe's shell exits, on failure or
-// cancellation as on success.
+// its job and is removed when the recipe's shell exits, on failure, INT or
+// TERM as on success.
 func TestBuildxBuilderPerJobRemoved(t *testing.T) {
 	mk := readRepoFile(t, makefilePath)
 	setup := makeVarDef(t, mk, "BUILDX_SETUP")
@@ -135,7 +135,9 @@ const buildxReapScript = "scripts/ci-buildx-reap.sh"
 // docker-build, which runs both.
 var buildxTargetRe = regexp.MustCompile(`\bdocker-build(-toolchain|-it)?\b`)
 
-// buildxWorkflows are the workflows whose jobs build with BUILDX_SETUP.
+// buildxWorkflows are the workflows whose jobs build on a per-job builder. The
+// release workflows run the same targets on GitHub-hosted runners, where
+// BUILDX_SETUP is empty.
 var buildxWorkflows = []string{"ci.yml", "nightly.yml", "scans.yml"}
 
 type buildxStep struct {

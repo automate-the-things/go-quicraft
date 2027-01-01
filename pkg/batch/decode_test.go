@@ -184,7 +184,7 @@ func TestDecodeBatch_TruncatedSecondPrefix(t *testing.T) {
 func TestDecodeBatch_Garbage(t *testing.T) {
 	t.Parallel()
 
-	// A valid prefix claiming a huge length that exceeds the payload.
+	// A complete prefix whose length is above MaxInt32, which no command has.
 	data := []byte{0xFF, 0xFF, 0xFF, 0xFF}
 	_, err := DecodeBatch(data)
 	if err == nil {

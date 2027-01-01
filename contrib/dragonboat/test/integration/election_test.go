@@ -17,7 +17,9 @@
 package integration_test
 
 import (
+	"fmt"
 	"testing"
+	"time"
 )
 
 // TestIntegration_DB_TermMonotonicity verifies that Raft terms are strictly
@@ -32,29 +34,21 @@ func TestIntegration_DB_TermMonotonicity(t *testing.T) {
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 	t.Logf("initial leader at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
 	waitForReplication(t, cluster, trackers, 1, "warmup", "ok", defaultTimeout)
 
-	// Record the current term from the leader.
-	leaderHost := cluster.hosts[leaderIdx]
-	oldLeaderID, oldTerm, valid, err := leaderHost.GetLeaderID(1)
-	if err != nil {
-		t.Fatalf("GetLeaderID failed: %v", err)
-	}
-	if !valid {
-		t.Fatal("GetLeaderID returned valid=false on elected leader")
-	}
-	if oldLeaderID != uint64(leaderIdx+1) {
-		t.Fatalf("GetLeaderID leaderID = %d, want %d", oldLeaderID, leaderIdx+1)
-	}
+	// Take the old leader and its term from one reading, just before the stop.
+	// The leader found above may have been replaced since: observing a leader
+	// does not pin it. A change between this reading and the stop is harmless,
+	// because any later leader has a higher term than the one read here.
+	oldLeaderIdx, oldTerm := waitForLeaderTerm(t, cluster, 1, leaderElectionTimeout)
 	if oldTerm == 0 {
 		t.Fatal("oldTerm should be > 0 after election")
 	}
-	t.Logf("old leader term = %d", oldTerm)
+	t.Logf("old leader node[%d] term = %d", oldLeaderIdx, oldTerm)
 
 	// Stop the leader to force a new election.
-	oldLeaderIdx := leaderIdx
 	cluster.stopNode(oldLeaderIdx)
 	t.Logf("stopped leader node[%d]", oldLeaderIdx)
 
@@ -80,4 +74,34 @@ func TestIntegration_DB_TermMonotonicity(t *testing.T) {
 		t.Fatalf("term monotonicity violated: newTerm=%d <= oldTerm=%d", newTerm, oldTerm)
 	}
 	t.Logf("term monotonicity verified: oldTerm=%d < newTerm=%d", oldTerm, newTerm)
+}
+
+// waitForLeaderTerm polls until a live node reports itself as the leader of
+// shardID, and returns the index of that node and the term from the same
+// GetLeaderID reading. An error or valid=false is tried again. At the timeout
+// the test fails with the last value seen.
+func waitForLeaderTerm(t *testing.T, cluster *dbTestCluster, shardID uint64, timeout time.Duration) (int, uint64) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	last := "no live node"
+	for {
+		for i, nh := range cluster.hosts {
+			if cluster.stopped[i].Load() {
+				continue
+			}
+			leaderID, term, valid, err := nh.GetLeaderID(shardID)
+			if err == nil && valid && leaderID == uint64(i+1) {
+				return i, term
+			}
+			last = fmt.Sprintf("node[%d]: leaderID=%d term=%d valid=%t err=%v", i, leaderID, term, valid, err)
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("no node reported itself as leader of shard %d within %v; last reading: %s", shardID, timeout, last)
+		case <-ticker.C:
+		}
+	}
 }

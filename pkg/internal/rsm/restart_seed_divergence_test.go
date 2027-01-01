@@ -31,10 +31,11 @@ import (
 // rsm.StateMachine.lastApplied is the LOWER BOUND of Apply's session expiry
 // checkpoint walk. RecoverFromSnapshot restores the session table (it travels
 // in the snapshot stream) but not this counter, so a replica that resumes with
-// it at 0 re-walks every checkpoint below the resume index against the RECOVERED
-// table. That would be harmless if ExpireSessions were idempotent, and it is
-// not: it deletes at most defaultMaxExpirePerCheckpoint (64) sessions per call,
-// so each extra checkpoint drains another 64 sessions the peers still hold.
+// it at 0 would re-walk every checkpoint below the resume index against the
+// RECOVERED table if Apply did not refuse its next batch with ErrApplyGap.
+// The re-walk would be harmless if ExpireSessions were idempotent, and it is not: it
+// deletes at most defaultMaxExpirePerCheckpoint (64) sessions per call, so
+// each extra checkpoint drains up to 64 more sessions the peers still hold.
 //
 // The fixture below is sized to make that visible rather than to be small. The
 // shard registers 500 clients across indices 1..500; the capped expiry leaves a
@@ -50,7 +51,7 @@ const (
 	// seedFixtureClients is the number of clients registered at indices
 	// 1..seedFixtureClients. It has to exceed the expiry cap by enough that
 	// the capped scan leaves a backlog at the cut; at 500 the peer still
-	// holds 244 idle sessions there.
+	// holds 244 sessions there, 143 of them idle past the threshold.
 	seedFixtureClients = 500
 	// seedFixtureCut is the index the restarted replica resumes at.
 	seedFixtureCut = seedFixtureClients
@@ -69,9 +70,9 @@ const (
 // (StateMachine.maxExpirePerCheckpoint returns MaxTotalSessions/8, floored at
 // defaultMaxExpirePerCheckpoint). This fixture depends on the capped scan
 // leaving a BACKLOG of idle-but-live sessions at the cut: that backlog is the
-// state the restart is supposed to re-walk. A capacity large enough to lift
-// the cap above the floor drains the backlog during the registrations and the
-// fixture stops testing anything, which is what the precondition assertion in
+// state the restart is supposed to re-walk. A capacity of 600 or more (a
+// cap of at least 75) expires seedFixtureTouched during the registrations and
+// the fixture stops testing anything, which is what the precondition assertion in
 // the test below catches.
 //
 // 510 is chosen to sit just under 8*defaultMaxExpirePerCheckpoint (512), so
@@ -130,7 +131,7 @@ func seedFixtureTail() []proto.Entry {
 }
 
 // registeredClients reports which of the fixture's clients a replica still
-// holds, so two replicas' session tables can be compared as values.
+// holds, so two replicas' sets of registered clients can be compared.
 func registeredClients(s *StateMachine) []uint64 {
 	var held []uint64
 	for i := uint64(1); i <= seedFixtureClients; i++ {
@@ -264,7 +265,7 @@ func TestRestart_UnseededReplicaIsRefusedNotDiverged(t *testing.T) {
 	}
 }
 
-// requireSameSessions compares two replicas' session tables as values.
+// requireSameSessions compares which of the fixture's clients two replicas hold.
 func requireSameSessions(a, b *StateMachine) error {
 	held, other := registeredClients(a), registeredClients(b)
 	if len(held) != len(other) {

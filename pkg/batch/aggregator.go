@@ -94,12 +94,13 @@ type proposal struct {
 // Config configures the batch aggregator.
 type Config struct {
 	// MaxBatchSize is the maximum number of proposals that can be
-	// accumulated before a flush is triggered.
+	// accumulated before a flush is triggered. The final drain in Close
+	// does not apply it: only MaxBatchBytes bounds those batches.
 	MaxBatchSize int
 
 	// MaxBatchBytes is the maximum ENCODED size of the accumulated batch. A
 	// proposal that would push the batch past it triggers a flush first, so
-	// the batch handed to the proposer never exceeds it and an oversized
+	// a batch of more than one proposal never exceeds it and an oversized
 	// proposal ends up alone in its own batch instead of poisoning the
 	// unrelated commands batched with it. See DefaultMaxBatchBytes.
 	//
@@ -112,13 +113,14 @@ type Config struct {
 	// FlushInterval is the maximum duration between batch flushes.
 	FlushInterval time.Duration
 
-	// QueueSize is the capacity of the proposal channel.
+	// QueueSize is the capacity of the proposal channel. It is also the
+	// maximum number of proposals one shard may have waiting for a result.
 	QueueSize int
 
 	// ProposeTimeout is the CEILING on a single batch's SyncPropose. A batch
 	// is proposed under min(latest live caller deadline, ProposeTimeout): the
-	// aggregator never proposes for longer than this, and never cuts a caller
-	// short of its own deadline. See proposeContext.
+	// aggregator never proposes for longer than this, and within that ceiling
+	// never cuts a caller short of its own deadline. See proposeContext.
 	ProposeTimeout time.Duration
 }
 
@@ -337,7 +339,9 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 //
 // Returns:
 //   - ClosedError if the aggregator has been closed
-//   - QueueFullError if the queue is at capacity
+//   - QueueFullError if the queue is at capacity, if the shard already has
+//     QueueSize proposals waiting for a result, or if all shards together
+//     have QueueSize+MaxBatchSize
 //   - FlushError wrapping context.Canceled or context.DeadlineExceeded if ctx
 //     is done (match with errors.Is)
 //   - FlushError if the batch flush fails
@@ -848,8 +852,8 @@ func (a *Aggregator) proposeContext(proposals []*proposal) (context.Context, con
 	return ctx, cancel, true
 }
 
-// initMetrics creates and registers Prometheus metrics. Uses sync.Once
-// for safe re-registration when running multiple aggregators in tests.
+// initMetrics creates and registers Prometheus metrics, once per Aggregator.
+// Aggregators on the same registry share the collectors already registered.
 func (a *Aggregator) initMetrics() {
 	a.metricsOnce.Do(func() {
 		m := &aggregatorMetrics{

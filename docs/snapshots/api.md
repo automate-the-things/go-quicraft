@@ -1,7 +1,7 @@
 # Snapshots — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-12-23
+> import/export and re-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -29,7 +29,7 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 |---|---|
 | Request | the shard and a `SnapshotOption`; `DefaultSnapshotOption` (the zero value) uses the shard's defaults |
 | Response | a `*RequestState` whose result carries the snapshot index, or the index directly from the sync form. The index is 0, with no error, when nothing was applied since the last recorded snapshot |
-| Errors | on submit: `*SnapshotOptionError` (`ErrInvalidSnapshotOption`), `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed` (the shard's barrier is sealed), `ErrShardNotReady`, `ErrSnapshotInProgress`, `ErrBusy`, `ErrDraining`, `ErrClosed`, and `ErrCanceled` / `ErrTimeout` for a context already done (nothing is started). From the save: `*SnapshotFailedError` (wrapping `*SnapshotSavePanicError` when `SaveSnapshot` panicked), `*SnapshotTooLargeError`, `ErrSnapshotBarrierSealed`, `ErrStopped` (the snapshot pool stopped), `ErrAborted` (transient; retry). The save can also end with `ErrShardPaused`, `ErrShardBarrierUnresolved` or `ErrSnapshotCorrupt`. Both forms return `ErrTimeout` when the context's deadline, or one hour, passes first, and the sync form returns `ErrCanceled`; the save itself keeps running. |
+| Errors | on submit: `*SnapshotOptionError` (`ErrInvalidSnapshotOption`), `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed` (the shard's barrier is sealed), `ErrShardNotReady`, `ErrSnapshotInProgress`, `ErrBusy`, `ErrDraining`, `ErrClosed`, and `ErrCanceled` / `ErrTimeout` for a context already done (nothing is started). From the save: `*SnapshotFailedError` (wrapping `*SnapshotSavePanicError` when `SaveSnapshot` panicked), `*SnapshotTooLargeError`, `ErrSnapshotBarrierSealed`, `ErrStopped` (the snapshot pool stopped), `ErrAborted` (transient, retry; also when `StopShard` stopped the shard before the save completed), `ErrClosed` (the host closed before the save completed). The save can also end with `ErrShardPaused`, `ErrShardBarrierUnresolved` or `ErrSnapshotCorrupt`. Both forms return `ErrTimeout` when the context's deadline, or one hour, passes first, and the sync form returns `ErrCanceled`; the save itself keeps running. |
 | Permission | none; in-process call |
 
 ```go
@@ -109,7 +109,7 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 |---|---|
 | Request | the shard, a reader, and optionally the shard's data directory, a replacement membership, and node identities for the resulting membership |
 | Response | none |
-| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*SnapshotTooLargeError` (more than 4 GiB of data), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of a replica with no bootstrap record is pending: retry `RemoveData` to finish it; a replica with a bootstrap record imports into the tree that record names, which a later `RemoveData` also removes), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*SnapshotTooLargeError` (more than 4 GiB of data), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of a replica with no bootstrap record is pending: retry `RemoveData` to finish it; a replica with a bootstrap record imports into the tree that record names, which a later `RemoveData` also removes), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`. At any point before the snapshot is recorded: `ErrCanceled` / `ErrTimeout`. `ErrClosed` when `Close` ran first or while the import was running: `Close` cancels the import and waits for it, and any other error of that import is joined with `ErrClosed` |
 | Permission | none in this library |
 
 **This rewrites the replica's membership.** It is an offline, deliberate
@@ -193,7 +193,7 @@ delivers, and dropping it lets the next DEK purge orphan the artifact's key.
 
 `ErrSnapshotBarrierSealed`, `ErrSnapshotEncryptedBarrierUnavailable`,
 `ErrSnapshotCorrupt`, `ErrSnapshotInProgress`, `ErrSnapshotNotFound`,
-`ErrInvalidSnapshotOption`, and
+`ErrSnapshotSizeMismatch`, `ErrInvalidSnapshotOption`, and
 the typed errors `*SnapshotFailedError`, `*SnapshotTooLargeError`,
 `*SnapshotSendError`, `*SnapshotReceiveError`, `*SnapshotArtifactError`,
 `*SnapshotOptionError`, `*SnapshotDestinationError`, `*SnapshotCommittedNotDurableError`,
@@ -244,14 +244,14 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 
 | Field | Owner | Default |
 |---|---|---|
-| `SnapshotEntries` | `config.Config` | 100000. Zero selects the default; `config.SnapshotsDisabled` turns the entry-count trigger off. |
+| `SnapshotEntries` | `config.Config` | 100000. Zero selects the default; `config.SnapshotsDisabled` turns the entry-count trigger off; `SnapshotLogBytes` and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only snapshots need `SnapshotsDisabled` plus `SnapshotLogBytes = config.NoLimit`. |
 | `SnapshotLogBytes` | `config.Config` | half of `MaxInMemLogSize` when that is set, otherwise off. A snapshot is requested when the log kept for the shard reaches this size; `config.NoLimit` turns it off. |
 | `CompactionOverhead` | `config.Config` | 5000 |
-| `MaxSnapshotSize` | `config.Config` | 4 GiB |
+| `MaxSnapshotSize` | `config.Config` | 4 GiB. A received snapshot must also fit one sending host's share of `MaxSnapshotReceiveMemory` (512 MiB at the defaults), or it is refused on every attempt. |
 | `SnapshotCompressionType` | `config.Config` | `config.NoCompression` |
 | `MaxSnapshotReceiveRate` | `config.TransportConfig` | 256 MiB/s for each transfer; the total can reach this times `MaxConcurrentSnapshotReceives` |
 | `MaxConcurrentSnapshotReceives` | `config.TransportConfig` | 4 |
-| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together; one sending host may use half of it at the default concurrency, so a snapshot over about 512 MiB is refused |
+| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together. A transfer is held in memory; one sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB). |
 
 ## Versioning and deprecation
 

@@ -18,7 +18,7 @@ const lockWaitNow = 1_000_000
 // lock_wait needs, taken verbatim from the workflow.
 type lockWaitLib struct {
 	die       string // the die() definition
-	budget    string // the JOB_BUDGET= line
+	budget    string // the first JOB_BUDGET= line, without the GitHub reduction
 	fn        string // the lock_wait() { ... } function
 	refresh   string // the refresh caller's NEED expression
 	reviewArg string // the review caller's NEED expression
@@ -27,7 +27,8 @@ type lockWaitLib struct {
 var lockWaitCallerRE = regexp.MustCompile(`wait_s=\$\(lock_wait (\$\(\(.*?\)\))\)`)
 
 // extractLockWaitLib reads code-review.yml and pulls out the lock_wait
-// function, its budget, die() and both callers' reserve expressions. A
+// function, its budget, die() and the reserve expressions of the refresh and
+// review callers (the daily-budget caller's is not read). A
 // missing piece fails the test, so a template change cannot drop coverage.
 func extractLockWaitLib(t *testing.T) lockWaitLib {
 	t.Helper()
@@ -202,7 +203,8 @@ func checkLockWaitCase(t *testing.T, c lockWaitCase, r lockWaitRun) {
 }
 
 // TestCodeReviewLockWait runs code-review.yml's lock_wait under a fixed
-// clock: the wait is the 75-minute budget less the time since job-start
+// clock: the wait is the 75-minute budget (the shorter one the workflow sets
+// on GitHub is not run here) less the time since job-start
 // less the caller's reserve, and no time left, or no readable start, dies.
 func TestCodeReviewLockWait(t *testing.T) {
 	lib := extractLockWaitLib(t)

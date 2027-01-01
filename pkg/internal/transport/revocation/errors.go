@@ -14,7 +14,8 @@
 
 // Package revocation provides certificate revocation checking via CRL files
 // and OCSP responders with hot-reload support. CRL files are periodically
-// reloaded from disk using content-hash change detection, and OCSP responses
+// re-read and re-parsed from disk, a content hash deciding only whether a
+// reload is logged as a change, and OCSP responses
 // are cached with configurable TTL. The checker integrates with the TLS
 // handshake via VerifyConnection, which runs on every handshake (the
 // transport resumes no TLS session, so every connection is a full
@@ -34,7 +35,8 @@ var (
 	// ErrCertificateRevoked is returned when a peer certificate has been revoked.
 	ErrCertificateRevoked = errors.New("revocation: certificate is revoked")
 
-	// ErrOCSPUnavailable is returned when the OCSP responder is unreachable
+	// ErrOCSPUnavailable is returned when no usable OCSP answer could be
+	// obtained (the responder is unreachable, or its response is refused)
 	// and revocation is enforced.
 	ErrOCSPUnavailable = errors.New("revocation: OCSP responder unavailable")
 
@@ -84,7 +86,8 @@ var (
 	// certificate of its issuer, so it never counts as coverage for it.
 	ErrCRLScopeExtension = errors.New("revocation: CRL scope is narrower than its issuer")
 
-	// ErrCRLExpired is returned when a CRL is past its NextUpdate time.
+	// ErrCRLExpired is returned when a CRL is past its NextUpdate time by
+	// more than the clock-skew allowance.
 	// A frozen CRL file would otherwise serve an ever-staler view of
 	// revocations indefinitely; expiry marks the set stale so
 	// enforcement fails closed until a fresh CRL is published.
@@ -114,7 +117,8 @@ var (
 	ErrOCSPResponderUnauthorized = errors.New("revocation: OCSP response signed by a responder not authorized for OCSP signing")
 
 	// ErrNoCRLInFile is returned when a configured CRL file contains no
-	// parseable "X509 CRL" PEM block. Committing an empty revoked set from
+	// "X509 CRL" PEM block; a block that does not parse gives ErrInvalidCRL
+	// instead. Committing an empty revoked set from
 	// such a file would silently un-revoke every listed certificate.
 	ErrNoCRLInFile = errors.New("revocation: CRL file contains no CRL blocks")
 
@@ -202,8 +206,9 @@ func (e *CertificateRevokedError) Is(target error) bool {
 	return target == ErrCertificateRevoked
 }
 
-// OCSPUnavailableError is the typed error for unreachable OCSP responders.
-// It includes the responder URL and the underlying transport error.
+// OCSPUnavailableError is the typed error for a failure to obtain a usable
+// OCSP answer. It includes the responder URL and the underlying error: a
+// transport failure, a refused response, or a missing URL or issuer.
 type OCSPUnavailableError struct {
 	URL string
 	Err error
@@ -266,8 +271,8 @@ func (e *CRLReadError) Unwrap() error {
 
 // CRLSignatureError is the typed error for CRLs whose signature could not
 // be verified against the issuing CA. It includes the file path and the
-// underlying verification error (nil when no issuer certificate was
-// available to verify with).
+// underlying verification error (ErrNoIssuerCertificate when no issuer
+// certificate was available to verify with).
 type CRLSignatureError struct {
 	Path string
 	Err  error
@@ -329,7 +334,8 @@ func (e *CRLScopeExtensionError) Is(target error) bool {
 	return target == ErrCRLScopeExtension || target == ErrInvalidCRL
 }
 
-// CRLExpiredError is the typed error for CRLs past their NextUpdate time.
+// CRLExpiredError is the typed error for CRLs past their NextUpdate time by
+// more than the clock-skew allowance.
 // It includes the file path and the expired NextUpdate timestamp.
 type CRLExpiredError struct {
 	Path       string
@@ -388,8 +394,9 @@ var ErrNoOCSPResponderURL = &ConfigError{Field: "OCSPResponderURL", Message: "no
 var ErrNoIssuerCertificate = &ConfigError{Field: "IssuerCertificate", Message: "no issuer certificate available for the leaf"}
 
 // ErrNoCRLSources is returned by Config.Validate when the selected mode
-// consults CRLs but no CRL file is configured. Under enforcement such
-// a mode fails every handshake; under soft-fail it is a silent no-op.
+// requires CRLs but no CRL file is configured. Without the refusal, ModeCRL
+// would fail every handshake under enforcement and be a silent no-op under
+// soft-fail, and ModeBoth would be decided by OCSP alone.
 var ErrNoCRLSources = &ConfigError{Field: "CRLPaths", Message: "selected mode requires at least one CRL file"}
 
 // ErrInvalidRevocationMode is returned by Config.Validate for an

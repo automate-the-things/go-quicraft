@@ -20,7 +20,7 @@ import (
 )
 
 // TestRoundIsTwiceTheElectionTimeout is the defect this derivation exists to
-// prevent, and the reason the package doc spends a paragraph on the factor.
+// prevent, and the reason Round's doc spends a paragraph on the factor.
 //
 // Raft randomises each replica's election timer over
 // [electionTimeout, 2*electionTimeout), so the upper bound on ONE attempt is
@@ -30,7 +30,7 @@ import (
 // load rather than failing honestly.
 func TestRoundIsTwiceTheElectionTimeout(t *testing.T) {
 	// The configuration the integration suites actually run: ElectionRTT=10,
-	// RTTMillisecond=50. The package doc quotes this case, so a change that
+	// RTTMillisecond=50. Round's doc quotes this case, so a change that
 	// contradicts it is a documentation defect as well as an arithmetic one.
 	const (
 		electionRTT    = 10
@@ -86,8 +86,7 @@ func TestColdStartIsTheLargerBudget(t *testing.T) {
 // rather than a table of constants: change either input and every budget moves
 // with it, proportionally.
 //
-// It is what a per-suite copy could not guarantee. Four copies drifted from one
-// another precisely because each restated the numbers instead of deriving them.
+// It is what a per-suite copy that restates the numbers cannot guarantee.
 func TestBudgetsTrackTheConfiguration(t *testing.T) {
 	base := Round(10, 50)
 	if doubled := Round(20, 50); doubled != 2*base {

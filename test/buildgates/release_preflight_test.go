@@ -44,6 +44,7 @@ func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
 // release before VERSION is written, before any commit or tag. The control
 // case changes nothing and must publish, so a refusal means something.
 func TestReleaseUsesOneCheckedCommit(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -74,6 +75,7 @@ func TestReleaseUsesOneCheckedCommit(t *testing.T) {
 				continue
 			}
 			t.Run(tc.target+"/"+sc.name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
@@ -155,6 +157,7 @@ func TestReleaseAlphaRefuses(t *testing.T) {
 // with REL_UPGRADE_GATE=1 set, it still publishes to the fixture remote and
 // does not ask for the upgrade gate's record of a tested commit.
 func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5"
 	key, pub := newSigningKey(t)
@@ -178,6 +181,7 @@ func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
 // the wrong form, a missing allowed-signers file) or for a dirty tree leaves
 // no record behind, so no later run reads it.
 func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
+	t.Parallel()
 	for _, target := range []struct{ name, version, wrongForm, heading string }{
 		{"release", "v0.9.5", "v0.9.5-rc.2", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
 		{"release-candidate", "v0.9.5-rc.2", "v0.9.5", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
@@ -194,6 +198,7 @@ func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
 			{name: "dirty tree", version: target.version, dirty: true, want: "working tree not clean"},
 		} {
 			t.Run(target.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), target.heading)
 				f.git("add", ".")
@@ -232,6 +237,7 @@ func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
 // makeEnv runs make in the fixture with extra added to its environment.
 func (f *releaseFixture) makeEnv(extra []string, target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
@@ -246,6 +252,7 @@ func (f *releaseFixture) makeEnv(extra []string, target string, vars ...string) 
 // makeWithPath runs make in the fixture with dir first on PATH.
 func (f *releaseFixture) makeWithPath(dir, target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
@@ -313,11 +320,12 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 	}
 }
 
-// TestReleaseVersionIsOneWholeLine pins that every release target judges the
+// TestReleaseVersionIsOneWholeLine pins that release and release-candidate judge the
 // whole VERSION value (#1465): a value with a line break, or with text around
-// a valid version, is refused, though one of its lines is of the target's
+// a valid version, is refused, even when one of its lines is of the target's
 // form.
 func TestReleaseVersionIsOneWholeLine(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ target, version string }{
 		{"release", "v0.9.5"},
 		{"release-candidate", "v0.9.5-rc.2"},
@@ -329,6 +337,7 @@ func TestReleaseVersionIsOneWholeLine(t *testing.T) {
 			tc.version + " junk",
 		} {
 			t.Run(tc.target+"/"+strconv.Quote(bad), func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.pushMain()
 				before := f.version()
@@ -363,6 +372,7 @@ const releaseRecordState = `{ stat -c '%i %y' "$checkout/.git/quicraft-release-v
 // the checked commit as the first wrote it; the first must then publish and
 // remove its lock.
 func TestReleaseRefusesASecondInvocation(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)
@@ -486,6 +496,7 @@ func TestReleaseReportsALockItCannotCreate(t *testing.T) {
 // the change from git status; the committed selector must be the one that
 // runs.
 func TestReleaseUpgradeGateRunsTheCommittedSelector(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)

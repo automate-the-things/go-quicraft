@@ -31,7 +31,7 @@ import (
 // prove is that NewCredentials — the only supported way to get from a caller's
 // bytes to that type — actually consumes those bytes rather than copying them.
 // A constructor that read `enclave.NewSealed(ctx, append([]byte(nil), secret...))`
-// would type-check, satisfy every other test in this package, and leave the
+// would type-check, satisfy every test that does not read that slice, and leave the
 // passphrase in the caller's slice for the collector to move around.
 //
 // So the wipe is asserted directly, on the caller's own slice, and it is the
@@ -42,7 +42,7 @@ import (
 // Verified by mutation: changing NewCredentials to seal a COPY —
 // `enclave.NewSealed(ctx, append([]byte(nil), secret...))` — fails here with
 //
-//	credentials_test.go:64: the caller's passphrase must be wiped by
+//	credentials_test.go:61: the caller's passphrase must be wiped by
 //	NewCredentials; byte 0 is 0x61 ("a-passphrase-worth-protecting" survived)
 //
 // and passes again when the copy is removed.

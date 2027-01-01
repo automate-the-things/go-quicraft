@@ -181,11 +181,10 @@ func TestReplicaIdentity_IsTheIdentityASenderIsHeldTo(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn is the deterministic
-// half of the regression: while a receive for (shard, replica, index)
-// is claimed, a second HandleSnapshot for the same key must take the same
-// early-return path as the LogDB dedup — return nil WITHOUT touching the
-// snapshot directory or LogDB. After the claim is released, the receive
-// proceeds normally.
+// half of the regression: while a receive for (shard, replica, index, node)
+// is claimed, a second HandleSnapshot for the same key must return nil WITHOUT
+// touching the snapshot directory or LogDB. After the claim is released, the
+// receive proceeds normally.
 func TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn(t *testing.T) {
 	eng, h, handler := newRoutingHandlerFixture(t)
 
@@ -241,8 +240,8 @@ func TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn(t *testing.T) {
 		t.Fatalf("persisted snapshot index = %d, want %d", ss.Index, snapIndex)
 	}
 
-	// The claim must have been released on exit: a fresh receive of a NEWER
-	// index for the same replica must not be blocked.
+	// The claim must have been released on exit: a later receive of the
+	// SAME index on this node must not be blocked.
 	if _, loaded := handler.inflightSnapshotRecv.Load(key); loaded {
 		t.Fatal("in-flight claim was not released after HandleSnapshot returned")
 	}
@@ -302,7 +301,7 @@ func TestHandleSnapshot_ConcurrentSameIndexReceives(t *testing.T) {
 	errs := make([]error, receivers)
 	// `i` is captured directly, with no `i := i` shadow. That is correct here
 	// and deliberately not "fixed": since Go 1.22 the for-clause variable is
-	// PER-ITERATION, and this module declares go 1.27.1, so each goroutine
+	// PER-ITERATION, and this module declares go 1.27.5, so each goroutine
 	// closes over its own copy. Under pre-1.22 semantics the same code writes
 	// through a shared variable and can panic on errs[8]; that is the footgun
 	// the language change removed, and it is why a reader out of version
@@ -354,7 +353,9 @@ func TestHandleSnapshot_ConcurrentSameIndexReceives(t *testing.T) {
 	}
 }
 
-// TestHandleSnapshot_RestoredMembershipGovernsLaterReceives verifies a restored snapshot's membership authorizes later receives.
+// TestHandleSnapshot_RestoredMembershipGovernsLaterReceives verifies that
+// later receives are authorized against a restored snapshot's membership: a
+// sender it drops is refused, and its next snapshot is not recorded.
 func TestHandleSnapshot_RestoredMembershipGovernsLaterReceives(t *testing.T) {
 	eng, h, handler := newRoutingHandlerFixture(t)
 

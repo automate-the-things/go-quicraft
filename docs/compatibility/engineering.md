@@ -15,6 +15,7 @@ the interfaces an embedder's own types must satisfy are in [api.md](api.md).
 | 1 | `proto.WireVersion` | 1 | transport: `MessageBatch.BinVer`, `SnapshotChunk.BinVer` | closed set `{current, previous}`; sent at the shard's committed version |
 | 2 | `transport.WireVersion` (frame header byte 3) | `0x01` | transport frame header | closed set `{current, previous}`; sent paired with `BinVer` |
 | 2a | `transport.PeerProofVersion` (first payload byte of a `FlagPeerProof` frame) | `0x01` | the peer-verification frame and its two TLS exporter labels | exact match |
+| 2b | `transport.PeerAuthenticatorVersion` (first payload byte of a `FlagPeerProof` frame) | `0x02` | the frame of the second peer-verification version | exact match |
 | 3 | `Membership` section version byte (`membershipFormatVersion`) | 1 | persisted `proto.Membership` | closed set `{current, previous}` |
 | 3a | `waldb` `membershipSectionVersion` | 1 | the membership section inside WAL snapshot records | closed set `{current, previous}` |
 | 4 | `WALFORMAT` marker (`walFormatVersion`) | 1 | WAL chunk framing and block size | closed set `{current, previous}`, checked before any segment is read |
@@ -32,7 +33,7 @@ Both ends of a connection are live processes, so a mismatch costs one rejected
 connection and nothing durable. A peer with a value outside the accept set is
 refused, not misparsed. There is no per-connection negotiation: a shard sends
 the version its membership committed, which moves only by the switch in
-[Rolling upgrade](#rolling-upgrade-what-v100-carries).
+[Rolling upgrade](#rolling-upgrade-what-v110-carries).
 
 Between releases a `BinVer` match does not mean two binaries agree on the
 bytes: the version moves only at a release
@@ -77,7 +78,7 @@ the fixed region plus six 4-byte map counts. Every map is written
 unconditionally.
 
 An unset session policy is distinguishable from one that disables expiry:
-`MaxTotalSessions` can never be zero in a committed policy (`config.Validate`
+`MaxTotalSessions` can never be zero in a committed policy (`Config.Validate`
 rejects it), so it is the "policy recorded" marker (`SessionPolicy.IsSet`), and
 an expiry threshold of zero keeps its meaning of expiry disabled.
 
@@ -181,15 +182,18 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current: a replica's log hold, `Index`, `Term`, `Cause` (40-byte record; all-zero ends the hold) |
 | `0x10` | `payloadTypeRelocate` | current: a stopped node's new `DataDir` and snapshot path, keyed by `SnapshotIndex` |
+| `0x11` | `payloadTypeSegmentLink` | planned ([#1463](../plans/1463.md)): the segment before this one and its acknowledged end, `PrevSegmentID`, `PrevEnd` (16-byte record), the first record of each new segment |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x11`.
+refuses them. The next layout change takes `0x12`.
 
 A build of v1.0.0-rc.2 or earlier does not know `0x0f` and refuses a log that
 holds one with `ErrUnknownPayloadType`: the replica's data directory then has to
 be replaced. No code path of the host writes a hold yet; only a caller of
 `logdb.LogHoldStore` does. The same build refuses `0x10` the same way;
-`Host.RelocateReplica` writes one for each replica it relocates.
+`Host.RelocateReplica` writes one for each replica it relocates. It refuses
+`0x11` the same way, which the first segment written by a build with the segment
+link holds.
 
 The remedy for every fatal error is the same: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The corruption and `WALFORMAT` errors say so; the unknown-payload-type,
@@ -261,11 +265,12 @@ trailer is refused; export it again with a current build.
 ### Sealed root key
 
 `seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion` and
-`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. On a host
-whose CPU would auto-select a different one, `SetSealedRootKey` refuses the blob
-with `*AlgorithmMismatchError`; set `BarrierConfig.Algorithm` to the recorded
-value. A zero `Algorithm` means the field was not written, and the blob loads
-under the barrier's configured algorithm. `SetSealedRootKey` rejects a blob whose
+`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. A barrier
+with no configured algorithm uses the recorded one; `SetSealedRootKey` refuses
+the blob with `*AlgorithmMismatchError` when a different one is configured. A zero
+`Algorithm` means the field was not written: the blob loads under the barrier's
+configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
+configured, except the marker of the strategy `none`. `SetSealedRootKey` rejects a blob whose
 `HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
 1 is retired and 0 is refused). The built-in software strategy neither sets nor
 reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`
@@ -304,24 +309,24 @@ import, Shamir re-split) must stamp the MAC last, after the ciphertext:
 `StampSealedStateMACWithRootKey(rootKey, deploymentID, sealed)` when only the
 root key is in hand.
 
-## Rolling upgrade: what v1.0.0 carries
+## Rolling upgrade: what v1.1.0 carries
 
-Which formats may change before v1.0.0, and what a release candidate must read,
+Which formats may change before v1.1.0, and what a release candidate must read,
 is the rule in [Format versioning](architecture.md#format-versioning). This
-section is what a v1.0 node carries for the upgrade after it.
+section is what a v1.1 node carries for the upgrade after it.
 
 [Architecture question 3](architecture.md#open-questions-for-the-owner) binds
 a rolling upgrade across one MINOR by a fixed window and a switch committed
-through the Raft log. A v1.0 node is the *old* side of the first such upgrade,
-so v1.0 must already carry everything the old side does; a v1.1 cannot add it
-retroactively. In v1.0 every window below has one member and nothing switches.
+through the Raft log. A v1.1 node is the *old* side of the first such upgrade,
+so v1.1 must already carry everything the old side does; a v1.2 cannot add it
+retroactively. In v1.1 every window below has one member and nothing switches.
 
 ### The accept sets
 
 Each gate tests membership of a closed set, `{current, previous}`, and refuses
-everything else with the error it returns today. In v1.0 `previous` equals
-`current`, so each set has exactly one member; a v1.1 sets `previous` to the
-v1.0 value. A range test (`v >= previous && v <= current`) is not used: it
+everything else with the error it returns today. In v1.1 `previous` equals
+`current`, so each set has exactly one member; a v1.2 sets `previous` to the
+v1.1 value. A range test (`v >= previous && v <= current`) is not used: it
 widens silently when a constant moves.
 
 | Gate | Set | Refusal |
@@ -402,8 +407,10 @@ of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
 `pkg/internal/transport/frame.go` (the frame header's version, not
 `proto.WireVersion`) is higher at HEAD. Changed bytes of
 `peer_proof_frame.bin` pass only when `PeerProofVersion` is higher, or when
-that `WireVersion` is higher and only the frame-version byte differs. A
-version that is not an integer literal on both sides fails a changed frame.
+that `WireVersion` is higher and only the frame-version byte differs.
+`peer_authenticator_frame.bin` has the same rule with
+`PeerAuthenticatorVersion` in place of `PeerProofVersion`. A version that is
+not an integer literal on both sides fails a changed frame.
 The `release` and
 `release-candidate` targets run it against the newest non-alpha `v*` tag the
 release remote advertises. With no such tag they skip it only for a tree without
@@ -413,15 +420,15 @@ unreachable remote refuses too.
 
 ### Member-version knowledge
 
-A v1.1 leader must know that every member of a shard runs v1.1 before it
-commits the switch, and it learns that from v1.0 peers, so v1.0 sends it.
+A v1.2 leader must know that every member of a shard runs v1.2 before it
+commits the switch, and it learns that from v1.1 peers, so v1.1 sends it.
 Every `MessageBatch` carries `MaxBinVer`, the highest `proto.WireVersion` the
-sending build accepts (v1.0 stamps 1). The receiving host records the latest
+sending build accepts (v1.1 stamps 1). The receiving host records the latest
 `MaxBinVer` per `(shardID, replicaID)` of each request's `From`; the latest
 report, not the highest, so a node downgraded before the switch lowers it
 again. A member never heard from counts as previous. Recording is done only
 by a host whose window spans two versions (`Host.wireSwitchEnabled`), so a
-v1.0 receive path pays nothing for it.
+v1.1 receive path pays nothing for it.
 
 ### The switch is a config change
 
@@ -453,7 +460,7 @@ replica's own window rather than the build default, and it names the
 membership the leader checked by its `ConfigChangeID`: the leader's step
 worker refuses it before append, as a pending config change, if any config
 change has applied since, so a member added between the check and the
-proposal is never switched before it advertises the version. In v1.0 the
+proposal is never switched before it advertises the version. In v1.1 the
 effective version already equals `proto.WireVersion`, so it never proposes.
 
 Until the switch a node stamps each outbound `MessageBatch` and
@@ -470,16 +477,16 @@ one bumps `proto.WireVersion` even when no layout changes. The peer-proof frame
 is the exception: it belongs to a connection, not a shard, and always carries
 the build's current transport version.
 
-### A v1.0 node meeting the next version
+### A v1.1 node meeting the next version
 
 It fails closed and touches nothing durable. A frame, batch or chunk at the
 next version is refused with `ErrUnsupportedVersion`, which costs one
-connection and is retried; this is what happens to a v1.0 node left in, or
+connection and is retried; this is what happens to a v1.1 node left in, or
 added to, a switched cluster, and its remedy is to upgrade. An
 `UpdateWireVersion` entry, or a snapshot whose `Membership.WireVersion` is
 outside its set, is refused on apply with `proto.ErrUnsupportedVersion`, and
 the replica stops that shard rather than apply it. A switched data directory
-is therefore never run by a v1.0 build: no downgrade after the switch
+is therefore never run by a v1.1 build: no downgrade after the switch
 (question 5).
 
 ### Testing the next build
@@ -530,6 +537,7 @@ the owning package's `testdata/golden/`.
 | `proto.SnapshotChunk` | `(*SnapshotChunk).MarshalTo` | `(*SnapshotChunk).UnmarshalFrom` | `pkg/proto/testdata/golden/snapshotchunk.bin` |
 | transport frame header | `transport.MarshalFrame` | `transport.ReadFrameHeader` | `pkg/internal/transport/testdata/golden/frame.bin` |
 | peer-proof frame | `transport.writePeerProofFrame` | `transport.readPeerProofFrame` | `pkg/internal/transport/testdata/golden/peer_proof_frame.bin` |
+| peer-authenticator frame | `transport.writePeerFrame` | `transport.readPeerFrame` | `pkg/internal/transport/testdata/golden/peer_authenticator_frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
 | WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/record-log-hold.bin` |
@@ -600,25 +608,39 @@ reachable. The base is read with
 `go.mod` pins with a `tool` directive and the script builds into a temporary
 directory. Nothing is installed on the host.
 
-| Base tag | An incompatible change |
-|---|---|
-| none reachable | nothing to compare; reported, passes |
-| major 0 | printed, passes |
-| major 1 or higher, a `v1.0.0-rc.N` tag included | fails, unless the major in `VERSION` is above the base's major, or the change is approved (below) |
+| Base tag | `VERSION` | An incompatible change |
+|---|---|---|
+| none reachable | any | nothing to compare; reported, passes |
+| major 0 | any | printed, passes |
+| a pre-release up to v1.1.0, such as `v1.1.0-rc.1` | a pre-release up to v1.1.0, such as `1.1.0-rc.2` | printed, passes |
+| any other combination | | fails, unless the major in `VERSION` is above the base's major, or the change is approved (below) |
 
-An approved change is one line of `scripts/api-approved.txt`:
-`<base tag> <package> <apidiff line>`, for a change the owner approved before
-the final release of a major (#1706 adds `LogDB.RelocateNode` against
-v1.0.0-rc.2). A line applies only against its own base tag and only while
-`VERSION` and that tag are pre-releases of the same `MAJOR.0.0`, so the final
-release honours none, and the next tag retires it. A line for the current base that apidiff no longer
-reports fails the gate, so the list cannot outlive its change.
+The exported API is stable from v1.1.0, the first stable version. A pre-release
+up to v1.1.0 is one of 1.0.x or of 1.1.0 itself. The gate fails as soon as either
+side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
+against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
+does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
+pre-release or build part, whether or not the API changed. The `VERSION` file is
+that one line: a NUL byte or a second newline in it also exits 2, and the newline
+at its end may be missing. The base is the exact name of a tag, with its `v`; a
+branch or a commit is refused with exit 2, and where a tag and a branch have the
+same name the tag is compared.
+
+An approval is for a security fix that has no compatible form and that the
+project owner approved. It is one line of `scripts/api-approved.txt`:
+`<base tag> <package> <apidiff line>`. A line applies only against its own base
+tag, so the next tag retires it. A line for the current base that apidiff does
+not report fails the gate, whatever `VERSION` is, so the list cannot outlive its
+change. The release notes name the break, the reason and what to use instead.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a
-temporary module with a planted removal and proves the major 0 and major 1 rows
-with the bases `v0.23.0-alpha` and `v1.0.0`. The row with no reachable tag and a
-release-candidate base have no test.
+temporary module with a planted removal and proves the major 0 row with the base
+`v0.23.0-alpha`, the new major with `v1.0.0`, and the last two rows with
+candidate and stable versions on both sides of v1.1.0, with and without an
+approval. It also proves the row with no reachable tag, the refusal of a
+malformed version, and that an approval for one of two removals leaves the other
+one blocked.
 
 ## Identities and session policy across a restart
 
@@ -675,7 +697,7 @@ records a policy for it.
 | `pkg/logdb/waldb/legacy_04x_format_test.go`, `gap_hardening_test.go`, `db_test.go` | retired and unknown payload-type bytes fail replay with `ErrUnknownPayloadType` |
 | `pkg/logdb/waldb/retired_test.go` | the `RETIRED` registry is 16 bytes per replica and a malformed one is refused |
 | `pkg/proto`, `pkg/internal/transport`, `pkg/logdb/waldb`, `pkg/internal/engine`, `pkg/seal`, `pkg`: `golden_test.go` (`golden_artifact_test.go` in `pkg`, and `log_hold_test.go` in `waldb` for the log hold record) | every layout in [Pinned layouts](#pinned-layouts-and-their-golden-fixtures) decodes from its fixture field for field and re-encodes to it byte for byte |
-| `test/buildgates/api_check_test.go` | the exported-API gate fails on a planted removal when the base has major 1 or higher, and passes for a new major or a base of major 0 |
+| `test/buildgates/api_check_test.go` | the exported-API gate prints a planted removal and passes while `VERSION` and the base are pre-releases up to v1.1.0, or when the base has major 0; otherwise fails on it, unless `VERSION` is a new major or the removal is approved against that base |
 
 A layout change updates the golden encodings in the same commit; a golden
 change with no layout change is a defect.

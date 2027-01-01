@@ -26,7 +26,8 @@ import (
 var depsCheckScript = filepath.Join("..", "..", "scripts", "deps-check.sh")
 
 // depsCheckTree is a throwaway tree holding a copy of deps-check.sh and a
-// nested module replaced by its parent directory, the shape #188 covers.
+// nested module whose requirement on the root module is replaced by the
+// parent directory, the shape #188 covers.
 func depsCheckTree(t *testing.T, rootRequire string) string {
 	t.Helper()
 	if _, err := exec.LookPath("go"); err != nil {
@@ -56,7 +57,7 @@ func depsCheckTree(t *testing.T, rootRequire string) string {
 	return dir
 }
 
-// runDepsCheck runs the gate with no network: GOPROXY=off and an empty,
+// runDepsCheck runs deps-check.sh with no network: GOPROXY=off and an empty,
 // private module cache, so no lookup can succeed and none is attempted.
 func runDepsCheck(t *testing.T, dir string) (int, string) {
 	t.Helper()
@@ -79,9 +80,9 @@ func runDepsCheck(t *testing.T, dir string) (int, string) {
 	}
 }
 
-// TestDepsCheckFailedLookupIsNotCurrent proves the gate fails closed: `go
+// TestDepsCheckFailedLookupIsNotCurrent proves deps-check.sh fails closed: `go
 // list -m -u` exits 0 when a module's update lookup fails and leaves .Update
-// empty, which the gate once read as "current". A failed lookup is an ERROR
+// empty, which the script once read as "current". A failed lookup is an ERROR
 // line and exit 2; a module replaced by a directory still has nothing to look
 // up and stays a pass.
 func TestDepsCheckFailedLookupIsNotCurrent(t *testing.T) {

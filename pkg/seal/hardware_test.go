@@ -423,7 +423,7 @@ func TestBarrier_PurgeEpochsBefore_HardwareMode(t *testing.T) {
 
 func TestEpochBarrier_IsAlias(t *testing.T) {
 	// EpochBarrier is a type alias for Barrier.
-	// Creating one via NewEpochBarrier should produce a valid barrier.
+	// Creating one via MustNewEpochBarrier should produce a valid barrier.
 	b := MustNewEpochBarrier(DefaultBarrierConfig(42))
 	if b == nil {
 		t.Fatal("NewEpochBarrier returned nil")

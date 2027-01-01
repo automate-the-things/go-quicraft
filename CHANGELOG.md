@@ -394,7 +394,7 @@ so that it sorts above 0.21.0-rc.2.
 
 - `Host.PauseShard` and `Host.ResumeShard` stop and restart one replica
   without unloading it, so a runtime seal finds none of the shard's log, apply
-  or snapshot work in flight (go-qrdb cl1493, seal ruling A). A paused replica
+  or snapshot work in flight. A paused replica
   keeps its log, state machine, membership and Raft state. It does not
   campaign, vote, replicate, acknowledge, apply, or take, send, receive or
   recover a snapshot, and every client call returns the new `ErrShardPaused`

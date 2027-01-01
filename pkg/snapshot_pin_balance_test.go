@@ -34,8 +34,9 @@ import (
 // count per epoch, INCLUDING negatives.
 //
 // The production seal.Barrier deletes an epoch's entry once its count drops to
-// <= 0 (DeregisterInFlightEpoch, pkg/seal/barrier.go), which makes a
-// double-free look identical to a balanced release. An audit of the snapshot
+// 0 and ignores a further release with an error log (DeregisterInFlightEpoch,
+// pkg/seal/barrier.go), so its counts after a double-free look identical to
+// those after a balanced release. An audit of the snapshot
 // encrypt loops' pin accounting must not inherit that erasure:
 //
 //   - net[e] > 0 after a full cycle  => LEAK. The epoch is pinned forever, so
@@ -220,7 +221,7 @@ func (r *pinErrReader) Read(p []byte) (int, error) {
 	return 0, r.err
 }
 
-// renameFailFS is the real filesystem with Rename refused, the one
+// renameFailFS is the real filesystem with Rename refused, a
 // reencryptSnapshotFile failure the shared faultySnapshotFS does not inject.
 type renameFailFS struct {
 	osSnapshotFS
@@ -266,7 +267,7 @@ func TestPinBalance_EncryptSnapshotFrames_SuccessHandsOffExactlyOnePinPerEpoch(t
 			t.Fatalf("epoch %d held %d times on return, want exactly 1: %s", e, got, b.counts())
 		}
 	}
-	// Every epoch actually sealed must be in the set (the property the commit adds).
+	// Every epoch actually sealed must be in the set.
 	for e := range inner.used {
 		if !seen[e] {
 			t.Fatalf("frame epoch %d was sealed but not returned as pinned: %v", e, pins)
@@ -303,8 +304,8 @@ func (b *atomicPinCountingBarrier) EncryptWithEpochPinnedContext(_, pt, contextA
 }
 
 // TestPinBalance_AtomicPath_BalancesAndDedups covers the ATOMIC seal-and-pin
-// path, which the other balance tests miss because their barrier does not
-// implement the capability. Two properties: every distinct sealed epoch is
+// path with a barrier that takes the reference itself with every seal, both for
+// one epoch repeated and for a new epoch per frame. Two properties: every distinct sealed epoch is
 // returned exactly once, and a repeated epoch does not leak the extra reference
 // the barrier took (the pinner releases the duplicate immediately).
 func TestPinBalance_AtomicPath_BalancesAndDedups(t *testing.T) {

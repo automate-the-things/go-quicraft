@@ -171,7 +171,7 @@ func TestSendWithRejectedResolve(t *testing.T) {
 }
 
 // TestSendLargeMessageBatch verifies sending a large number of messages
-// in a single batch. Since Send() is non-blocking (per-target async queues),
+// in a single Send() call. Since Send() is non-blocking (per-target async queues),
 // messages may arrive across multiple batches. We poll until all 100
 // messages have been received.
 func TestSendLargeMessageBatch(t *testing.T) {
@@ -287,15 +287,10 @@ func TestSendQueueIdlePruneRemovesQueue(t *testing.T) {
 		t.Fatalf("expected 1 send queue, got %d", t1.SendQueueCount())
 	}
 
-	// Wait for the idle timeout to expire. The constant is 60s but in a
-	// production build we cannot easily override it without modifying the
-	// constant. Instead, we directly test the pruning mechanism by calling
-	// the worker's cleanup path: manually delete the queue from the map
-	// to simulate what happens when the idle timer fires.
-	//
-	// For a true timeout test, we would need to wait 60+ seconds which is
-	// too slow for unit tests. Instead, we verify the mechanism works by
-	// checking the SendQueueCount method and that re-creation works.
+	// sendQueueIdleTimeout is a 60s constant, too slow to wait for here, so
+	// the worker's own prune does not run: the queue is deleted from the map
+	// by hand to stand in for it. What is checked is SendQueueCount and that
+	// a later send re-creates the queue.
 	t1.sendQueuesMu.Lock()
 	for k := range t1.sendQueues {
 		delete(t1.sendQueues, k)
@@ -326,12 +321,10 @@ func TestSendQueueIdlePruneRemovesQueue(t *testing.T) {
 	}
 }
 
-// TestEnqueueToTarget_PruneThenEnqueueReEnqueues verifies the fix for the
-// send-queue idle-prune race: if the worker marks a queue closed and removes
-// it from the map after a producer has obtained the *sendQueue pointer, a
-// subsequent enqueue must not be orphaned. enqueueToTarget checks the closed
-// flag under the read lock before it sends, finds the queue closed, and sends
-// to a fresh queue instead, so the message is not lost.
+// TestEnqueueToTarget_PruneThenEnqueueReEnqueues verifies that an enqueue
+// which finds a closed queue in the map is not orphaned in it:
+// getOrCreateSendQueue replaces the closed queue with a fresh one, and the
+// message goes there.
 func TestEnqueueToTarget_PruneThenEnqueueReEnqueues(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -344,14 +337,14 @@ func TestEnqueueToTarget_PruneThenEnqueueReEnqueues(t *testing.T) {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
 	// Do not Start: this is a white-box test of the enqueue path that does
-	// not require a real worker or network. Stop must still run to flip the
-	// stopped flag cleanly for any future getOrCreateSendQueue callers.
+	// not require a listener. Stop must still run to end the worker that
+	// getOrCreateSendQueue starts for the fresh queue.
 	defer tr.Stop()
 
 	const target = "127.0.0.1:9999"
 
-	// Simulate a queue that the idle-prune worker has just marked closed and
-	// removed from the map (the worker has exited; no drainer remains).
+	// Simulate a queue that is marked closed but still in the map, with no
+	// worker left to drain it.
 	orphan := &sendQueue{
 		ch:   make(chan proto.Message, defaultSendQueueLen),
 		hbCh: make(chan proto.Message, 64),
@@ -380,23 +373,17 @@ func TestEnqueueToTarget_PruneThenEnqueueReEnqueues(t *testing.T) {
 		t.Fatal("fresh send queue should not be marked closed")
 	}
 
-	// The message must be deliverable: it must NOT be sitting only in the
-	// orphaned channel. The fresh queue's worker (started by
-	// getOrCreateSendQueue) will have drained or will drain it; pull from the
-	// fresh channel directly to assert the message is recoverable there. We
-	// stop the transport first so the worker exits, then inspect the channel.
-	//
-	// Drain whichever channel holds the message: the worker may have already
-	// consumed it, so accept delivery via either the fresh channel or the
-	// worker having taken it (channel empty but orphan empty too).
+	// The message must NOT be sitting in the orphaned channel. The fresh
+	// queue's worker (started by getOrCreateSendQueue) may already have taken
+	// it, so the fresh channel is not inspected.
 	if len(orphan.ch) != 0 {
 		t.Fatalf("message was orphaned in the closed queue (len=%d)", len(orphan.ch))
 	}
 }
 
 // TestEnqueueToTarget_FreshQueueNotMarkedClosed verifies that the normal
-// (non-pruned) enqueue path returns after a single attempt with the message
-// placed in a live queue.
+// (non-pruned) enqueue path accepts the message and creates a queue that is
+// not marked closed.
 func TestEnqueueToTarget_FreshQueueNotMarkedClosed(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -426,8 +413,9 @@ func TestEnqueueToTarget_FreshQueueNotMarkedClosed(t *testing.T) {
 	}
 }
 
-// TestSendQueueIdlePruneDoesNotAffectActiveQueues verifies that an active
-// send queue (one that is continuously receiving messages) is not pruned.
+// TestSendQueueIdlePruneDoesNotAffectActiveQueues verifies that the send
+// queue still exists after five sends in a row. The test ends well before
+// sendQueueIdleTimeout.
 func TestSendQueueIdlePruneDoesNotAffectActiveQueues(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -440,7 +428,7 @@ func TestSendQueueIdlePruneDoesNotAffectActiveQueues(t *testing.T) {
 	}
 	waitForMessageCount(t, handler2, 5, 10*time.Second)
 
-	// The send queue should still exist because it was active.
+	// The send queue should still exist.
 	if t1.SendQueueCount() != 1 {
 		t.Fatalf("expected 1 active send queue, got %d", t1.SendQueueCount())
 	}
@@ -482,7 +470,7 @@ func TestSendWithMessageEntries(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Compression and send queue coverage (merged from coverage_send_test.go)
+// Compression and send queue coverage
 // ---------------------------------------------------------------------------
 
 // TestSendBatch_CompressionEnabled verifies that sending a large enough
@@ -641,8 +629,9 @@ func TestSendBatch_WithMetrics(t *testing.T) {
 	}
 }
 
-// TestSendBatch_SnappyPoolCapacityTooSmall verifies the code path where
-// the pooled Snappy encode buffer has insufficient capacity and is discarded.
+// TestSendBatch_SnappyPoolCapacityTooSmall verifies that a compressible batch
+// arrives intact when the pooled Snappy encode buffer is too small, when the
+// pool is empty and when the pooled buffer is large enough.
 
 func TestSendBatch_SnappyPoolCapacityTooSmall(t *testing.T) {
 	cases := map[string]func(tr *QUICTransport){
@@ -711,27 +700,6 @@ func TestSendBatch_SnappyPoolCapacityTooSmall(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// handleMessageFrame error paths (recv.go:340 - 77.1% coverage)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_ZeroLengthPayload verifies that a zero-length
-// payload is handled gracefully.
-
-// ---------------------------------------------------------------------------
-// SendSnapshot with metrics (quic.go:1026-1028)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshot_WithMetrics verifies that the metrics recording path
-// is exercised for snapshot sends.
-
-// ---------------------------------------------------------------------------
-// Stop with active connections and streams (quic.go:418-442)
-// ---------------------------------------------------------------------------
-
-// TestStop_WithActiveConnectionsAndStreams verifies that Stop cleanly
-// closes all connections and streams, exercising the cleanup loops.
-
 func TestSendBatch_BufferReallocationForCompressedFrame(t *testing.T) {
 	handler1 := newTestHandler()
 	handler2 := newTestHandler()
@@ -767,9 +735,9 @@ func TestSendBatch_BufferReallocationForCompressedFrame(t *testing.T) {
 
 	reg1.Register(1, 2, t2.Addr().String())
 
-	// Send a message with incompressible data (pseudo-random) that will
-	// make the snappy output larger than the input, triggering the
-	// "if cap(buf) < totalSize" reallocation path.
+	// Send an 8 KB command. sendFrame uses the compressed form only when it
+	// is smaller than the payload, so the frame fits the buffer taken for the
+	// payload and the "if cap(buf) < totalSize" path is not reached.
 	cmd := make([]byte, 8192)
 	for i := range cmd {
 		cmd[i] = byte((i * 251) ^ (i >> 3))
@@ -793,70 +761,6 @@ func TestSendBatch_BufferReallocationForCompressedFrame(t *testing.T) {
 		t.Fatalf("expected 8192 byte cmd, got %d", len(batches[0].Requests[0].Entries[0].Cmd))
 	}
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame recvStart debug timing (recv.go:346-348)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_DebugTimingPath verifies that the debug timing
-// code in handleMessageFrame is exercised. Since slog.LevelDebug may not
-// be enabled, this test primarily covers the fallback path where
-// recvStart.IsZero() is true.
-
-// ---------------------------------------------------------------------------
-// handleStream with SetReadDeadline error (recv.go:314-316)
-// ---------------------------------------------------------------------------
-
-// TestHandleStream_ReadDeadlineErrorExits verifies that if SetReadDeadline
-// fails, handleStream exits. This is exercised by closing the stream's
-// underlying connection while it is processing.
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame with unmarshal error on compressed data
-// (exercises recv.go:410-417 compressed + unmarshal error combo)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_CompressedUnmarshalError verifies that a compressed
-// payload that decompresses to invalid protobuf returns an unmarshal error.
-
-// ---------------------------------------------------------------------------
-// sendHeartbeatBatch direct call with dead connection (heartbeat.go:108-127)
-// ---------------------------------------------------------------------------
-
-// TestSendHeartbeatBatch_DirectCallWriteError verifies the heartbeat
-// error paths by directly calling sendHeartbeatBatch on a dead connection.
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame compressed + buf != nil path (recv.go:460-467)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_UncompressedTooManyMessages verifies the
-// too-many-messages check on the uncompressed path specifically exercises
-// the buf != nil cleanup path at recv.go:463-465.
-
-// ---------------------------------------------------------------------------
-// evictStreamsForTarget close error path (conn.go:467-472)
-// ---------------------------------------------------------------------------
-
-// TestEvictStreamsForTarget_StreamCloseError exercises the stream close
-// error logging path in evictStreamsForTarget. When a stream has already
-// been closed, Close returns an error that gets logged.
-
-// ---------------------------------------------------------------------------
-// sendBatch snappy pool hit + pool return (quic.go:779-783, 818-822)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_DirectSnappyPoolHitAndReturn exercises the snappy encode
-// pool path where a pooled buffer has sufficient capacity. The buffer is
-// reused for encoding and then returned to the pool at quic.go:818-822.
-
-// ---------------------------------------------------------------------------
-// receiveChunks total memory exceeded (snapshot_recv.go:250-258)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_TotalBytesExceedsMaxMemory verifies that receiveChunks
-// stops processing when a single snapshot receive accumulates more bytes
-// than the receiver's maxMemory budget.
 
 // TestSendBatch_WriteErrorEvictsConnection verifies that a stream write failure
 // evicts AND closes the cached connection along with every stream pooled on it.
@@ -954,23 +858,6 @@ func TestSendBatch_WriteErrorEvictsConnection(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// handleConnection semaphore exhaustion (recv.go:262-269)
-// ---------------------------------------------------------------------------
-
-// TestHandleConnection_SemaphoreExhaustion verifies that when the
-// MaxStreamsPerConnection semaphore is full, the connection context
-// cancellation causes the handler to return cleanly with the pending
-// stream closed.
-
-// ---------------------------------------------------------------------------
-// dialConnection context cancel (conn.go:92-94)
-// ---------------------------------------------------------------------------
-
-// TestDialConnection_ShutdownContextCanceled exercises the path in
-// dialConnection where the shutdownCtx is already canceled, causing
-// the QUIC dial to fail immediately.
-
 func TestSendBatch_DirectWriteErrorViaConnectionClose(t *testing.T) {
 	// The re-dial to the stopped peer must fail, and fail on production's
 	// budget; see withProductionDialBudget.
@@ -1005,9 +892,8 @@ func TestSendBatch_DirectWriteErrorViaConnectionClose(t *testing.T) {
 		waitForChan(t, deadConn.Context().Done(), 10*time.Second, "the connection did not close")
 	}
 
-	// Remove the connection from conns but keep the cached stream.
-	// This prevents getStream's liveness check from detecting the
-	// dead connection and reconnecting.
+	// Remove the connection from conns but keep the cached stream, so
+	// cachedStream finds no connection to judge the stream by.
 	t1.connMu.Lock()
 	delete(t1.conns, t2Addr)
 	t1.connMu.Unlock()
@@ -1022,17 +908,3 @@ func TestSendBatch_DirectWriteErrorViaConnectionClose(t *testing.T) {
 		t.Fatalf("drops = %+v, want one for shard 1 replica 2", drops)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Send backpressure logging (quic.go:531-538)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// getOrCreateSendQueue double-check hit (quic.go:568-571)
-// ---------------------------------------------------------------------------
-
-// TestGetOrCreateSendQueue_DoubleCheckHitViaBarrier exercises the
-// double-check path in getOrCreateSendQueue (quic.go:568-571) by racing
-// many goroutines for different targets to maximize slow path contention.
-// Since RWMutex blocks readers when a writer is waiting, we need multiple
-// targets to create contention at the write lock.

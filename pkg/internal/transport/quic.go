@@ -51,9 +51,9 @@ const sendWriteDeadline = 2 * time.Second
 
 // sendQueueIdleTimeout is how long a per-target send queue worker waits
 // with no messages before cleaning itself up. It only retires the idle
-// GOROUTINE and channel; the next Send to this target lazily re-creates them.
+// goroutine and channel; the next Send to this target lazily re-creates them.
 //
-// It does NOT idle-close the underlying QUIC connection. KeepAlivePeriod (10s)
+// It does not idle-close the underlying QUIC connection. KeepAlivePeriod (10s)
 // is below MaxIdleTimeout (30s), so quic-go PINGs the connection indefinitely
 // and it never idle-closes on its own — a cached outbound to a peer that has
 // gone quiet (including one removed from membership but still running) is kept
@@ -84,12 +84,12 @@ const defaultSendQueueLen = 2048
 // own mutex to reduce contention across concurrent senders.
 //
 // owners records, for each pooled stream, the *quic.Conn it was opened on.
-// A stream's liveness is judged against its OWN connection, not whatever
+// A stream's liveness is judged against its own connection, not whatever
 // connection is currently cached for the target: in the peer-restart window a
 // delayed pre-open can store a stream opened on a now-closed conn while a fresh
 // conn is cached for the same target. Comparing only against the cached conn
 // would return that dead stream, the write would fail, and the failure path
-// would then tear down the HEALTHY cached conn. owners is kept in exact
+// would then tear down the healthy cached conn. owners is kept in exact
 // lockstep with streams under mu (put/drop mutate both). A key present in
 // streams but absent from owners is treated as "owner unknown" and falls back
 // to the currently-cached-conn liveness check (only manually-constructed test
@@ -213,15 +213,15 @@ type QUICTransport struct {
 	// and deleted under connMu at exactly the sites that write and delete
 	// conns, so the two maps never diverge.
 	//
-	// It is what makes restart detection COMPLETE. peerEpoch alone only
-	// records incarnations we have HEARD FROM, and an outbound can easily
+	// It is what makes restart detection complete. peerEpoch alone only
+	// records incarnations we have heard from, and an outbound can easily
 	// exist for a target whose epoch we have never recorded (we dial before
 	// the peer's first batch reaches us, or a teardown dropped the record
 	// while a later re-dial repopulated conns). In that state a restart is
 	// indistinguishable from first contact, so without this map the
 	// black-holed outbound would survive until MaxIdleTimeout -- 30s of
 	// one-way silence.
-	// Comparing the RECEIVED epoch against the epoch the outbound was dialed
+	// Comparing the received epoch against the epoch the outbound was dialed
 	// under decides the question without needing to remember history.
 	connEpoch map[string]uint64
 
@@ -262,7 +262,7 @@ type QUICTransport struct {
 	// outbound belongs to the incarnation that sent it. Keying on the epoch
 	// (not the inbound *quic.Conn identity) avoids the eviction cascade that
 	// benign re-dials caused, because a re-dial from the same process carries
-	// the SAME epoch.
+	// the same epoch.
 	//
 	// Entries are created only for addresses an authenticated peer certificate
 	// covers, and reaped by reapPeerIncarnations once the address has neither a
@@ -287,7 +287,7 @@ type QUICTransport struct {
 
 	// msgRecvBudget is the remaining aggregate memory budget (bytes) for inbound
 	// message-frame payload buffers across all connections/streams. A frame
-	// reserves its decode charge here BEFORE allocating its receive buffer and
+	// reserves its decode charge here before allocating its receive buffer and
 	// releases it once dispatched, bounding total in-flight message memory to
 	// MaxMessageReceiveMemory. Mirrors snapshotReceiver.memoryBudget for the
 	// regular message path, which otherwise has no aggregate cap (OOM DoS).
@@ -298,7 +298,7 @@ type QUICTransport struct {
 
 	// cleanupInterval is how often connectionCleanupOnce sweeps stale, revoked
 	// and idle connections. It defaults to connectionCleanupInterval and is a
-	// FIELD rather than a bare use of that constant so a test can drive the
+	// field rather than a bare use of that constant so a test can drive the
 	// sweep without waiting for a real tick.
 	//
 	// It is per-instance for the reason this codebase gives elsewhere (see
@@ -314,20 +314,20 @@ type QUICTransport struct {
 	// every goroutine has finished when it returns, so a second or concurrent
 	// caller must block on stopDone rather than returning into a transport
 	// that is still mid-teardown. stopDone is closed from a defer inside the
-	// once: sync.Once treats a PANICKING f as done, and without the defer a
+	// once: sync.Once treats a panicking f as done, and without the defer a
 	// panicking teardown would strand every later caller forever.
 	stopOnce sync.Once
 	stopDone chan struct{}
 
-	// acceptWG tracks the accept loop ALONE, separately from t.wg, so stop()
+	// acceptWG tracks the accept loop alone, separately from t.wg, so stop()
 	// can join it at a point where t.wg cannot yet be joined.
 	//
-	// t.wg covers the accept loop AND every connection handler, and those
+	// t.wg covers the accept loop and every connection handler, and those
 	// handlers only return once their connections are closed — so waiting on
 	// t.wg before closing anything would deadlock. The accept loop has no such
 	// dependency: the listener close and shutdownCancel are enough to end it.
 	//
-	// Joining it is what makes the inbound shutdown sweep COMPLETE rather than
+	// Joining it is what makes the inbound shutdown sweep complete rather than
 	// best-effort. Listener.Close does not discard the connections already
 	// queued inside quic-go (baseServer.accept drains connQueue after
 	// stopAccepting is closed), so the loop can still admit one after the
@@ -430,7 +430,7 @@ type QUICTransport struct {
 	// returns (handleConnection). Keyed by *quic.Conn, value *srcAddrAuthEntry.
 	srcAddrAuth sync.Map
 
-	// inboundConns tracks live INBOUND connections. Inbound connections were
+	// inboundConns tracks live inbound connections. Inbound connections were
 	// held only as locals
 	// inside handleConnection, so nothing could reach them after admission —
 	// and revocation runs only in VerifyConnection, i.e. only at handshake.
@@ -438,10 +438,10 @@ type QUICTransport struct {
 	// committed a removal for, therefore kept its session for the lifetime of
 	// the process: quic-go's keep-alive (10s) sits below MaxIdleTimeout (30s),
 	// so the connection never idle-closes, and CloseTarget only reaches the
-	// OUTBOUND half. Revocation stopped a compromised node reconnecting and
+	// outbound half. Revocation stopped a compromised node reconnecting and
 	// nothing else.
 	//
-	// Tracking is only half of it: the RECLAIM POLICIES are what act on this
+	// Tracking is only half of it: the reclaim policies are what act on this
 	// map, and there are three, none of which owns a goroutine.
 	// revokeCheckConnections and reapIdleInboundConns run on the existing 30s
 	// cleanup tick — revocation re-checks, and an idle bound that is the only
@@ -455,7 +455,7 @@ type QUICTransport struct {
 	// which runs after every stream goroutine on the connection has finished.
 	inboundConns sync.Map
 
-	// connMsgBudget holds the per-PEER message-receive reservation, keyed by
+	// connMsgBudget holds the per-peer message-receive reservation, keyed by
 	// the peer's authenticated identity (msgBudgetKey) with value
 	// *peerMsgBudget. The global msgRecvBudget alone lets one peer occupy the
 	// entire budget and force every other peer's frames into the exhaustion
@@ -496,24 +496,26 @@ type QUICTransport struct {
 	// outstanding calls, or nil without a hook.
 	peerVerifier PeerVerifier
 
+	// peerAuthenticator is Config.PeerAuthenticator bounded likewise, or nil.
+	// At most one of the two hooks is set (Config.Validate).
+	peerAuthenticator PeerAuthenticator
+
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
 	// rate by one authenticated peer, and slog's default handler writes
 	// synchronously to stderr under a single mutex — so an unsampled line here
-	// puts a write syscall on the raft receive path AND serialises every other
+	// puts a write syscall on the raft receive path and serialises every other
 	// log call in the process behind it. The counters beside them are
 	// unconditional, so the sampled line can carry the true total.
 	lastRecvBudgetLog     atomic.Int64
 	lastZeroShardLog      atomic.Int64
 	lastSpoofedSourceLog  atomic.Int64
 	lastSnapshotRejectLog atomic.Int64
-	lastZeroRTTLog        atomic.Int64
 
 	recvBudgetDrops     atomic.Uint64
 	zeroShardDrops      atomic.Uint64
 	spoofedSourceClears atomic.Uint64
 	snapshotStreamDrops atomic.Uint64
-	zeroRTTRefusals     atomic.Uint64
 
 	// peerFrameRejections counts every frame a peer's decoder refused
 	// (QUICStreamErrFrameRejected). The warning below it is rate-limited, and
@@ -530,6 +532,9 @@ type QUICTransport struct {
 
 	// lastIdentityMismatchLog rate-limits dropIdentityMismatch's warning.
 	lastIdentityMismatchLog atomic.Int64
+
+	// lastAdmissionCheckLog rate-limits runAdmissionCheck's error line.
+	lastAdmissionCheckLog atomic.Int64
 
 	// dialRefusals holds, per dialRefusalKey, the last dial refused by the
 	// identity pin (dialRefusal), so it is not re-dialed within
@@ -604,7 +609,7 @@ func NewQUICTransport(
 	// Create the revocation checker when configured. The checker is
 	// passed to buildMTLSTLS to wire VerifyConnection, which runs on
 	// every handshake (no session is resumed between members), on both
-	// server and client TLS configs. The WHOLE CA bundle is parsed and
+	// server and client TLS configs. The whole CA bundle is parsed and
 	// handed to the checker, which selects the actual issuer per leaf and
 	// per CRL: TLS verifies against every block in the bundle
 	// (AppendCertsFromPEM), so wiring revocation to only the first block
@@ -632,7 +637,7 @@ func NewQUICTransport(
 
 	// Align the QUIC-level incoming-stream limit with the number of streams
 	// we will actually service concurrently. handleConnection sizes its
-	// data-stream semaphore to MaxStreamsPerConnection and a SEPARATE snapshot
+	// data-stream semaphore to MaxStreamsPerConnection and a separate snapshot
 	// semaphore to MaxConcurrentSnapshotRecv; snapshot streams are accounted
 	// against the latter for the duration of their (slow) transfer so they
 	// never displace data streams. The incoming-stream budget therefore
@@ -674,12 +679,6 @@ func NewQUICTransport(
 		InitialStreamReceiveWindow: initialStreamReceiveWindow,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: connectionReceiveWindow(cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections),
-		// Allow0RTT yields no early data: it needs a resumed TLS session,
-		// and none is resumed between members (buildMTLSTLS). The receive
-		// path refuses early data in any case, because it is replayable
-		// (RFC 9001 Section 8). Config.Validate() ensures MTLSConfig is
-		// set when Enable0RTT is true (returns ErrInsecure0RTT otherwise).
-		Allow0RTT: cfg.Enable0RTT,
 	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
@@ -759,6 +758,7 @@ func NewQUICTransport(
 	t.snapshotRecv.metrics = cfg.Metrics
 	t.revocationChecker = checker
 	t.peerVerifier = boundPeerVerifier(cfg.PeerVerifier, maxPeerHookCalls)
+	t.peerAuthenticator = boundPeerAuthenticator(cfg.PeerAuthenticator, maxPeerHookCalls)
 
 	return t, nil
 }
@@ -794,6 +794,9 @@ func (t *QUICTransport) Start() error {
 
 	t.quicTr = &quic.Transport{
 		Conn: udpConn,
+	}
+	if t.cfg.AdmissionCheck != nil {
+		t.quicTr.ConnContext = t.admitConnection
 	}
 
 	// The revocation checker's first CRL load completes before the listener
@@ -852,7 +855,7 @@ func (t *QUICTransport) SetEpochTracker(tracker EpochTracker) {
 }
 
 // SetShardEpochTrackers configures a per-shard epoch tracker resolver on the
-// snapshot receiver, used when each Raft shard is sealed under its OWN barrier
+// snapshot receiver, used when each Raft shard is sealed under its own barrier
 // (per-tenant WAL/snapshot encryption). When set, a received snapshot pins its
 // in-flight epoch on the barrier mapped to the snapshot's shardID instead of a
 // single host-wide tracker. This is additive: SetEpochTracker continues to work
@@ -881,12 +884,12 @@ func (t *QUICTransport) SetListenerDispatcher(dispatch func(fn func()) bool) {
 // Stop gracefully shuts down the transport. It signals all per-target
 // sender goroutines to exit via stopC, waits for them to drain, stops
 // the accept loop, waits for in-flight snapshot transfers, closes all
-// connections — BOTH the ones this transport dialed and the ones it accepted,
+// connections — both the ones this transport dialed and the ones it accepted,
 // so the shutdown is announced to every peer rather than only to half of
 // them — and waits for all goroutines to finish.
 //
 // Stop is idempotent and safe to call concurrently: exactly one caller runs
-// the teardown and every other caller BLOCKS until it has completed. Returning
+// the teardown and every other caller blocks until it has completed. Returning
 // early on the second call would contradict the guarantee above — the caller
 // would be told every goroutine had finished while the first Stop was still
 // closing connections and draining the WaitGroup.
@@ -943,7 +946,7 @@ func (t *QUICTransport) stop() {
 	// The listener close alone does not stop admissions: quic-go's
 	// baseServer.accept drains its connection queue after stopAccepting is
 	// closed, so a connection can still be handed to the loop here. Joining the
-	// loop is what makes the inbound sweep below COMPLETE — after this point no
+	// loop is what makes the inbound sweep below complete — after this point no
 	// further connection can be admitted, and every one that was is already
 	// published in t.inboundConns (acceptLoopIteration publishes synchronously,
 	// before launching the handler). Without this join the sweep could miss a
@@ -956,7 +959,7 @@ func (t *QUICTransport) stop() {
 	// shutdownCancel above are enough to end it.
 	t.acceptWG.Wait()
 
-	// The join covers what the loop ADMITTED, not what the listener QUEUED.
+	// The join covers what the loop admitted, not what the listener queued.
 	// The loop exits as soon as it sees stopped, and its Accept runs on
 	// shutdownCtx, cancelled above, which can win over a queued connection;
 	// a connection whose handshake completed but which the loop never took is
@@ -988,9 +991,9 @@ func (t *QUICTransport) stop() {
 	}
 	t.connMu.Unlock()
 
-	// Announce the shutdown on the INBOUND half too. Closing only t.conns
-	// tells the peers this node DIALED that it is going away and leaves every
-	// peer that dialed US holding a connection it still believes is live:
+	// Announce the shutdown on the inbound half too. Closing only t.conns
+	// tells the peers this node dialed that it is going away and leaves every
+	// peer that dialed us holding a connection it still believes is live:
 	// quic-go's Transport.Close below destroys those connections locally
 	// without emitting a CONNECTION_CLOSE, so the peer learns nothing until
 	// MaxIdleTimeout expires or one of its own writes fails. A leader keeps
@@ -998,7 +1001,7 @@ func (t *QUICTransport) stop() {
 	// cleanStaleConnections cannot evict a connection it never sees as stale.
 	//
 	// A crash cannot be announced; a planned shutdown can, and this is the one
-	// frame that says so. Ordering is load-bearing in BOTH directions — it must
+	// frame that says so. Ordering is load-bearing in both directions — it must
 	// run after the listener close (so the set of connections to chase has
 	// stopped growing from the listener's side) and before t.quicTr.Close(),
 	// which destroys the connections locally and tears the socket down, making
@@ -1223,7 +1226,7 @@ func copyMessageRefs(msg *proto.Message) {
 		}
 		msg.Entries = entries
 	}
-	// Snapshot is copied by VALUE with the message, but proto.Snapshot
+	// Snapshot is copied by value with the message, but proto.Snapshot
 	// embeds Membership's six maps, all still
 	// aliasing the caller's structures. Membership.MarshalTo ranges over
 	// those maps on the async send path, so an in-place mutation by the
@@ -1675,8 +1678,9 @@ func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth)
 	return o.MessageHandler.HandleMessage(batch, peer)
 }
 
-// netFaultKey hashes what the wire carries of m, so the sender and the
-// receiver of one message compute the same key. Origin never crosses the
+// netFaultKey hashes what the wire carries of m. Only the sending side uses it:
+// offer files the identity of a queued message under this key, and take finds it
+// again when the queue's worker takes the message. Origin never crosses the
 // wire and is left out.
 func netFaultKey(m *proto.Message) uint64 {
 	h := fnv.New64a()
@@ -1978,7 +1982,7 @@ func (t *QUICTransport) getOrCreateSendQueue(target string) *sendQueue {
 // lock (tryEnqueue), so it either sent before the retirement or finds the queue
 // closed and takes a fresh one. A message is never sent to a retired queue.
 //
-// The worker goroutine is NOT stopped here — its channels may still hold
+// The worker goroutine is not stopped here — its channels may still hold
 // messages, and closing a channel a producer may be sending on would panic. It
 // drains what is buffered, finds the queue idle, and retires itself; the
 // identity check on its own prune keeps it from deleting a queue created after
@@ -2116,7 +2120,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			// *sendQueue finds it closed and takes a fresh queue. A message
 			// enters exactly one queue, and that queue's worker drains it.
 			//
-			// Delete only while the map still points at OUR queue: an explicit
+			// Delete only while the map still points at our queue: an explicit
 			// retirement (retireSendQueue, on a committed member removal) may
 			// already have removed this entry and a later Send created a fresh
 			// queue and worker at the same key. Deleting unconditionally would
@@ -2360,7 +2364,7 @@ func (t *QUICTransport) incBatchDropped(msgs []proto.Message, reason string) {
 //     dropped together on a MarshalFrame failure.
 //   - A message no peer can accept — more entries than
 //     proto.MaxEntriesPerMessage, or bigger on its own than a frame — is
-//     dropped here, BEFORE it is written. Writing it makes the peer's decoder
+//     dropped here, before it is written. Writing it makes the peer's decoder
 //     reject the frame and reset the stream, which the sender can only read as
 //     an I/O failure; the batch is then retried unchanged and the loop is
 //     unbounded. Dropping it also stops one unsendable message from taking the
@@ -2532,7 +2536,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 	}
 
 	// Ensure the buffer is large enough for the compressed frame. The pooled
-	// buffer must NOT be returned before MarshalFrame runs: payload may alias
+	// buffer must not be returned before MarshalFrame runs: payload may alias
 	// it (uncompressed sends marshal straight into it), so pooling it first
 	// would let a concurrent Get hand that backing array to another sender
 	// while it is still being copied from.
@@ -2631,7 +2635,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 	t.putBuf(bufPtr)
 	if err != nil {
 		// The peer's decoder rejected a frame on this stream and reset it.
-		// That is a statement about the FRAME, not about the connection — the
+		// That is a statement about the frame, not about the connection — the
 		// connection is provably alive, since the peer had to receive and parse
 		// a frame on it to reject one. Treating it as a dead connection is what
 		// turns a single unacceptable batch into a dial storm: close, re-dial,
@@ -2944,7 +2948,7 @@ func (t *QUICTransport) closeSnapshotStream(stream *quic.Stream, shardID, replic
 //
 // The release func is idempotent and disarms the watcher under a mutex, which
 // closes the success race: without it, a close(stopC) landing between the last
-// successful chunk write and the release call lets the watcher RESET a stream
+// successful chunk write and the release call lets the watcher reset a stream
 // that already carried the whole snapshot, discarding the peer's
 // buffered-but-unread data while the sender reports success (OnSnapshotSent,
 // IncSnapshotsSent). Callers therefore release explicitly once the final chunk

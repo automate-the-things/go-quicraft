@@ -135,6 +135,7 @@ func withUnsigned(n, back int) []bool {
 }
 
 func TestSignatureWindowValidHistoryPasses(t *testing.T) {
+	t.Parallel()
 	f := newSigFixture(t)
 	f.commits(t, signedRun(55)...)
 	if out, ok := f.check(t, "refs/heads/main"); !ok {
@@ -145,6 +146,7 @@ func TestSignatureWindowValidHistoryPasses(t *testing.T) {
 }
 
 func TestSignatureWindowCatchesOlderUnsignedCommit(t *testing.T) {
+	t.Parallel()
 	// HEAD~49 is outside BEFORE..HEAD but the oldest commit in the window.
 	f := newSigFixture(t)
 	f.commits(t, withUnsigned(55, 49)...)
@@ -155,6 +157,7 @@ func TestSignatureWindowCatchesOlderUnsignedCommit(t *testing.T) {
 }
 
 func TestSignatureWindowBoundaryNotChecked(t *testing.T) {
+	t.Parallel()
 	// HEAD~50 is just outside HEAD~50..HEAD.
 	f := newSigFixture(t)
 	f.commits(t, withUnsigned(55, 50)...)
@@ -164,6 +167,7 @@ func TestSignatureWindowBoundaryNotChecked(t *testing.T) {
 }
 
 func TestSignatureWindowShortHistory(t *testing.T) {
+	t.Parallel()
 	f := newSigFixture(t)
 	f.commits(t, signedRun(4)...)
 	out, ok := f.check(t, "refs/heads/main")
@@ -178,6 +182,7 @@ func TestSignatureWindowShortHistory(t *testing.T) {
 }
 
 func TestSignatureWindowOnlyOnMain(t *testing.T) {
+	t.Parallel()
 	f := newSigFixture(t)
 	f.commits(t, withUnsigned(6, 2)...)
 	if out, ok := f.check(t, "refs/heads/feature"); !ok {

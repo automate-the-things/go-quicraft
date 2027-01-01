@@ -19,18 +19,14 @@ import (
 	"testing"
 )
 
-// The three numeric ceilings in Validate had NO test: no occurrence of
-// MaxUint32, 4294967295, MaxInt32 or 2147483647 existed in any test in this
-// package, so all three guards could be deleted with the suite staying green.
+// These tests pin the three numeric ceilings in Validate: ReplicaID at
+// MaxUint32, HeartbeatRTT and ElectionRTT at MaxInt32. The raft layer narrows
+// ElectionRTT to int, so without its ceiling a value at or above 2^63 becomes
+// a NEGATIVE int.
 //
-// They are also the three highest-consequence rules in the file by their own
-// comments: an ElectionRTT at or above 2^63 narrows to a NEGATIVE int and
-// PANICS StartShard, and a ReplicaID above 2^32 silently truncates the
-// proposal-key packing so an applied entry can complete another replica's
-// unrelated pending request.
-//
-// Each is pinned at the boundary in both directions, so an off-by-one in
-// either guard fails too.
+// Each is pinned at the boundary in both directions, so an off-by-one in any
+// guard fails too. A HeartbeatRTT of MaxInt32 passes its own ceiling and is
+// then refused by the ratio rule.
 
 func TestConfig_Validate_ReplicaIDCeiling(t *testing.T) {
 	t.Run("at the uint32 maximum is accepted", func(t *testing.T) {
@@ -51,8 +47,8 @@ func TestConfig_Validate_TickCeilings(t *testing.T) {
 	t.Run("HeartbeatRTT above MaxInt32 is refused", func(t *testing.T) {
 		c := validConfig()
 		c.HeartbeatRTT = uint64(math.MaxInt32) + 1
-		// ElectionRTT must stay above HeartbeatRTT or the ratio rule fires
-		// first and the test would pin the wrong guard.
+		// The HeartbeatRTT ceiling is checked before the ElectionRTT ceiling
+		// and the ratio rule, so the refusal names HeartbeatRTT.
 		c.ElectionRTT = math.MaxUint64
 		assertValidationError(t, c.Validate(), "HeartbeatRTT")
 	})
@@ -98,9 +94,9 @@ func TestConfig_Validate_ElectionHeartbeatMargin(t *testing.T) {
 		assertValidationError(t, c.Validate(), "ElectionRTT")
 	})
 	t.Run("a huge HeartbeatRTT does not wrap", func(t *testing.T) {
-		// The rule divides ElectionRTT rather than doubling HeartbeatRTT
-		// precisely so 2*HeartbeatRTT cannot overflow uint64. That choice is
-		// untested otherwise.
+		// MaxInt32 is the largest HeartbeatRTT that reaches the ratio rule;
+		// twice that value fits in uint64. The refusal names ElectionRTT, so
+		// the HeartbeatRTT ceiling accepted the value.
 		c := validConfig()
 		c.HeartbeatRTT = math.MaxInt32
 		c.ElectionRTT = 10

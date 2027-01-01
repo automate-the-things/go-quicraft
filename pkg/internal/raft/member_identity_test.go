@@ -24,11 +24,10 @@ import (
 // TestValidateConfigChange_RejectsSpellingVariantDuplicateAddress pins that the
 // duplicate-address check compares canonical endpoints.
 //
-// Under a literal string compare, "10.0.0.5:5001" and "10.0.0.05:5001" — or an
-// uppercase hostname, or the long form of an IPv6 literal — would be two
+// Under a literal string compare, "10.0.0.5:5001" and "[::ffff:10.0.0.5]:5001"
+// — or an uppercase hostname, or the long form of an IPv6 literal — would be two
 // distinct members to the configuration validator and ONE host to
-// x509.VerifyHostname, which is what the receive-side gate ultimately
-// matches on. Two committed replica IDs the certificate cannot tell apart is
+// x509.VerifyHostname. Two committed replica IDs the certificate cannot tell apart is
 // exactly the forgery the duplicate check exists to prevent: the single host
 // behind them casts two votes and advances two match indices.
 //
@@ -95,7 +94,7 @@ func TestValidateConfigChange_RejectsSpellingVariantDuplicateAddress(t *testing.
 
 // TestMemberBinding_ReportsASharedSpellingVariantAsNonExclusive is the
 // receive-side half. Validation refuses to CREATE a spelling-variant duplicate,
-// but a shard seeded through StartShard or restored from an older snapshot can
+// but a shard restored from an older snapshot can
 // already hold one, so the sender binding must fail closed on it rather than
 // assume validation ran.
 func TestMemberBinding_ReportsASharedSpellingVariantAsNonExclusive(t *testing.T) {
@@ -172,9 +171,9 @@ func TestValidateConfigChange_RejectsDuplicateMemberIdentity(t *testing.T) {
 		}
 	})
 
-	// An add carrying NO identity is allowed: that is the pre-identity
-	// behaviour, and refusing it would make an upgraded binary unable to serve
-	// the API every existing caller uses.
+	// An add carrying NO identity is allowed while
+	// config.Config.RequireMemberIdentities is off, as on a host without a
+	// transport. With it on the add is refused with ErrMemberIdentityRequired.
 	t.Run("empty identity allowed", func(t *testing.T) {
 		p := newTestPeer(t, testConfig(), proto.State{}, base)
 		cc := proto.ConfigChange{Type: proto.AddNode, ReplicaID: 4, Address: "10.0.0.4:5001"}
@@ -192,9 +191,10 @@ func TestValidateConfigChange_RejectsDuplicateMemberIdentity(t *testing.T) {
 // The "no identity leaves an existing one alone" case is the load-bearing one.
 // An AddNode with an empty identity is produced by restart replay, by follower
 // re-application, and by the StartShard members-map seed, so clearing on empty
-// would silently downgrade a migrated replica back to address-only
-// authorization — a downgrade an attacker could induce by getting any
-// identity-less config change committed for the victim.
+// would silently unbind a migrated replica, and a member with no committed
+// identity has its quorum-bearing messages refused — an outage an attacker
+// could induce by getting any identity-less config change committed for the
+// victim.
 func TestMembershipApply_IdentityReachesTheBindingThroughConsensus(t *testing.T) {
 	const identity = "spki:cccc"
 	m := newMembership(proto.Membership{

@@ -62,7 +62,7 @@ func TestFIPSEnabledOffValue(t *testing.T) {
 
 // TestFIPSConstrainsDataPathCipher verifies that FIPS mode forces
 // AES-256-GCM from SelectOptimalAlgorithm regardless of AES-NI, and that
-// BarrierConfig.validate refuses the non-approved ChaCha20 family. The REASON
+// BarrierConfig.Validate refuses the non-approved ChaCha20 family. The REASON
 // it is refused differs by build — policy in a normal build, absence in a
 // -tags fips one — which is what assertChaChaRefusedUnderFIPS captures.
 func TestFIPSConstrainsDataPathCipher(t *testing.T) {

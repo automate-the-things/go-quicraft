@@ -306,8 +306,8 @@ func TestSegmentFilenameFormat(t *testing.T) {
 	}
 }
 
-// TestSegmentSizeTracking verifies that Size() reports the number of bytes
-// written to the segment.
+// TestSegmentSizeTracking verifies that Size() is zero for an empty segment
+// and grows with each write.
 func TestSegmentSizeTracking(t *testing.T) {
 	dir := t.TempDir()
 	blockSize := 1024
@@ -359,7 +359,7 @@ func TestWriteToFullSegment(t *testing.T) {
 	}
 	defer seg.Close()
 
-	// Fill the segment.
+	// Fill all but one byte of the first of the segment's two blocks.
 	data := make([]byte, blockSize-recordHeaderSize-1)
 	_, err = seg.Write(data)
 	if err != nil {
@@ -459,7 +459,7 @@ func TestMultipleRecordsAcrossBlocks(t *testing.T) {
 		t.Fatalf("createSegment: unexpected error: %v", err)
 	}
 
-	// Write records that each fill exactly one block's payload.
+	// Write records that each leave one byte of a block's payload free.
 	count := 10
 	expected := make([][]byte, count)
 	for i := 0; i < count; i++ {
@@ -717,8 +717,8 @@ func TestDiscardPendingResetsBlockBuffer(t *testing.T) {
 	}
 
 	// After DiscardPending the open block must preserve its pre-batch content
-	// (bytes [0:cleanBlockOffset], i.e. record1, which the prior Sync made
-	// durable and which will be re-flushed verbatim) while everything written
+	// (bytes [0:cleanBlockOffset], i.e. record1 and its sync mark, which are
+	// on disk and are not written again) while everything written
 	// during the rolled-back batch (bytes at/after cleanBlockOffset) is zeroed.
 	for i := cleanBlockOffset; i < len(seg.blockBuf); i++ {
 		if seg.blockBuf[i] != 0 {

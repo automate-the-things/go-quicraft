@@ -21,7 +21,8 @@ import (
 // was refused before anything was written: Path already holds a snapshot.dat
 // (Err is fs.ErrExist, so errors.Is(err, fs.ErrExist) holds), or looking Path
 // up failed with something other than not-exist (Err is that failure, since
-// the destination may still hold a published pair), or Path is not in clean
+// the destination may still hold a published pair), both checked only when
+// Path is named snapshot.dat and a snapshot.meta sits beside the source, or Path is not in clean
 // form (Err is fs.ErrInvalid: a ".." after a symlinked component would put
 // the data and its snapshot.meta in different directories; pass
 // filepath.Clean of the intended, symlink-resolved path). An unclean source
@@ -29,7 +30,8 @@ import (
 // directory. It is part of the root-key rotation runbook
 // (docs/seal-barrier/user.md), with ReencryptSnapshotFile.
 type SnapshotDestinationError struct {
-	// Path is the refused destination.
+	// Path is the refused destination, or the source when the source path is
+	// the one not in clean form.
 	Path string
 	// Err is fs.ErrExist, the lookup failure, or fs.ErrInvalid for a path
 	// that is not in clean form (filepath.Clean would change it).
@@ -47,8 +49,10 @@ func (e *SnapshotDestinationError) Unwrap() error { return e.Err }
 
 // SnapshotCommittedNotDurableError reports a snapshot re-encryption whose
 // destination is COMMITTED but not yet DURABLE: the rename succeeded, so
-// dstPath already holds the migrated artifact sealed at Epoch, and only the
-// directory fsync that makes the rename survive a crash failed.
+// dstPath already holds the migrated artifact sealed at Epoch, and what
+// failed is stamping its snapshot.meta again (which opens and reads the
+// published file) or the directory fsync that makes the rename survive a
+// crash.
 //
 // It exists because the (epoch, error) pair ReencryptSnapshotFile returns is
 // unenforceable on its own. Every caller writes `if err != nil { return 0, err
@@ -72,7 +76,8 @@ type SnapshotCommittedNotDurableError struct {
 	// plaintext destination. It is the value ReencryptSnapshotFile would have
 	// returned on success.
 	Epoch uint64
-	// Err is the underlying durability failure.
+	// Err is the underlying failure: any failure to stamp snapshot.meta again,
+	// an open or read of the published file included, or to fsync the directory.
 	Err error
 }
 
@@ -154,8 +159,9 @@ func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index ui
 // on any failure before the rename the temp file is removed and
 // srcPath/dstPath are left untouched.
 //
-// The ONE failure that does NOT leave dstPath untouched is a directory-fsync
-// failure AFTER the rename: dstPath already holds the new artifact, so the
+// The ONE failure that does NOT leave dstPath untouched is a failure AFTER the
+// rename, to stamp snapshot.meta again (an open or read of dstPath included) or
+// to fsync the directory: dstPath already holds the new artifact, so the
 // error is returned together with the real epoch (committed, not yet durable).
 // A caller that receives a non-zero epoch alongside an error must record that
 // epoch — dropping it lets the next DEK purge orphan the artifact's key — and
@@ -358,7 +364,7 @@ func checkReencryptPreconditions(srcPath, dstPath string, srcBarrier, dstBarrier
 	return nil
 }
 
-// reencryptSnapshotFileSized is ReencryptSnapshotFile over an injectable
+// reencryptSnapshotFileSized is ReencryptSnapshotFileSized over an injectable
 // filesystem. The exported entry point pins the os-backed one; tests supply a
 // fault-injecting implementation to exercise the crash-safety sequence.
 func reencryptSnapshotFileSized(fsys snapshotFS, srcPath, dstPath string, shardID, replicaID, index uint64,

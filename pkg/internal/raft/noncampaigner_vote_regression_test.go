@@ -28,7 +28,7 @@ import (
 // startElection returns early for observers, witnesses, self-removed replicas,
 // and role-mismatched replicas — none of them campaign. But tickFollower has
 // already zeroed electionTick on the way in, and randomizedElectionTimeout is
-// only redrawn on a role transition (which a non-campaigner never makes). So
+// only redrawn on a role or term transition, which a refused campaign is not. So
 // electionTick cycles 0..randomizedElectionTimeout forever, and if the branch
 // leaves leaderID naming the dead leader, the shared leader-lease test
 // (leaderID != noLeader && electionTick < electionTimeout) stays true for most
@@ -37,8 +37,8 @@ import (
 //
 // A witness's vote COUNTS toward the unified quorum, so this is not cosmetic:
 // after the only remaining voter's peer dies, the shard needs the witness's
-// vote to elect a new leader. This is the same defect the joining fix closed,
-// on the other non-campaigning branches.
+// vote to elect a new leader. The joining branch clears leaderID for the same
+// reason.
 
 // newWitnessFollowingLeader builds replica 3 as a WITNESS of the shard whose
 // voters are {1,2}, currently following leader 1 with its leader lease armed.

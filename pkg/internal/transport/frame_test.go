@@ -80,8 +80,7 @@ func TestWriteFrameAndReadFrameHeaderRoundTrip(t *testing.T) {
 // TestWriteFramePayloadTooLarge verifies that WriteFrame rejects payloads
 // exceeding MaxFrameSize.
 func TestWriteFramePayloadTooLarge(t *testing.T) {
-	// Create a fake large payload by using a large length value.
-	// We don't actually allocate 16MB+1 here; WriteFrame checks len(payload).
+	// One byte past the limit; WriteFrame checks len(payload).
 	payload := make([]byte, MaxFrameSize+1)
 	var buf bytes.Buffer
 	err := WriteFrame(&buf, payload, FlagNone)
@@ -370,8 +369,8 @@ func TestFrameConstantValues(t *testing.T) {
 // The exhaustive form is the point. A gate reading
 // `buf[2] < 1 || buf[2] > WireVersion` is the same test as equality
 // while WireVersion is 1 and becomes a compatibility WINDOW the moment the
-// constant moves. A table of hand-picked values passes against both shapes; a
-// sweep that asserts a single accepted value cannot.
+// constant moves. While WireVersion is 1 this sweep passes against both shapes;
+// once the constant moves it fails on the range form.
 func TestValidateFrameHeaderVersionIsExact(t *testing.T) {
 	accepted := 0
 	for v := 0; v < 256; v++ {
@@ -425,7 +424,7 @@ func TestValidateFrameHeaderVersionErrorIsUnchanged(t *testing.T) {
 // against both. The difference is entirely in what happens at the FIRST bump —
 // the range form silently becomes a compatibility window admitting every
 // version below the new one, which is the drift the pinning policy exists to
-// prevent, and it does so with no test failing to announce it.
+// prevent, and no input-driven test can report the range form before that bump.
 //
 // So the invariant is pinned where it actually lives, in the form of the
 // expression. This mirrors TestMembershipVersionNotDerivedFromWireVersion in
@@ -477,7 +476,7 @@ func TestValidateFrameHeaderVersionGateIsNotARange(t *testing.T) {
 	}
 }
 
-// BenchmarkMarshalFrame measures zero-copy frame serialization with a 1KB payload
+// BenchmarkMarshalFrame measures frame serialization with a 1KB payload
 // into a pre-allocated buffer. This is the hot path for outbound message framing.
 func BenchmarkMarshalFrame(b *testing.B) {
 	b.ReportAllocs()

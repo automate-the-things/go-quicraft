@@ -1,7 +1,6 @@
 package raft
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -74,6 +73,7 @@ func TestConfChangeMarker_FollowsReplacedTail(t *testing.T) {
 
 	r.becomeCandidate()
 	r.becomeLeader()
+	commitOwnTermEntry(t, r)
 	if err := r.step(addNodeProposal(t)); err != nil {
 		t.Fatalf("membership change rejected after the overwritten tail: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestConfChangeMarker_KeepsUnappliedChangeBelowConflict(t *testing.T) {
 
 	r.becomeCandidate()
 	r.becomeLeader()
-	if err := r.step(addNodeProposal(t)); !errors.Is(err, ErrPendingConfigChange) {
+	if err := r.step(addNodeProposal(t)); !refusedAsPending(err) {
 		t.Fatalf("membership change accepted over an unapplied config change: %v", err)
 	}
 }
@@ -115,7 +115,7 @@ func TestConfChangeMarker_KeepsReplacementChangeUnapplied(t *testing.T) {
 
 	r.becomeCandidate()
 	r.becomeLeader()
-	if err := r.step(addNodeProposal(t)); !errors.Is(err, ErrPendingConfigChange) {
+	if err := r.step(addNodeProposal(t)); !refusedAsPending(err) {
 		t.Fatalf("membership change accepted over the unapplied replacement config change: %v", err)
 	}
 }

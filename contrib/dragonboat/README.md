@@ -1,7 +1,7 @@
 # contrib/dragonboat
 
 > **Status: REFERENCE** · Scope: the Dragonboat-compatible shim over QuicRaft in
-> this directory · Last verified: 2026-12-24
+> this directory · Last verified: 2026-12-27
 
 A [Dragonboat](https://github.com/lni/dragonboat) v4 compatible layer for
 [QuicRaft](../../README.md). Its `NodeHost` exposes Dragonboat's method names
@@ -28,8 +28,9 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   Dragonboat, stores the Raft log and snapshots as plaintext
   (`quicraft.WithoutEncryption`). `NewNodeHostWithOptions` also takes
   `quicraft.HostOption` values; they must state the at-rest encryption
-  (`quicraft.WithBarrier` or `quicraft.WithoutEncryption`), and the
-  constructor fails with a `NodeHostConstructionError` if they state neither.
+  (`quicraft.WithBarrier`, `quicraft.WithShardBarriers` or
+  `quicraft.WithoutEncryption`), and the constructor fails with a
+  `NodeHostConstructionError` if they state none of them.
 - The `NodeHost` surface, method by method, is in
   [NodeHost methods](#nodehost-methods) below.
 - `NAReadLocalNode` behaves as in Dragonboat v4: after a completed
@@ -47,6 +48,9 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
     ignored.
   - `config.NodeHostConfig.MaxSendQueueSize` and `MaxReceiveQueueSize` are
     accepted and ignored. QuicRaft sizes its transport queues itself.
+  - `config.Config.CheckQuorum` has no effect. The check is always on: a leader
+    that hears no majority within an election timeout steps down, also when the
+    field is `false`, its default.
   - External snapshot files. A state machine that adds a file to the
     `ISnapshotFileCollection` during `SaveSnapshot` fails the snapshot with
     `statemachine.ErrSnapshotFilesNotSupported` rather than producing one

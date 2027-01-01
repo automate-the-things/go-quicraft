@@ -23,7 +23,7 @@ import (
 
 // TestFaultLinearizabilityKeepsSeedsOfPassingRuns pins the verbose flag of
 // `make ci-fault-linearizability` (#1535). Without -v (or -json) `go test`
-// in package-list mode prints nothing of a passing package, so a green run
+// in package-list mode prints only the ok line of a passing package, so a green run
 // loses the netfault seed and history lines its cases t.Logf: the seeded run
 // docs/SPEC.md (consensus-fault-evidence) requires would leave no seed behind.
 func TestFaultLinearizabilityKeepsSeedsOfPassingRuns(t *testing.T) {

@@ -174,7 +174,7 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 	// What each job may do. Only plan (an interrupted release) and publish
 	// hold a token that can push a tag.
 	for name, permissions := range map[string]map[string]string{
-		"plan":    {"contents": "write", "packages": "write"},
+		"plan":    {"actions": "read", "contents": "write", "packages": "write"},
 		"build":   {"contents": "read", "packages": "write"},
 		"sign":    {},
 		"publish": {"contents": "write", "packages": "write"},

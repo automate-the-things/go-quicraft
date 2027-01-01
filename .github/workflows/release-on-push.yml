@@ -1,6 +1,14 @@
-# release-on-push: v1.0. One -alpha release per green push to main, tagged
+# release-on-push: v1.2. One -alpha release per green push to main, tagged
 # only after its release gates passed. scripts/release-publish.sh does the
 # planning and the publishing; failure-issue.yml reports a failed release.
+#
+# v1.2: the next alpha is PATCH + 1 on the highest tag that is not a release
+# candidate (release-publish.sh v1.5). With v1.0.9-alpha and v1.1.0-rc.1 it is
+# v1.0.10-alpha. A commit that a candidate or a stable tag names or contains
+# gets no alpha.
+#
+# v1.1 (2026-12-26): a push that changes documentation only gets no
+# release (release-publish.sh v1.3); plan reads the CI runs (actions: read).
 #
 #   plan     publishes the checked draft of an earlier run that died after its
 #            tag, if there is one; then the commit and the version it will get
@@ -67,6 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read           # the CI runs of the commits before a docs-only one
       contents: write         # a draft release is readable only with write
       packages: write         # the image tags of an interrupted release
     outputs:
@@ -180,7 +189,10 @@ jobs:
           set -euo pipefail
           test -n "$APPROVED"
           work="$(mktemp -d .release-images.XXXXXX)"
-          trap 'rm -rf "$work"' EXIT
+          # The containers are created to copy files out of the images and are
+          # never started.
+          boxes=()
+          trap 'rm -rf "${work:?}"; if [ "${#boxes[@]}" -gt 0 ]; then docker rm -f -v "${boxes[@]}"; fi' EXIT
           output="$RUNNER_TEMP/release-image-sboms"
           mkdir "$output"
           for family in toolchain integration; do
@@ -200,13 +212,21 @@ jobs:
               trivy image --input "$archive" --ignore-unfixed --skip-dirs /opt/go/mod --severity CRITICAL,HIGH --exit-code 1
             scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
               trivy image --input "$archive" --format cyclonedx > "$work/$family.json"
+            # Each GPL and LGPL component gets the address of its source, or
+            # the release stops here, before the push.
+            box="$(docker create "$id")"
+            boxes+=("$box")
+            docker cp "$box:/lib/apk/db/installed" "$work/$family.packages"
+            docker cp "$box:/etc/apk/repositories" "$work/$family.repositories"
+            python3 scripts/release-sbom.py image "$work/$family.json" \
+              "$work/$family.packages" "$work/$family.repositories" "$work/$family.sources.json"
             jq -e --arg id "$id" --arg commit "$APPROVED" '
               select(.bomFormat == "CycloneDX" and .metadata.component.type == "container")
               | .metadata.component.properties += [
                   {"name": "go-quicraft:image-id", "value": $id},
                   {"name": "go-quicraft:source-commit", "value": $commit}
                 ]
-              ' "$work/$family.json" > "$output/$family.cdx.json"
+              ' "$work/$family.sources.json" > "$output/$family.cdx.json"
             rm "$archive"
             case "$family" in
               toolchain) echo "TOOLCHAIN_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;

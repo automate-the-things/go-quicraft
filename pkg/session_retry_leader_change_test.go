@@ -119,7 +119,8 @@ func newSessionRetryCluster(t *testing.T) *sessionRetryCluster {
 	return c
 }
 
-// leader waits for a leader every host agrees on and returns its index.
+// leader waits until exactly one host reports itself leader and returns that
+// host's index.
 func (c *sessionRetryCluster) leader() int {
 	c.t.Helper()
 	idx := -1

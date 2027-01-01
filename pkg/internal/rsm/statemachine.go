@@ -82,8 +82,9 @@ func (t SMType) TypeCode() uint64 {
 	return uint64(t)
 }
 
-// defaultMaxExpirePerCheckpoint is the maximum number of sessions to expire
-// at each deterministic expiry checkpoint (see Apply). Capping the count
+// defaultMaxExpirePerCheckpoint is the smallest cap on the number of sessions
+// to expire at each deterministic expiry checkpoint (see Apply);
+// maxExpirePerCheckpoint raises it for a large table. Capping the count
 // amortizes the O(sessions) expiry scan. The cap is keyed to a fixed index
 // RANGE (one checkpoint per inactivity window), not to the number of Apply
 // calls, so the same committed-entry sequence expires the same sessions at the
@@ -101,8 +102,10 @@ const defaultMaxExpirePerCheckpoint = 64
 // to reach that state, and the recovery constant is three orders of magnitude
 // larger than the failure that caused it.
 //
-// Scaling to MaxTotalSessions/8 bounds the drain at 8 windows for ANY
-// configured capacity while keeping the amortised scan small. The value is
+// Scaling to MaxTotalSessions/8, rounded down, bounds the drain at 8 windows,
+// or 9 when the capacity is not a multiple of 8, while keeping the amortised
+// scan small. The cap stops at math.MaxInt32, so a capacity whose eighth is
+// larger drains MaxInt32 sessions per window and can take more. The value is
 // derived from the REPLICATED policy, so every replica computes the same cap
 // from the same committed state and expiry stays deterministic; ExpireSessions
 // already sorts candidates before truncating to the cap, so which sessions are
@@ -121,8 +124,8 @@ func (s *StateMachine) maxExpirePerCheckpoint() int {
 // StateMachine wraps a user-implemented state machine with session
 // deduplication, entry conversion, and snapshot coordination. The
 // type switch on the underlying SM happens once at construction time;
-// all subsequent calls go through direct method calls on the concrete
-// wrapper type.
+// all subsequent calls go through the smWrapper interface to the wrapper
+// chosen there.
 type StateMachine struct {
 	sm          smWrapper
 	smType      SMType
@@ -133,7 +136,7 @@ type StateMachine struct {
 	replicaID   uint64
 
 	// sessionPolicy is the session configuration the apply path is CURRENTLY
-	// evaluating: the expiry threshold and the two session-manager limits.
+	// evaluating: the expiry threshold and the three session-manager limits.
 	// It is the shard's replicated policy whenever one is known, and
 	// localPolicy otherwise; refreshSessionPolicy maintains that.
 	//
@@ -142,8 +145,9 @@ type StateMachine struct {
 	// needs no synchronization of its own.
 	sessionPolicy proto.SessionPolicy
 
-	// localPolicy is this node's own configuration, used only while the shard
-	// has no replicated policy: a shard bootstrapped before the policy became
+	// localPolicy is this node's own configuration. A replicated policy is
+	// checked against it, and it is applied only while the shard has none: a
+	// shard bootstrapped before the policy became
 	// replicated state, or a join=true replica that has not yet received the
 	// shard's configuration. It is never preferred over a replicated value —
 	// that preference is exactly the divergence the replication closes.
@@ -194,7 +198,8 @@ type StateMachine struct {
 	indexMapBuf []int
 
 	// readGuard excludes Close from everything that calls into the underlying
-	// state machine, and — for the basic tier only — excludes reads
+	// state machine except Open and a streaming snapshot (streamGuard),
+	// and — for the basic tier only — excludes reads
 	// (Lookup/NALookup/NALookupBuf/GetHash) from Apply. Readers hold RLock for
 	// the duration of the call into the underlying state machine — and no
 	// longer, so no caller-held resource can pin it — which is what keeps the
@@ -206,8 +211,8 @@ type StateMachine struct {
 	// opposite contracts (lockApply):
 	//
 	//   - sm.StateMachine (SMTypeRegular): Apply takes the WRITE lock. That
-	//     tier promises "QuicRaft serializes all method calls -- Update and
-	//     Lookup are never called concurrently", and the promise is the whole
+	//     tier promises that Update never runs concurrently with any other
+	//     method, and the promise is the whole
 	//     point of the tier. The engine enforces the same premise for
 	//     snapshots: the snapshot pool sets the saving gate and drains applies
 	//     before a regular SM's whole-state save (see
@@ -312,13 +317,13 @@ var ErrApplyAborted = errors.New("rsm: snapshot refused after an aborted apply")
 // if the returned type does not match any known interface.
 //
 // The session policy governs apply: the expiry threshold segments the apply
-// path's checkpoint walk, and the two limits decide which registrations and
-// cached responses are admitted. All three must therefore be identical on
+// path's checkpoint walk, and the three limits decide which registrations and
+// cached responses are admitted. All four must therefore be identical on
 // every replica, which is why the shard REPLICATES them (proto.SessionPolicy)
 // and why the two arguments here are asymmetric:
 //
-//   - local is this node's own configuration. It is used only while the shard
-//     has no replicated policy of its own.
+//   - local is this node's own configuration. It is applied only while the
+//     shard has no replicated policy of its own.
 //   - replicated returns the shard's committed policy. Once it is set it must
 //     equal local: a disagreement is refused with ErrSessionPolicyMismatch,
 //     here when the policy is already known (every restart, and every
@@ -399,6 +404,25 @@ func (s *StateMachine) log() *slog.Logger {
 		return s.logger
 	}
 	return slog.Default()
+}
+
+// warnSessionEntry logs a warning about a session-managed entry and the error
+// it met, through supervise.LogContained: the logger is user code, and it must
+// not hold the apply path. The entry's fields are read before it returns,
+// because the engine recycles the entry's buffer after Apply.
+func (s *StateMachine) warnSessionEntry(msg string, entry *proto.Entry, err error) {
+	logger, shardID, replicaID := s.log(), s.shardID, s.replicaID
+	clientID, seriesID, index := entry.ClientID, entry.SeriesID, entry.Index
+	supervise.LogContained(func() {
+		logger.Warn(msg,
+			"shardID", shardID,
+			"replicaID", replicaID,
+			"clientID", clientID,
+			"seriesID", seriesID,
+			"index", index,
+			"error", err,
+		)
+	})
 }
 
 // effectiveSessionPolicy returns the policy the apply path must use: the
@@ -550,8 +574,9 @@ func (s *StateMachine) lockApply() {
 	if s.smType == SMTypeRegular {
 		// Readers registered in rlockContext go first: without this a
 		// continuous Update stream keeps a writer pending at every instant
-		// and a context-aware reader never gets the guard. The wait covers
-		// only the readers already registered, so it is bounded.
+		// and a context-aware reader never gets the guard. While it waits no
+		// apply holds the guard, so a new reader takes it without
+		// registering and the wait is bounded.
 		if drained := s.readWait.pending(); drained != nil {
 			<-drained
 		}
@@ -580,6 +605,8 @@ func (s *StateMachine) unlockApply() {
 //     remove the client from the session manager.
 //   - Normal session entries are deduplicated and forwarded to the user SM.
 //   - Non-session entries (clientID == 0) go directly to the user SM.
+//   - Config changes, the initial membership and non-session entries with an
+//     empty Cmd get a zero Result and never reach the user SM.
 //
 // The results slice must be pre-allocated with len(results) == len(entries).
 //
@@ -666,18 +693,19 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// down against its own counter (internal/engine, ErrApplyGap), stated as
 	// an upper bound rather than an equality because the two layers see
 	// different streams: the worker filters entries at or below its marker
-	// before checking, whereas an already-applied entry can reach here: the
-	// documented on-disk replay case. It is a no-op only for the applied
-	// index, which never moves back (advanceLastApplied); the entry is not
-	// filtered, so the user state machine's Update is called again for an
-	// entry at or below lastApplied and must tolerate it.
+	// before checking, whereas an already-applied entry can reach here on the
+	// documented on-disk replay path: it is accepted, reaches Update again,
+	// and does not move lastApplied.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
-		s.log().Error("rsm: committed entry gap before apply",
-			"shardID", s.shardID,
-			"replicaID", s.replicaID,
-			"last_applied", prev,
-			"batch_first_index", entries[0].Index,
-		)
+		logger, shardID, replicaID, first := s.log(), s.shardID, s.replicaID, entries[0].Index
+		supervise.LogContained(func() {
+			logger.Error("rsm: committed entry gap before apply",
+				"shardID", shardID,
+				"replicaID", replicaID,
+				"last_applied", prev,
+				"batch_first_index", first,
+			)
+		})
 		return ErrApplyGap
 	}
 
@@ -759,8 +787,9 @@ func (s *StateMachine) advanceLastApplied(idx uint64) {
 // applyBatch processes one contiguous run of committed entries through the
 // session lifecycle and the user state machine. It is the body of Apply,
 // invoked once per expiry-checkpoint segment (and exactly once on the
-// expiry-disabled fast path). It does NOT evaluate session expiry and does NOT
-// advance lastApplied — Apply owns both so their evaluation stays a pure
+// expiry-disabled fast path). It advances lastApplied at each flush to the
+// user SM. It does NOT evaluate session expiry — Apply owns that so its
+// evaluation stays a pure
 // function of the committed log rather than of segment boundaries. The caller
 // holds what lockApply acquires (readGuard in its tier's mode, then applyMu);
 // results must be pre-allocated with
@@ -833,8 +862,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 		// layer. They must NOT be forwarded to the user state machine — the
 		// membership change is applied by processConfigChanges in peer.go before
 		// entries reach here. Forwarding config change Cmd to the user SM would
-		// cause it to decode the config change wire format as an application op
-		// and return an UnknownOpError.
+		// cause it to decode the config change wire format as an application op.
 		//
 		// The bootstrap EntryInitialMembership at index 1 is skipped for the same
 		// reason: its Cmd is a marshaled Membership, not a user command, and the
@@ -850,7 +878,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 		// advance the commit index; it carries no user command and must NOT be
 		// forwarded to the user state machine (which would otherwise receive
 		// an empty Cmd and could panic or miscount). lastApplied still advances
-		// because the engine tracks the batch's last index regardless.
+		// because flush records every entry before its upTo, skipped or not.
 		if !entry.IsSessionManaged() && !entry.IsNewSessionRequest() &&
 			!entry.IsEndOfSessionRequest() && len(entry.Cmd) == 0 {
 			results[i] = sm.Result{}
@@ -904,7 +932,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			if err := s.sessions.Unregister(entry.ClientID); err != nil {
 				// Session not found — signal the same way as session-managed
 				// entries with an unregistered session so the host layer
-				// translates this to ErrSessionExpired → ErrRejected.
+				// translates this to ErrSessionExpired.
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 			} else {
 				results[i] = sm.Result{Value: entry.ClientID}
@@ -921,14 +949,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// Both conditions map to SESSION_EXPIRED per Raft PhD Figure 6.1, step 3:
 				// "Reply SESSION_EXPIRED if no record of clientId or if response
 				// for client's sequenceNum already discarded."
-				s.log().Warn("rsm: session error, returning SESSION_EXPIRED",
-					"shardID", s.shardID,
-					"replicaID", s.replicaID,
-					"clientID", entry.ClientID,
-					"seriesID", entry.SeriesID,
-					"index", entry.Index,
-					"error", err,
-				)
+				s.warnSessionEntry("rsm: session error, returning SESSION_EXPIRED", entry, err)
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 				continue
 			}
@@ -959,14 +980,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			// (index/series driven, no wall clock).
 			if err := s.sessions.CanRecord(
 				entry.ClientID, entry.RespondedTo, 0); err != nil {
-				s.log().Warn("rsm: session response cache full, returning SESSION_EXPIRED",
-					"shardID", s.shardID,
-					"replicaID", s.replicaID,
-					"clientID", entry.ClientID,
-					"seriesID", entry.SeriesID,
-					"index", entry.Index,
-					"error", err,
-				)
+				s.warnSessionEntry("rsm: session response cache full, returning SESSION_EXPIRED", entry, err)
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 				continue
 			}
@@ -1065,13 +1079,7 @@ func (s *StateMachine) flushSubBatch(entries []proto.Entry, results []sm.Result,
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				return err
 			}
-			s.log().Warn("rsm: session removed within apply batch, response not cached",
-				"shardID", s.shardID,
-				"replicaID", s.replicaID,
-				"clientID", entry.ClientID,
-				"seriesID", entry.SeriesID,
-				"index", entry.Index,
-			)
+			s.warnSessionEntry("rsm: session removed within apply batch, response not cached", entry, err)
 		}
 	}
 	return nil
@@ -1295,7 +1303,9 @@ func (s *StateMachine) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-
 // SaveSnapshotGated saves session + user SM state and invokes afterCapture
 // exactly once, after the consistent point-in-time is captured (session state
 // marshaled and, for concurrent/on-disk SMs, PrepareSnapshot completed) and
-// before the user SM snapshot streams. This lets the engine hold the apply gate
+// before the user SM snapshot streams. For a regular SM the whole save is the
+// capture, so afterCapture runs once the save has succeeded. This lets the
+// engine hold the apply gate
 // only across the capture — which reads the session manager (never safe for
 // concurrent use) and, for a regular SM, its in-memory state — and release it
 // so applies resume while an on-disk/concurrent snapshot streams its immutable
@@ -1445,8 +1455,11 @@ func (s *StateMachine) RecoverFromSnapshot(ctx context.Context, r io.Reader, sto
 	return nil
 }
 
-// Close releases resources held by both the session manager and the
-// user state machine.
+// Close waits for the applies, reads, hashes, recoveries and snapshot saves
+// (streaming included) in flight to return, then closes the user state machine
+// and returns its error. It does not wait for Open, which takes no guard:
+// callers must not run Open and Close concurrently. The session manager is
+// left as it is.
 func (s *StateMachine) Close() error {
 	// Acquire the write lock to block until all in-flight reads and applies
 	// release, then mark closed so anyone who was blocked acquiring the guard
@@ -1487,8 +1500,8 @@ func (s *StateMachine) LastApplied() uint64 {
 
 // SetLastApplied records idx as the index of the last applied entry. Every
 // path that RESUMES a state machine at a non-zero index must call it, because
-// nothing else sets this counter: the on-disk Open path seeds it from the SM's
-// own durable position and RecoverFromSnapshot sets it not at all (the session
+// nothing else sets this counter to that index: the on-disk Open path seeds it
+// from the SM's own durable position and RecoverFromSnapshot sets it not at all (the session
 // table travels in the snapshot stream; this counter does not).
 //
 // The two callers are the engine's snapshot pool, after RecoverFromSnapshot
@@ -1514,8 +1527,8 @@ func (s *StateMachine) SMType() SMType {
 // Sessions returns this state machine's session manager for INSPECTION.
 //
 // CONCURRENCY. session.Manager is not safe for concurrent use, and this hands
-// out the live one — the same object Apply, RecoverFromSnapshot and
-// SaveSnapshotGated mutate. Every method on it, including the read-only-looking
+// out the live one — the object Apply mutates, SaveSnapshotGated reads and
+// RecoverFromSnapshot replaces with a new one. Every method on it, including the read-only-looking
 // Count and IsRegistered, must therefore be called only when no Apply and no
 // snapshot save can be in flight for this shard: from a test that drives the
 // state machine directly, or from a shard the engine has quiesced. There is no

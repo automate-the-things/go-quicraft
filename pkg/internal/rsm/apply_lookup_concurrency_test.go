@@ -168,8 +168,8 @@ func await(done <-chan error) (bool, error) {
 // open inside the user SM would park the shard's Apply — and, through
 // sync.RWMutex's writer preference, every read that arrived after it.
 //
-// Observed with Apply holding readGuard.Lock on every tier: both the Apply and
-// the second Lookup below time out.
+// Observed with Apply holding readGuard.Lock on every tier: the Apply below
+// times out, and the test stops there.
 func TestLookupDoesNotBlockApplyOnConcurrentTiers(t *testing.T) {
 	concurrentTiers(t, func(t *testing.T, s *StateMachine, g *gateSM) {
 		slow := newPark()
@@ -342,7 +342,7 @@ func TestCloseWaitsForLookupOnConcurrentTiers(t *testing.T) {
 	})
 }
 
-// scanSM is a state machine whose Lookup takes a fixed span of CPU time, like
+// scanSM is a state machine whose Lookup spins for a fixed wall-clock time, like
 // a range scan or an export, and whose Update is trivial. It holds no lock of
 // its own: Update touches nothing Lookup reads.
 type scanSM struct{ scan time.Duration }

@@ -452,7 +452,7 @@ func TestDragonboat_RecoverPendingConfigChange(t *testing.T) {
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)}},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("expected ErrPendingConfigChange, got %v", err)
 	}
 
@@ -495,7 +495,7 @@ func TestDragonboat_RecoverDoublePendingConfigChange(t *testing.T) {
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(13)}},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("expected ErrPendingConfigChange for second uncommitted CC, got %v", err)
 	}
 }

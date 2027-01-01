@@ -18,6 +18,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -69,13 +73,8 @@ func (h *identityCapturingHandler) awaitIdentity(t *testing.T, d time.Duration) 
 // sender gate rests on.
 //
 // PeerAuth.Identity is what IsRemovedIdentity and the committed-sender check
-// consult; it is the fix for the msg.From quorum-forgery defect. Yet no test
-// asserted it was wired: all 41 PeerAuth references in this package's tests
-// are either `_ PeerAuth` in a handler signature or a literal `PeerAuth{}`
-// argument, so changing the construction site to `Identity: ""` left the suite
-// green. On a shard with committed identities that regression fails loudly, but
-// on an address-only shard it fails SILENTLY OPEN — a removed replica's
-// tombstone simply stops being enforced.
+// consult. The test sends a batch over a live mTLS connection and requires the
+// handler to receive the identity in the sender's certificate.
 //
 // The batch below carries an in-band From naming a DIFFERENT replica, so the
 // test also pins that the identity is taken from the connection rather than
@@ -111,22 +110,34 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 
 // TestListenerRefusesUnauthenticatedClients pins mandatory mTLS end to end.
 //
-// The existing coverage asserts on the struct FIELDS of the *tls.Config that
-// buildMTLSTLS returns — that ClientAuth is RequireAndVerifyClientCert, that
-// RootCAs is non-nil. That proves the config was built; it says nothing about
-// the config Start actually hands to Listen. Setting
-// serverTLS.ClientAuth = tls.NoClientCert at that call left every test in the
-// package passing, and no test anywhere dialled a live listener with a client
-// that genuinely lacks the property.
+// Asserting on the struct FIELDS of the *tls.Config that buildMTLSTLS returns
+// proves the config was built; it says nothing about the config Start actually
+// hands to Listen. This test dials a live listener with clients built from the
+// listener's own MTLSConfig, so they accept the listener, and each case differs
+// from an admitted client in one property. Each case passes only on the refusal
+// it names:
 //
-// NOTE on the QUIC subtlety this test is built around: under TLS 1.3 the
-// CLIENT finishes its handshake before the server has verified the client
-// certificate, so a successful dial does NOT mean admission. The verdict is
-// read from the server side — whether a batch reached the handler.
+//   - no-client-cert presents no certificate. The client observes the
+//     listener's certificate_required alert. Were a certificate not required in
+//     the handshake, refuseInboundPromiscuousCert would still refuse the
+//     connection after Accept, but with an application error, which fails here.
+//   - foreign-ca-leaf presents a leaf of another CA. The client observes the
+//     listener's unknown_ca alert, the result of its chain verification.
+//   - wrong-alpn offers another protocol. The client observes the listener's
+//     no_application_protocol alert.
+//   - tls12-only allows TLS 1.2 and no other version. The client observes its
+//     own TLS library's version error, as QUIC needs TLS 1.3. The error is made
+//     before the client sends anything, so this case does not test the listener.
+//
+// Under TLS 1.3 the CLIENT finishes its handshake before the server has
+// verified the client certificate, so a successful dial does NOT mean
+// admission: the alert can arrive as the dial's error or, later, as the close
+// cause of the connection. A timeout is neither, and fails the case.
 func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	h := newIdentityCapturingHandler()
-	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler())
+	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler(),
+		func(c *Config) { c.MTLSConfig = mtls })
 	defer cleanup()
 
 	good, err := buildMTLSTLS(mtls, nil)
@@ -141,34 +152,79 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	noCert := good.client.Clone()
 	noCert.Certificates = nil
 
-	foreignLeaf := foreign.client.Clone()
-	foreignLeaf.RootCAs = good.client.RootCAs
+	// The two test CAs have the same subject, so the client finds this leaf
+	// acceptable to the listener's CA list and does present it.
+	foreignLeaf := good.client.Clone()
+	foreignLeaf.Certificates = foreign.client.Certificates
 
 	wrongALPN := good.client.Clone()
 	wrongALPN.NextProtos = []string{"h3"}
 
+	// Both bounds: with the inherited minimum of TLS 1.3 the range would be
+	// empty, and any TLS stack refuses that, whether or not it speaks QUIC.
 	tls12 := good.client.Clone()
+	tls12.MinVersion = tls.VersionTLS12
 	tls12.MaxVersion = tls.VersionTLS12
+	// The library's error is the same for an empty range, so this tells the two
+	// apart: outside QUIC the configuration does offer a version.
+	if got := offeredTLSVersions(t, tls12); !slices.Equal(got, []uint16{tls.VersionTLS12}) {
+		t.Fatalf("the tls12-only client offers versions %#x outside QUIC, want only TLS 1.2", got)
+	}
 
 	// CONTROL FIRST: a correctly-configured peer IS admitted, so the negative
 	// cases below are verdicts rather than a blanket inability to connect.
 	before := h.countIdentities()
 	sender.Send([]proto.Message{{Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1}})
-	waitForCount(t, h, before+1, 5*time.Second, "the control peer was never admitted: every negative case "+
+	waitForCount(t, h, before+1, testDialTimeout, "the control peer was never admitted: every negative case "+
 		"below would then pass for the wrong reason")
 
+	// SECOND CONTROL: the unmodified client configuration is admitted over the
+	// same raw dial the negative cases use, so a fault in that dial or its frame
+	// cannot make them pass.
 	target := recv.Addr().String()
-	for name, cfg := range map[string]*tls.Config{
-		"no-client-cert":  noCert,
-		"foreign-ca-leaf": foreignLeaf,
-		"wrong-alpn":      wrongALPN,
-		"tls12-only":      tls12,
+	before = h.countIdentities()
+	if _, err := dialAndWriteFrame(t, good.client.Clone(), target); err != nil {
+		t.Fatalf("the raw dial with the unmodified client configuration failed: %v", err)
+	}
+	waitForCount(t, h, before+1, testDialTimeout, "the raw dial with the unmodified client configuration "+
+		"was never admitted: every negative case below would then pass for the wrong reason")
+
+	// The TLS alerts of RFC 8446, Section 6. crypto/tls does not export them.
+	const (
+		alertUnknownCA             = 48
+		alertCertificateRequired   = 116
+		alertNoApplicationProtocol = 120
+	)
+	for name, tc := range map[string]struct {
+		cfg     *tls.Config
+		refused func(error) error
+	}{
+		"no-client-cert":  {noCert, refusedByListener(alertCertificateRequired)},
+		"foreign-ca-leaf": {foreignLeaf, refusedByListener(alertUnknownCA)},
+		"wrong-alpn":      {wrongALPN, refusedByListener(alertNoApplicationProtocol)},
+		"tls12-only":      {tls12, refusedByOwnTLSVersion},
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := h.countIdentities()
-			dialAndWriteBestEffort(t, cfg, target)
-			// Allow a wrongly-admitted batch time to arrive.
-			time.Sleep(300 * time.Millisecond) // kept: a batch that must never arrive has no event to wait on
+			conn, err := dialAndWriteFrame(t, tc.cfg, target)
+			if conn != nil {
+				// The dial succeeded, so the verdict is the close cause. An
+				// error of the later steps is at most a consequence of it.
+				select {
+				case <-conn.Context().Done():
+					err = context.Cause(conn.Context())
+				case <-time.After(testDialTimeout):
+					t.Fatalf("the listener did not refuse a %s client: the connection "+
+						"is still open (stream error: %v)", name, err)
+				}
+			}
+			if verdict := tc.refused(err); verdict != nil {
+				t.Fatalf("a %s client was not refused as expected: %v", name, verdict)
+			}
+			// No batch can arrive after this point, so there is nothing to wait
+			// for. A TLS alert means that the listener's handshake failed, and
+			// quic-go gives only a connection with a completed handshake to
+			// Accept, where the transport first gets hold of it.
 			if got := h.countIdentities(); got != start {
 				t.Fatalf("a %s client delivered a batch to the handler: "+
 					"mandatory mTLS is enforced only in the struct the config "+
@@ -178,24 +234,86 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	}
 }
 
-// dialAndWriteBestEffort attempts a QUIC dial with cfg and, if it connects,
-// writes one well-formed message frame. Every failure is expected for the
-// negative cases and is therefore not an assertion — the assertion is made on
-// the SERVER side by the caller.
-func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
+// refusedByListener returns a check that an error is the given TLS alert, sent
+// by the remote end.
+func refusedByListener(alert quic.TransportErrorCode) func(error) error {
+	const cryptoErrorBase = 0x100 // RFC 9001, Section 4.8
+	want := cryptoErrorBase + alert
+	return func(err error) error {
+		var te *quic.TransportError
+		if !errors.As(err, &te) || !te.Remote || te.ErrorCode != want {
+			return fmt.Errorf("got %v, want the remote transport error %#x", err, uint64(want))
+		}
+		return nil
+	}
+}
+
+// refusedByOwnTLSVersion checks that err is the local error of a client whose
+// configuration allows no TLS version that QUIC can use. crypto/tls has no
+// error value for it, and the alert code is the generic internal_error, so the
+// text decides. A range that is empty even without QUIC gives the same text.
+func refusedByOwnTLSVersion(err error) error {
+	var te *quic.TransportError
+	if !errors.As(err, &te) || te.Remote || !strings.Contains(te.Error(), "no supported versions") {
+		return fmt.Errorf("got %v, want the client's own TLS version error", err)
+	}
+	return nil
+}
+
+// offeredTLSVersions returns the versions a client with cfg offers in the
+// ClientHello of a TLS connection without QUIC, or none when it sends no
+// ClientHello.
+func offeredTLSVersions(t *testing.T, cfg *tls.Config) []uint16 {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testDialTimeout)
 	defer cancel()
 
-	conn, err := quic.DialAddr(ctx, target, cfg, nil)
-	if err != nil {
-		return // refused at handshake: the desired outcome
+	cfg = cfg.Clone()
+	cfg.ServerName = "localhost" // quic-go takes it from the address it dials
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = serverConn.Close() }()
+	clientDone := make(chan error, 1)
+	go func() {
+		err := tls.Client(clientConn, cfg).HandshakeContext(ctx)
+		_ = clientConn.Close() // ends the server's read when no ClientHello was sent
+		clientDone <- err
+	}()
+
+	var offered []uint16
+	errSeen := errors.New("ClientHello seen")
+	serverErr := tls.Server(serverConn, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offered = slices.Clone(hello.SupportedVersions)
+			return nil, errSeen
+		},
+	}).HandshakeContext(ctx)
+	clientErr := <-clientDone
+	if !errors.Is(serverErr, errSeen) {
+		t.Logf("no ClientHello: client error %v, server error %v", clientErr, serverErr)
 	}
-	defer func() { _ = conn.CloseWithError(0, "test") }()
+	return offered
+}
+
+// dialAndWriteFrame dials target with cfg and writes one well-formed message
+// frame. The error names the step that failed. The connection is nil only when
+// the dial failed. It stays open until the test ends: closing it right after
+// the write could discard the frame before the listener reads it.
+func dialAndWriteFrame(t *testing.T, cfg *tls.Config, target string) (*quic.Conn, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testDialTimeout)
+	defer cancel()
+
+	// quic-go's default handshake limits are shorter than testDialTimeout.
+	conn, err := quic.DialAddr(ctx, target, cfg, &quic.Config{HandshakeIdleTimeout: testDialTimeout})
+	if err != nil {
+		return nil, fmt.Errorf("dial: %w", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test") })
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return
+		return conn, fmt.Errorf("open stream: %w", err)
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -207,15 +325,20 @@ func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
 	payload := make([]byte, batch.Size())
 	n, err := batch.MarshalTo(payload)
 	if err != nil {
-		return
+		return conn, fmt.Errorf("marshal batch: %w", err)
 	}
 	frame := make([]byte, FrameHeaderSize+n)
 	written, err := MarshalFrame(frame, payload[:n], FlagNone)
 	if err != nil {
-		return
+		return conn, fmt.Errorf("marshal frame: %w", err)
 	}
-	_ = stream.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, _ = stream.Write(frame[:written])
+	if err := stream.SetWriteDeadline(time.Now().Add(testDialTimeout)); err != nil {
+		return conn, fmt.Errorf("set write deadline: %w", err)
+	}
+	if _, err := stream.Write(frame[:written]); err != nil {
+		return conn, fmt.Errorf("write frame: %w", err)
+	}
+	return conn, nil
 }
 
 func (h *identityCapturingHandler) countIdentities() int {
@@ -260,7 +383,7 @@ func peerVisibleCloseError(t *testing.T, conn *quic.Conn, timeout time.Duration)
 //
 // The phrase travels verbatim — quic-go's PackApplicationClose copies
 // ErrorMessage straight onto the wire, and only TLS-alert (crypto) closes have
-// their reason stripped — so "peer certificate revoked" was the readable answer
+// their reason stripped — so "peer certificate revoked" would be the readable answer
 // to a question the peer should have to work for. The precise verdict is still
 // logged locally at each close site; only the wire copy is removed.
 //

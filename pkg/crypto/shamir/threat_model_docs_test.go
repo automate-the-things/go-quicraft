@@ -24,8 +24,8 @@ var backtickName = regexp.MustCompile("`((?:[A-Za-z_][A-Za-z0-9_]*\\.)?[A-Za-z_]
 
 // notFunctionNames are the backticked words of the checked threat model text
 // that are not function names, each with the reason. Any other backticked
-// identifier there is read as a function name and must be an exported function
-// of this package.
+// identifier there, unless another package qualifies it, is read as a function
+// name and must be an exported function of this package.
 var notFunctionNames = map[string]string{
 	"shamir": "the package's own name",
 	"With":   "the allocator-taking suffix in \"the `With` forms\"",

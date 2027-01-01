@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-12-25
+> configuration surface · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -154,8 +154,9 @@ binary, have them present before the process starts and keep them present.
 it admits peers whose status cannot be determined, so a revoked node can keep
 connecting by making the responder look unreachable.
 
-CRLs hot-reload on content change, so replacing the file is enough; no restart
-and no signal. Live connections are re-checked every 30 seconds, so a revoked
+CRL files are read and verified again at every `CheckInterval` (60s), so
+replacing the file is enough; no restart and no signal. The content hash only
+decides whether `CRL reloaded` is logged. Live connections are re-checked every 30 seconds, so a revoked
 peer loses its existing sessions too.
 
 ## Task: size the limits
@@ -205,9 +206,8 @@ Two things people get wrong:
   `sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`. To keep
   them after a reboot, put the two settings in a file in `/etc/sysctl.d/`.
 
-Leave `Enable0RTT` off. 0-RTT data is replayable, the transport never sends
-early data, and it refuses message frames and snapshots that arrive over it,
-so turning it on buys nothing.
+Early data (0-RTT) is not available, and no setting enables it: every
+reconnect is a full handshake.
 
 ## Task: watch the right signals
 
@@ -227,29 +227,85 @@ The transport's internals are not exported. You see it through the
 - **`OnConnectionFailed`** fires when a dial fails after its address resolved,
   TLS refusals included, and, with a nil `Err`, when the 30-second sweep finds
   an established outbound connection dead; a loss that a send notices first is
-  followed by a re-dial without this event. A peer name that does not resolve
-  delivers no event: a dropped message batch shows as `IncMessagesDropped` with
+  followed by a re-dial without this event. A peer name that does not resolve,
+  or a target without a host such as `":5000"`, delivers no event: a dropped message batch shows as `IncMessagesDropped` with
   `stream_unavailable` and a DEBUG log line, and a snapshot that cannot be sent
   shows as the WARN log line `snapshot send failed`.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
   peer-verification exchange refused, in either direction: a proof that is
   missing, malformed, too large or of an unknown version, a hook that refuses
-  or fails, an exchange that runs out of time with the connection still open, a
-  0-RTT connection, and a peer that refused this host
+  or fails, an exchange that runs out of time with the connection still open,
+  and a peer that refused this host
   (`PeerVerificationRefusedByPeer`). It does not fire when the connection itself
   ends during the exchange: the peer closed it, the network was lost, or this
   host is stopping. Such a connection is still not admitted, but it is not
   logged or counted as a protocol violation; a dial that ends this way is
   reported to `OnConnectionFailed` only. See the next task.
 
+## Task: refuse connections before the handshake
+
+**Not in 1.0.0-rc.2.** Builds of `main` after it have this setting.
+
+A TLS handshake costs CPU even when the peer has no valid certificate. To spend
+none on addresses that have no business with the host, set an admission check:
+
+```go
+// memberAddrs admits the addresses it holds.
+type memberAddrs struct {
+	allowed atomic.Pointer[map[string]bool] // "ip:port" of each peer
+}
+
+func (m *memberAddrs) AdmitConnection(remote net.Addr) error {
+	if (*m.allowed.Load())[remote.String()] {
+		return nil
+	}
+	return errNotAMember // your error
+}
+
+check := &memberAddrs{}
+check.allowed.Store(&peers) // before NewHost: the check can be asked at once
+cfg.TransportConfig.AdmissionCheck = check
+```
+
+Things to plan for:
+
+- **It is a filter on top of mTLS, not a replacement.** The source address of a
+  UDP packet can be forged. The check only decides who may try the handshake.
+- **Match what this host sees.** A peer's address is the UDP address it listens
+  on, unless address translation changes it on the way; then compare the IP
+  only, or the translated address.
+- **Answer from memory.** New connections are checked one at a time, so a check
+  that does a DNS lookup or a network call holds up every other peer that is
+  connecting.
+- **It covers one direction.** This host still dials a peer it refuses. A
+  member the check refuses by mistake cannot send this host votes or
+  acknowledgments, so a wrong list can cost a shard its quorum.
+- **A refusal is not final.** A refused member dials again at its next send, so
+  once the check admits it, it connects and catches up without a restart. Its
+  host reports each refused dial to `OnConnectionFailed`.
+- **Live connections are not checked again.** To drop a peer that is already
+  connected, change the answer first, then close its connections
+  ([Task: cut one member off](#task-cut-one-member-off)).
+
+The contract is in the API guide: [Admission check](api.md#admission-check).
+
 ## Task: verify every peer with a hook
 
-**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
-has no `WithPeerVerifier`, so the code below does not compile against it.
+**Not in 1.0.0-rc.2.** Builds of `main` after it have these hooks; 1.0.0-rc.2
+has no `WithPeerVerifier` and no `WithPeerAuthenticator`, so the code below
+does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
-own PKI. Supply one hook when you build the host:
+own PKI. There are two kinds of hook, and a host takes one:
+
+- **`WithPeerVerifier`** when one message from each end is enough: a proof over
+  a value the transport hands you.
+- **`WithPeerAuthenticator`** when each end must first send a request that the
+  other answers, or when the hook derives its own values from the TLS session,
+  as the exported authenticators of RFC 9261 do.
+
+### With a `PeerVerifier`
 
 ```go
 host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
@@ -264,12 +320,34 @@ to the side that made it refuses the peer: its connection is closed and none
 of its Raft messages is processed. The API guide names the error and the
 reasons: [Peer verification](api.md#peer-verification).
 
-Things to plan for:
+### With a `PeerAuthenticator`
 
-- **Every member needs the hook, from the start.** A host with a hook and a
-  host without one refuse each other in both directions, so a running cluster
-  cannot be converted by rolling restart: while the restarted nodes run the
-  hook and the others do not, the two groups cannot reach each other, and a
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerAuthenticator(a))
+```
+
+`a` is a `quicraft.PeerAuthenticator`. On every connection each end calls
+`a.Begin` with its role and the TLS state of that connection, then uses what
+`Begin` returned: `Request` makes the request this end sends, `Authenticate`
+answers the peer's request, and `Verify` checks the peer's answer. A missing
+or refused answer refuses the peer in the same way as a missing or refused
+proof.
+
+The transport hands your bytes over and never reads them, so your hook must
+bind each authenticator to its connection. Make it cover the request it
+answers, an exporter value of the role that sends it, and the certificate that
+end presented; a request must carry a fresh random context and the role of its
+sender. Leave one out, and an authenticator from another connection, or your
+own one sent back to you, can pass.
+
+### What to plan for
+
+- **Every member runs the same version of the hook, from the start.** A host
+  with a hook and a host without one refuse each other in both directions, and
+  so do a host with a `PeerVerifier` and one with a `PeerAuthenticator`. A
+  running cluster therefore cannot be converted by rolling restart, neither to
+  a hook nor from one version to the other: while the restarted nodes run the
+  new hook and the others do not, the two groups cannot reach each other, and a
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
@@ -277,8 +355,11 @@ Things to plan for:
   5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
   `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
   another. A signer that takes more than about 2.5 seconds refuses every peer
-  (`PeerVerificationTimedOut`). A node that restarts makes one proof for each
-  peer in each direction at once, so measure the signer under that load.
+  (`PeerVerificationTimedOut`). With a `PeerAuthenticator` both ends' `Begin`,
+  `Request`, `Authenticate` and `Verify` share that same timeout, over two
+  round trips. A node that restarts makes one proof, or one request and one
+  authenticator, for each peer in each direction at once, so measure your hook
+  under that load.
 - **Checked once per connection.** A proof is not checked again while the
   connection lives. To cut a peer off later and keep it a member, make the
   hook refuse its identity, then close its connections (next task). To cut
@@ -290,8 +371,10 @@ Things to plan for:
   peer, the direction, the reason and the hook's own error. The peer is told
   only that it was refused.
 
-`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
-without a transport (`ErrPeerVerifierWithoutTransport`).
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`,
+`ErrNilPeerAuthenticator`), both hooks together (`ErrPeerHookConflict`) and a
+hook on a host without a transport (`ErrPeerVerifierWithoutTransport`,
+`ErrPeerAuthenticatorWithoutTransport`).
 
 ## Task: cut one member off
 
@@ -308,7 +391,8 @@ registered when the call looked for connections of its kind (dialed or accepted)
 is not closed, but its `Verify` starts after that look, which can be before the
 call returns, and sees the new answer. In `Verify`,
 `quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
-`Host.NodeIdentity()` reports. The call closes connections with that one
+`Host.NodeIdentity()` reports; a `PeerAuthenticator` reads the same leaf from
+`PeerConnection.TLS.VerifiedChains[0][0]`. The call closes connections with that one
 member only, in both directions, and only on the host it runs on; call it on
 every host to cut the member off from all of them. A string that is not an
 identity returns `ErrInvalidNodeIdentity`.
@@ -370,7 +454,7 @@ go-quicraft is a library, so the build tag and the environment belong to your
 binary:
 
 ```bash
-GOFIPS140=latest go build -tags fips -o your-service ./cmd/your-service
+GOFIPS140=v1.26.0 go build -tags fips -o your-service ./cmd/your-service
 GODEBUG=fips140=only ./your-service
 ```
 
@@ -406,7 +490,8 @@ depth, and you want it anyway:
    environment or stored metadata can reach them. Untagged, they are present
    and refused at runtime (`ErrKDFNotFIPSApproved`). Absence beats refusal,
    and this is the only combination the project's gate tests.
-3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140`. `on` loads the
+3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140=v1.26.0`, the
+   certified module version. `on` loads the
    module but still permits non-approved algorithms, so it proves less than it looks.
 4. **Revocation `Mode: "crl"`.** This is the one that is easy to miss, because
    the default (`any`) reaches OCSP whenever a responder URL is configured.
@@ -548,7 +633,11 @@ one peer at once can still be packed into one frame of up to 16 MiB.
 `MaxSnapshotReceiveMemory` bound. Snapshot transfers use their own streams
 outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them. The rate applies to each transfer, so the total is
-the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default.
+the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default. A transfer
+is held in memory, and one sending host gets ceil(n/2) of the n receive slots
+and the same share of `MaxSnapshotReceiveMemory` (512 MiB by default); a larger
+snapshot is refused on every attempt. Set `MaxSnapshotReceiveMemory` to more
+than about twice your largest snapshot.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
 Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this

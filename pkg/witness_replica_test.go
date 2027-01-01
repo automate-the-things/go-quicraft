@@ -37,6 +37,11 @@ import (
 
 const witnessReplicaShard uint64 = 1
 
+// witnessReplicaWait bounds each wait of the witness quorum test. A wait
+// returns as soon as its condition holds, so the bound is only reached when
+// the shard is stuck, not when the host is slow.
+const witnessReplicaWait = 2 * time.Minute
+
 // witnessCountingSM counts the user entries (non-empty commands) it applies.
 type witnessCountingSM struct {
 	mockStateMachine
@@ -114,7 +119,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	leader := func() int {
 		t.Helper()
 		found := -1
-		if !waitUntil(20*time.Second, func() bool {
+		if !waitUntil(witnessReplicaWait, func() bool {
 			for i, n := range nodes[:2] {
 				if n.host == nil {
 					continue
@@ -133,7 +138,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	propose := func(tag string) {
 		t.Helper()
 		var lastErr error
-		if waitUntil(20*time.Second, func() bool {
+		if waitUntil(witnessReplicaWait, func() bool {
 			n := nodes[leader()]
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -144,19 +149,42 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		}
 		t.Fatalf("proposal %q never committed: %v", tag, lastErr)
 	}
+	// addWitness returns the shard's answer to the add. A leader that has not
+	// committed an entry of its term, and a replica that lost the leadership
+	// after leader() picked it, refuse correctly without judging the add: the
+	// read fails with ErrReadIndexNotReady or ErrNotLeader, the add with
+	// ErrNotLeader, ErrRejected or ErrStaleConfigChange. Only these are tried
+	// again; any other error, the witness policy's among them, is the answer.
+	//
+	// An add that failed after its hand-off to raft may still commit, so every
+	// attempt reads the membership first: a replica that is in it was added.
+	// The add is bound to the ConfigChangeID of that read, so a leader refuses
+	// the repeat while the first add is pending (ErrRejected) and when it has
+	// committed since the read (ErrStaleConfigChange).
 	addWitness := func(replicaID uint64, addr, identity string) error {
 		t.Helper()
-		h := nodes[leader()].host
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		m, err := h.SyncGetShardMembership(ctx, witnessReplicaShard)
-		if err != nil {
-			return err
-		}
-		// A transport host refuses an add that commits no identity, so the
-		// identity-carrying form of SyncRequestAddWitness is the one to use.
-		return h.SyncRequestAddWitnessWithIdentity(ctx, witnessReplicaShard,
-			replicaID, addr, identity, m.ConfigChangeID)
+		var lastErr error
+		waitUntil(witnessReplicaWait, func() bool {
+			h := nodes[leader()].host
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			m, err := h.SyncGetShardMembership(ctx, witnessReplicaShard)
+			if err != nil {
+				lastErr = err
+				return !errors.Is(err, ErrReadIndexNotReady) && !errors.Is(err, ErrNotLeader)
+			}
+			if _, added := m.Witnesses[replicaID]; added {
+				lastErr = nil
+				return true
+			}
+			// A transport host refuses an add that commits no identity, so the
+			// identity-carrying form of SyncRequestAddWitness is the one to use.
+			lastErr = h.SyncRequestAddWitnessWithIdentity(ctx, witnessReplicaShard,
+				replicaID, addr, identity, m.ConfigChangeID, WithBoundConfigChangeIndex())
+			return !MaybeApplied(lastErr) && !errors.Is(lastErr, ErrNotLeader) &&
+				!errors.Is(lastErr, ErrRejected) && !errors.Is(lastErr, ErrStaleConfigChange)
+		})
+		return lastErr
 	}
 
 	propose("before-witness")
@@ -178,7 +206,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 
 	// Stop the leading full replica: the survivor needs the witness's vote to
 	// become leader and its ack to commit.
-	stopped := leader()
+	stopped := leaderWithCaughtUpPeer(t, nodes)
 	survivor := 1 - stopped
 	nodes[stopped].host.Close()
 	nodes[stopped].host = nil
@@ -200,7 +228,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		t.Fatalf("ShardInfo (leader): %v", err)
 	}
 	var witnessApplied uint64
-	if !waitUntil(20*time.Second, func() bool {
+	if !waitUntil(witnessReplicaWait, func() bool {
 		wi, werr := nodes[2].host.ShardInfo(witnessReplicaShard)
 		if werr != nil {
 			return false
@@ -232,6 +260,163 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	}
 	if !errors.Is(addErr, ErrTooManyWitnesses) && !errors.Is(addErr, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("adding witnesses ended with %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", addErr)
+	}
+}
+
+// leaderWithCaughtUpPeer returns the index of the leading full replica once
+// the other full replica has applied every entry the leader has applied.
+//
+// Two of the three voters commit an entry, so the leader and the witness can
+// commit one the other full replica does not hold. If the leader stops then,
+// the witness has the newer log and refuses its vote to the survivor, and a
+// witness never campaigns: the shard has no leader until the stopped replica
+// returns.
+func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode) int {
+	t.Helper()
+	info := func(i int) (*ShardInfo, error) {
+		return nodes[i].host.ShardInfo(witnessReplicaShard)
+	}
+	read := func(ctx context.Context, i int) error {
+		_, err := nodes[i].host.SyncRead(ctx, witnessReplicaShard, "k")
+		return err
+	}
+	lead, applied, err := caughtUpLeader(witnessReplicaWait, info, read)
+	if lead < 0 {
+		t.Fatalf("no full replica became leader (last error: %v)", err)
+	}
+	if err != nil {
+		t.Fatalf("full replica %d applied index %d, the leader, replica %d, applied %d: the replicas never agreed under one leader (last error: %v)",
+			2-lead, applied[1-lead], lead+1, applied[lead], err)
+	}
+	return lead
+}
+
+// caughtUpLeader chooses between the full replicas 0 and 1: it returns the one
+// that leads once the other has applied all the leader had applied after a
+// linearizable read, with both applied indexes. info reports a replica's view
+// of the shard and read runs the read on it. When wait ends first, the error
+// is that of the last attempt, and the replica is -1 if none ever led.
+//
+// The read returns once the leader has applied an entry of its own term, so
+// its applied index then covers all it inherited or appended on its election.
+// That holds for the term the read ran in. The term is therefore taken before
+// the read, and an attempt counts only if the replica still leads in it after
+// the last comparison: a replica that lost the leadership and won it again has
+// appended an entry that the applied index may not cover.
+func caughtUpLeader(wait time.Duration, info func(replica int) (*ShardInfo, error),
+	read func(ctx context.Context, replica int) error) (lead int, applied [2]uint64, err error) {
+	deadline := time.Now().Add(wait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	attempt := func() error {
+		var term uint64
+		found := false
+		noLeader := errors.New("no full replica leads the shard")
+		for i := range applied {
+			v, err := info(i)
+			if err != nil {
+				noLeader = err
+				continue
+			}
+			if v.IsLeader {
+				lead, term, found = i, v.Term, true
+				break
+			}
+		}
+		if !found {
+			return noLeader
+		}
+		// leads returns the leader's view while it leads in that term.
+		leads := func() (*ShardInfo, error) {
+			v, err := info(lead)
+			if err != nil {
+				return nil, err
+			}
+			if !v.IsLeader || v.Term != term {
+				return nil, fmt.Errorf("replica %d no longer leads in term %d", lead+1, term)
+			}
+			return v, nil
+		}
+
+		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+		defer rcancel()
+		if err := read(rctx, lead); err != nil {
+			return err
+		}
+		v, err := leads()
+		if err != nil {
+			return err
+		}
+		applied[lead] = v.LastApplied
+
+		var stop error
+		if !waitUntil(time.Until(deadline), func() bool {
+			p, err := info(1 - lead)
+			if err != nil {
+				stop = err
+				return true
+			}
+			applied[1-lead] = p.LastApplied
+			_, stop = leads()
+			return stop != nil || p.LastApplied >= applied[lead]
+		}) {
+			return errors.New("the other full replica stayed behind")
+		}
+		return stop
+	}
+
+	lead = -1
+	waitUntil(wait, func() bool {
+		err = attempt()
+		return err == nil
+	})
+	return lead, applied, err
+}
+
+// TestCaughtUpLeader_TermChangeStartsANewAttempt checks that a replica that
+// wins the leadership again during an attempt is not taken as caught up with
+// its peer: its applied index is then still the one of the earlier term, while
+// its log holds the first entry of the new one.
+func TestCaughtUpLeader_TermChangeStartsANewAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringRead bool
+	}{
+		{"before the read's index is taken", true},
+		{"before the peer is compared", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Replica 0 leads in term 3 and both have applied index 10. The
+			// election in term 4 appends index 11, which the second read
+			// finds applied.
+			term, applied, reads := uint64(3), uint64(10), 0
+			info := func(i int) (*ShardInfo, error) {
+				if i == 1 && !tc.duringRead {
+					term = 4
+				}
+				return &ShardInfo{IsLeader: i == 0, Term: term, LastApplied: applied}, nil
+			}
+			read := func(context.Context, int) error {
+				reads++
+				if reads > 1 {
+					applied = 11
+				} else if tc.duringRead {
+					term = 4
+				}
+				return nil
+			}
+			lead, got, err := caughtUpLeader(time.Minute, info, read)
+			if err != nil {
+				t.Fatalf("caughtUpLeader: %v", err)
+			}
+			if reads != 2 {
+				t.Fatalf("the leader was accepted after %d reads, want 2: one per attempt", reads)
+			}
+			if want := [2]uint64{11, 11}; lead != 0 || got != want {
+				t.Fatalf("caughtUpLeader = replica %d, applied %v, want replica 0, applied %v", lead, got, want)
+			}
+		})
 	}
 }
 
@@ -350,7 +535,6 @@ func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, 
 	n := c.nodes[observerID-1]
 	addReplica4AsWitness(t, c, n)
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -829,7 +1013,6 @@ func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
 		return &lookupGateSM{entered: &entered, release: release}
 	}
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, create, scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -997,12 +1180,13 @@ func (r *roleSubstitute) toWitness() bool {
 // the read paths against a node state whose Peer is in a mismatched role
 // (case a: the read is refused and the lookup never runs) or is moved into
 // one by the lookup itself (case b: the answer is dropped). SyncRead and
-// SyncReadBuf see the substitute only after their read index, through
-// syncReadLookupHook; StaleReadBuf and FollowerRead see it from the start.
+// SyncReadBuf register their read index on the substitute, and in case a its
+// Peer changes role only once that index is applied, in syncReadLookupHook, so
+// that the check before the lookup is the one that refuses them. StaleReadBuf
+// and FollowerRead find the Peer in the mismatched role from the start.
 func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
@@ -1066,16 +1250,14 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 				var latched atomic.Bool
 				if moved {
 					sub.sm.onLookup = func() { latched.Store(sub.toWitness()) }
-				} else if !sub.toWitness() {
-					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
-				}
-				install := func() { h.nodes.Store(uint64(1), sub.ns) }
-				if rd.viaHook {
-					syncReadLookupHook.Store(&install)
+				} else if rd.viaHook {
+					toWitness := func() { latched.Store(sub.toWitness()) }
+					syncReadLookupHook.Store(&toWitness)
 					defer syncReadLookupHook.Store(nil)
 				} else {
-					install()
+					latched.Store(sub.toWitness())
 				}
+				h.nodes.Store(uint64(1), sub.ns)
 				defer restore()
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1088,14 +1270,13 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 					t.Fatalf("%s returned %v with the refusal, want nil", name, v)
 				}
 				lookups := sub.sm.lookups.Load()
-				if moved {
-					if lookups == 0 {
-						t.Fatalf("%s never ran the lookup that moves the role", name)
-					}
-					if !latched.Load() {
-						t.Fatal("fixture: the lookup did not latch the witness membership")
-					}
-				} else if lookups != 0 {
+				if moved && lookups == 0 {
+					t.Fatalf("%s never ran the lookup that moves the role", name)
+				}
+				if !latched.Load() {
+					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
+				}
+				if !moved && lookups != 0 {
 					t.Fatalf("%s ran %d lookups on a replica in a mismatched role, want 0", name, lookups)
 				}
 			})

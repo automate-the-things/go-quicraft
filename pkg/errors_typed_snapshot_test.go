@@ -23,7 +23,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// TestSnapshotReceive_ValidationCausesAreTyped pins that the three validation
+// TestSnapshotReceive_ValidationCausesAreTyped pins that the size and chunk-set
 // refusals carried inside a SnapshotReceiveError are typed errors, reachable by errors.As with their fields: a caller can tell a truncated or
 // forged size from a defective chunk set, and which chunk, without reading
 // the message.
