@@ -36,6 +36,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **0-rtt-policy** — early data (0-RTT) is not available: no setting enables it, no session is resumed, and a node neither sends nor accepts it — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
 - **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — done
+- **pre-handshake-admission** — a host's admission check is asked for every inbound connection before the TLS handshake — [#2087](../../issues/2087) — done
 - **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **pq-key-exchange** — the handshake offers a post-quantum hybrid group first, in both builds — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
 - **wire-protocol** — fixed-layout binary wire format — [0.1.0-alpha](CHANGELOG.md) — done
@@ -89,10 +90,12 @@ No SPEC feature is next.
 
 ## Later
 
-- **pre-handshake-admission** — a host's admission check asked for every inbound connection before the TLS handshake; consumer go-quicbaas, through go-qrdb — [#2087](../../issues/2087) — open
 - **member-admission** — an embedder's optional checks decide what a member may propose through another host and which members may lead; additive, nothing released changes; consumer go-qrdb — [#2360](../../issues/2360), [plan](docs/plans/2360.md) — open
+- **long-link-evidence** — runs of a group over three sites, and the election and heartbeat times for a link's round trip; test work, nothing released changes; consumer go-qrdb — [#2436](../../issues/2436), [plan](docs/plans/2436.md) — open
+- **snapshot-send-rate** — a limit on what a host sends in snapshots; additive, nothing released changes; consumer go-qrdb — [#2420](../../issues/2420), [plan](docs/plans/2420.md) — open
 - **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
 - **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028), [plan](docs/plans/2028.md) — open
+- **dial-by-identity** — a member is dialled by the identity membership records, without a host name in its certificate; off by default, nothing released changes; consumer go-qrdb — [#2442](../../issues/2442), [plan](docs/plans/2442.md) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 

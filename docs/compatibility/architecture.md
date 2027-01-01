@@ -314,9 +314,10 @@ under the rules of questions 2 to 5.
    notes name the break, the reason and what to use instead. An approved break
    must be an entry of the list of approved breaks, with the surface, the exact
    change, the release, the reason, what to use instead and the reference of
-   the approval. A gate accepts exactly that change, an entry that matches no
-   difference fails the build, the project owner approves each change to the
-   list, and regenerating a golden file accepts no break. The list is slice 7
+   the approval. A gate accepts exactly that change. Until its release an entry that
+   matches no difference fails the build; then it stays in the list as the
+   record, for the gates that compare with older releases. The project owner
+   approves each entry, and regenerating a golden file accepts no break. The list is slice 7
    of [plan 1720](../plans/1720.md). *Why:* the
    [Go modules reference](https://go.dev/ref/mod) requires packages with one
    import path to stay backward compatible, and a `/vN` suffix from v2.
