@@ -591,11 +591,13 @@ keep single proposals under that size too. The
 setting bounds each message, not each frame: several messages queued for
 one peer at once can still be packed into one frame of up to 16 MiB.
 
-**A recovering follower saturates the link.** That is what
-`MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives` and
-`MaxSnapshotReceiveMemory` bound. Snapshot transfers use their own streams
+**A recovering follower saturates the link.** On the sending host,
+`MaxSnapshotSendRate` limits all its snapshot transfers together; the default, 0,
+is no limit (see [Tune snapshot transfer](../snapshots/user.md#tune-snapshot-transfer)).
+On the receiving host, `MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives`
+and `MaxSnapshotReceiveMemory` bound it. Snapshot transfers use their own streams
 outside the stream pool, so they do not block replication, but they use the
-bandwidth you allow them. The rate applies to each transfer, so the total is
+bandwidth you allow them. The receive rate applies to each transfer, so the total is
 the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default. A transfer
 is held in memory, and one sending host gets ceil(n/2) of the n receive slots
 and the same share of `MaxSnapshotReceiveMemory` (512 MiB by default); a larger

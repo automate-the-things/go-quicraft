@@ -268,8 +268,11 @@ A peer must not be able to make this process allocate by asserting a size.
   `MaxSnapshotReceiveRate` (256 MB/s) bound snapshot receives independently,
   with per-peer sub-limits: a transfer is held in memory, and one peer gets
   ceil(n/2) of the n slots and the same share of the memory (512 MiB at the
-  defaults), so a larger snapshot is refused on every attempt. The rate paces each transfer separately, so the
-  host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
+  defaults), so a larger snapshot is refused on every attempt. The records of
+  the chunks and one frame buffer for each transfer have an allowance of their
+  own on top: one sixty-fourth of the memory, and 512 KiB for each transfer. The
+  rate paces each transfer separately, so the host-wide ceiling is the rate
+  times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.
 - `StreamReadIdleTimeout` (30s) bounds how long a read waits at a clean frame
