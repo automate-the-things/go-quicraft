@@ -72,7 +72,12 @@ func newMemberCheckCluster(t *testing.T, compression config.CompressionType, adm
 	for i := range 4 {
 		id := uint64(i + 1)
 		n := &observerNode{walDir: t.TempDir(), nodeHostDir: t.TempDir(), addr: "127.0.0.1:0", leaf: leaves[i]}
-		h, err := NewHost(observerHostConfig(n), WithoutEncryption(), WithMemberAdmission(admission(id)))
+		cfg := observerHostConfig(n)
+		// The cleanup closes the hosts one by one, and the last leader hands
+		// off to a voter that is gone already: without this it waits out the
+		// default of 30 s.
+		cfg.ShutdownTimeout = 500 * time.Millisecond
+		h, err := NewHost(cfg, WithoutEncryption(), WithMemberAdmission(admission(id)))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", id, err)
 		}
