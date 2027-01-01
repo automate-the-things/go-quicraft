@@ -1087,6 +1087,11 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
+// lookupSessionShard is the one shard lookup of ProposeSession. It is
+// Host.ShardInfo; tests replace it to order a stop of the shard right after
+// the lookup found it, which the public API cannot stage.
+var lookupSessionShard = (*quicraft.Host).ShardInfo
+
 // ProposeSession submits a session proposal (registration or
 // unregistration) asynchronously. Returns a RequestState that the caller
 // polls for the result. In dragonboat, this is used to register or
@@ -1111,17 +1116,6 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 // dragonboat pattern) is an idempotent no-op, so the series never
 // regresses.
 func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Duration) (*RequestState, error) {
-	return nh.proposeSession(session, timeout, nh.host.ShardInfo)
-}
-
-// proposeSession is ProposeSession with the shard lookup passed in. lookup is
-// Host.ShardInfo; a test passes its own to order a stop right after the
-// shard was found.
-func (nh *NodeHost) proposeSession(
-	session *dbClient.Session,
-	timeout time.Duration,
-	lookup func(shardID uint64) (*quicraft.ShardInfo, error),
-) (*RequestState, error) {
 	if err := requireSession(session); err != nil {
 		return nil, err
 	}
@@ -1137,7 +1131,7 @@ func (nh *NodeHost) proposeSession(
 	// getShard check before the proposal is started. The on-disk rule uses
 	// the same answer: a second lookup could meet a stop that came after the
 	// first, and fail a call whose shard was found.
-	info, err := lookup(session.ShardID)
+	info, err := lookupSessionShard(nh.host, session.ShardID)
 	if err != nil {
 		return nil, translateError(err)
 	}

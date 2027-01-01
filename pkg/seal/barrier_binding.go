@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 
 	"github.com/jeremyhahn/go-enclave"
@@ -186,19 +187,115 @@ func (e *loggedCause) Error() string {
 	return resolveMembers(slog.AnyValue(e.err)).String()
 }
 
-// resolveMembers resolves v and, when that is a group, its members to any depth,
-// as the handlers of slog do. The group the cause returned stays as it is.
+// maxLogValues is how many LogValue methods resolveMembers calls along one path
+// into a value, as many as slog calls for one value.
+const maxLogValues = 100
+
+// maxLogValuesAfterCut is how many LogValue methods resolveMembers calls in all
+// after the first member it did not resolve further. Without it a form whose
+// groups branch would have too many paths to follow each to its limit.
+const maxLogValuesAfterCut = 1000
+
+// unresolvedText stands for a member that resolveMembers does not resolve
+// further.
+const unresolvedText = "(logged form not resolved further)"
+
+// resolveMembers resolves v and, when that is a group, its members, as the
+// handlers of slog do. Groups may be nested to any depth. unresolvedText stands
+// in place of a member that leads back to a value or group it is part of, that
+// more than maxLogValues LogValue calls lead to, or that is left when
+// maxLogValuesAfterCut is used up. The group the cause returned stays as it is.
 func resolveMembers(v slog.Value) slog.Value {
-	v = v.Resolve()
-	if v.Kind() != slog.KindGroup {
+	r := memberResolver{path: make(map[any]struct{}), left: maxLogValuesAfterCut}
+	return r.resolve(v, 0)
+}
+
+// memberResolver is the state of one resolveMembers call.
+type memberResolver struct {
+	// path holds the identity of each value and group that is being resolved.
+	path map[any]struct{}
+	// cut is set once a member was not resolved further; left is how many
+	// LogValue calls may follow.
+	cut  bool
+	left int
+}
+
+// groupIdentity identifies a group by the array that holds its members. Two
+// groups of one array with the same length have the same members.
+type groupIdentity struct {
+	first *slog.Attr
+	size  int
+}
+
+// resolve is resolveMembers for a value that calls LogValue calls led to.
+func (r *memberResolver) resolve(v slog.Value, calls int) slog.Value {
+	var identity any
+	switch v.Kind() {
+	case slog.KindLogValuer:
+		identity = v.Any()
+	case slog.KindGroup:
+		group := v.Group()
+		if len(group) == 0 {
+			return v
+		}
+		identity = groupIdentity{first: &group[0], size: len(group)}
+	default:
 		return v
+	}
+
+	// Comparable looks at the value too: an interface inside it may hold one
+	// that cannot be compared. Such a value has the limit on calls only.
+	if reflect.ValueOf(identity).Comparable() {
+		if _, ok := r.path[identity]; ok {
+			return r.unresolved()
+		}
+		r.path[identity] = struct{}{}
+		defer delete(r.path, identity)
+	}
+
+	if v.Kind() == slog.KindLogValuer {
+		if calls == maxLogValues || r.cut && r.left == 0 {
+			return r.unresolved()
+		}
+		if r.cut {
+			r.left--
+		}
+		return r.resolve(callLogValue(v.LogValuer()), calls+1)
 	}
 	members := slices.Clone(v.Group())
 	for i := range members {
-		members[i].Value = resolveMembers(members[i].Value)
+		members[i].Value = r.resolve(members[i].Value, calls)
 	}
 	return slog.GroupValue(members...)
 }
+
+// unresolved returns what stands for a member that is not resolved further.
+func (r *memberResolver) unresolved() slog.Value {
+	r.cut = true
+	return slog.StringValue(unresolvedText)
+}
+
+// callLogValue calls the LogValue method of v once. A panic of the method gives
+// the error that slog makes of it.
+func callLogValue(v slog.LogValuer) slog.Value {
+	result := slog.AnyValue(singleLogValue{v}).Resolve()
+	if single, ok := result.Any().(singleResult); ok {
+		return single.value
+	}
+	return result
+}
+
+// singleLogValue is a slog.LogValuer that hides the result of another one in a
+// singleResult, so that slog does not resolve it further.
+type singleLogValue struct{ of slog.LogValuer }
+
+// LogValue returns the result of the other LogValue method in a singleResult.
+func (s singleLogValue) LogValue() slog.Value {
+	return slog.AnyValue(singleResult{s.of.LogValue()})
+}
+
+// singleResult holds the result of one LogValue call.
+type singleResult struct{ value slog.Value }
 
 // Unwrap returns the cause.
 func (e *loggedCause) Unwrap() error {

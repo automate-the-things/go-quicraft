@@ -588,7 +588,7 @@ func v1StateMAC(t *testing.T, deploymentID uint64, s *SealedRootKey) []byte {
 // TestSealedStateMACReadWindowIsClosed pins the sealed-state MAC read window
 // (docs/compatibility, "The accept sets"): a tag computed by the right root key
 // at any encoding version other than sealedStateMACVersion and
-// previousSealedStateMACVersion (equal in v1.0) is refused with the error an
+// previousSealedStateMACVersion is refused with the error an
 // unauthenticated blob gets today. 1 is the retired v1 version byte.
 func TestSealedStateMACReadWindowIsClosed(t *testing.T) {
 	const deploymentID = 931

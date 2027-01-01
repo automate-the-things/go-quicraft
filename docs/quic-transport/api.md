@@ -278,10 +278,11 @@ the proof it received, with the peer's verified certificate chain (leaf first)
 and the value the peer proved over, to its `Verify`. A nil error accepts the
 peer. A proof is 1 to `quicraft.MaxPeerProofSize` (65,535) bytes the transport
 never reads: go-quicraft names no algorithm. Both calls run under the
-exchange's context, bounded by the transport's 5-second dial timeout, which
-both ends' calls and the handshake share, and may run
-concurrently for different connections; a call that outlives it refuses the
-peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
+exchange's context and may run concurrently for different connections. Each end
+has its own deadline of 5 seconds, the transport's dial timeout: the dialer's
+starts before the handshake, and the acceptor's starts when its side of the
+exchange starts. A call that outlives the deadline of its end refuses the peer.
+The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
 `EXPERIMENTAL quicraft peer proof v1 acceptor`, and the proof frame are fixed
 and versioned; see [Peer verification](engineering.md#peer-verification) and
 [Frame flags](engineering.md#frame-flags).
@@ -331,8 +332,11 @@ any Raft message is accepted:
 
 A nil error from `Verify` accepts the peer. The calls of one connection never
 overlap; calls for different connections may run concurrently. All of them run
-under the exchange's context: the handshake and both ends' calls share one
-5-second dial timeout, and a call that outlives it refuses the peer.
+under the exchange's context. Each end has its own deadline of 5 seconds, the
+transport's dial timeout: the dialer's starts before the handshake, and the
+acceptor's starts when its side of the exchange starts. Each end waits for the
+calls of the other under its own deadline, and a call that outlives the deadline
+of its end refuses the peer.
 
 A request is 1 to `quicraft.MaxPeerRequestSize` (65,535) bytes and an
 authenticator 1 to `quicraft.MaxPeerAuthenticatorSize` (262,144) bytes. The
