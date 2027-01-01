@@ -807,12 +807,14 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	sealed.LoadGeneration = firstLoadGeneration
 	// Record the algorithms. They are not recoverable from the data, and a
 	// barrier with no configured algorithm follows this record. StrategyNone
-	// uses none, so its marker keeps the earlier form.
-	params := defaultParameters(b.algorithm, initialEpoch).withKDF(b.config.KDF, initialEpoch).withMAC(b.config.MAC)
+	// uses none, so its marker keeps the earlier form, which has no place for a
+	// configured KDF or MAC.
+	params := defaultParameters(b.algorithm, initialEpoch)
 	if strategy.ID() == StrategyNone {
 		sealed.HKDFVersion = currentHKDFVersion
 		sealed.Algorithm = b.algorithm
 	} else {
+		params = params.withKDF(b.config.KDF, initialEpoch).withMAC(b.config.MAC)
 		writeParameters(sealed, params)
 	}
 	// Authenticate the metadata just written. Everything above this line is
@@ -1682,11 +1684,15 @@ func (b *Barrier) recordsAlgorithmLocked() bool {
 
 // writeFormLocked gives s, a private copy the caller stamps afterwards, the
 // current form with the record a and the configured MAC, or leaves its form as
-// writesCurrentFormLocked decides. It returns the algorithms s then names: a form
-// that is left has no place for a configured MAC. The caller must hold b.mu.
+// writesCurrentFormLocked decides. An epoch s opens above the barrier's takes the
+// configured KDF. It returns the algorithms s then names: a form that is left has
+// no place for a configured KDF or MAC. The caller must hold b.mu.
 func (b *Barrier) writeFormLocked(s *SealedRootKey, a *sealAlgorithms) *sealAlgorithms {
 	if !b.writesCurrentFormLocked(s) {
 		return a
+	}
+	if s.Epoch > b.epoch {
+		a = a.withKDF(b.config.KDF, s.Epoch)
 	}
 	a = a.withMAC(b.config.MAC)
 	writeParameters(s, a)
@@ -2966,12 +2972,13 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// reads it: the derivation here and the state MAC re-stamp in step 2. Neither
 	// borrow spans the sealing in step 1b, which may block on a provider.
 	//
-	// A configured KDF holds from the new epoch on; the epochs before keep theirs.
-	// A form that is left cannot name it, so its epochs keep the KDF of that form.
-	params := b.params
-	if b.writesCurrentFormLocked(b.sealed) {
-		params = params.withKDF(b.config.KDF, newEpoch)
-	}
+	// The state to persist is built first: the new epoch's key is derived with
+	// what its record names. The candidate is a private deep copy, so a failure
+	// below leaves the live state byte-for-byte unchanged.
+	candidate := cloneSealedRootKey(b.sealed)
+	candidate.Epoch = newEpoch
+	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
+	params := b.writeFormLocked(candidate, b.params)
 	var (
 		dek  []byte
 		aead cipher.AEAD
@@ -3008,14 +3015,9 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	}
 
 	// Step 2: persist the new sealed state BEFORE any of it becomes active.
-	// The candidate is a private deep copy, so a failed persist leaves the
-	// live state byte-for-byte unchanged; the persister gets its own copy it
-	// may retain. It runs with b.mu held and must not re-enter the barrier.
-	candidate := cloneSealedRootKey(b.sealed)
-	candidate.Epoch = newEpoch
-	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
-	// The last entry of the record holds for the new epoch too.
-	params = b.writeFormLocked(candidate, params)
+	// The persister gets its own copy of the candidate, which it may retain. It
+	// runs with b.mu held and must not re-enter the barrier.
+	//
 	// Re-authenticate the metadata: Epoch and KnownEpochs both changed, and a
 	// blob whose MAC still covered the OLD values would be rejected by the next
 	// Unseal (correctly — it would be indistinguishable from an edited one).
