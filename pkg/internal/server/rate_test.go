@@ -447,6 +447,49 @@ func TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce(t *testing.T) {
 	}
 }
 
+// TestInMemRateLimiter_ReleaseWithFiveTickReports pins the first tick a leader
+// admits on when its followers report every five ticks, an election timeout
+// shorter than the limiter's minimum time in one state: the tick after the
+// report below the release level, and never before the eleventh tick after it
+// began to refuse, because the minimum must be passed and not only reached.
+func TestInMemRateLimiter_ReleaseWithFiveTickReports(t *testing.T) {
+	const interval = 5
+	for _, tc := range []struct {
+		name        string
+		room        int // ticks after the limit at which the report names room
+		wantRelease int
+	}{
+		{"room in the first report", interval, 11},
+		{"room in the second report", 2 * interval, 11},
+		{"room in the third report", 3 * interval, 3*interval + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := NewInMemRateLimiter(100)
+			rl.SetReportInterval(interval)
+			rl.Tick()
+			rl.SetFollowerState(2, 1000)
+			if !rl.RateLimited() {
+				t.Fatal("not limited by a full follower")
+			}
+			// As the raft goroutine does: tick, evaluate, then take the
+			// reports that arrived.
+			for tick := 1; tick <= tc.wantRelease; tick++ {
+				rl.Tick()
+				if limited, want := rl.RateLimited(), tick < tc.wantRelease; limited != want {
+					t.Fatalf("limited = %t %d ticks after the limit, want the release at tick %d", limited, tick, tc.wantRelease)
+				}
+				if tick%interval == 0 {
+					size := uint64(1000)
+					if tick >= tc.room {
+						size = 10
+					}
+					rl.SetFollowerState(2, size)
+				}
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Benchmarks
 // ---------------------------------------------------------------------------

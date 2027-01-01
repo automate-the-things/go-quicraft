@@ -12585,10 +12585,10 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
 	}
-	// A paused replica, or one held on a sealed log write, leads nothing (see
-	// buildShardInfo): its last published progress is stale, so it answers
-	// as a follower does.
-	if engNode.IsSealHeld() {
+	// A paused replica, one held on a sealed log write, or a failed one leads
+	// nothing (see buildShardInfo): its last published progress is stale, so
+	// it answers as a follower does.
+	if engNode.IsSealHeld() || engNode.IsFailed() {
 		return RemotesDiag{Text: "not leader"}, nil
 	}
 	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
@@ -15168,6 +15168,12 @@ func (h *Host) loadNode(shardID uint64) (*nodeState, error) {
 	return ns, nil
 }
 
+// testHookBeforeShardHealth, when non-nil, is called by buildShardInfo after it
+// has read the shard's leadership, follower progress and failure latch, and
+// directly before it decides the reported health. Tests only; nil in
+// production.
+var testHookBeforeShardHealth func(shardID uint64)
+
 // buildShardInfo creates a ShardInfo snapshot from a nodeState.
 func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	ns.nodesMu.RLock()
@@ -15198,20 +15204,33 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// same way until the write is retried after the unseal: it steps, ticks
 	// and campaigns nothing, so its published leadership is as stale as a
 	// paused one's and is reported the same way.
-	frozen := paused || h.shardSealHeld(ns.shardID)
-	if frozen {
-		leaderID, isLeader = 0, false
-	}
+	engNode := h.engine.GetNode(ns.shardID)
+	frozen := paused || (engNode != nil && engNode.IsSealHeld())
 	// A frozen replica's last published follower progress describes a
 	// leadership it no longer exercises, so it reports none.
 	var replicas []ReplicaProgress
 	if !frozen {
-		replicas = h.replicaProgress(ns.shardID)
+		replicas = replicaProgress(engNode)
 	}
 	lastApplied := ns.lastApplied.Load()
+	// A replica whose failure latch has tripped is frozen for good, until the
+	// shard is reloaded. The latch is read once, after the leadership and the
+	// progress, and shardHealth gets that reading: a failure during the report
+	// shows as a failed shard that leads nothing or not at all, never as
+	// ShardError beside a leader.
+	failed := engNode != nil && engNode.IsFailed()
+	if failed {
+		frozen, replicas = true, nil
+	}
+	if frozen {
+		leaderID, isLeader = 0, false
+	}
 	var logMemory uint64
 	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
 		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
+	if testHookBeforeShardHealth != nil {
+		testHookBeforeShardHealth(ns.shardID)
 	}
 
 	return &ShardInfo{
@@ -15227,7 +15246,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		Pending:              pending,
 		LogMemory:            logMemory,
 		Nodes:                nodesCopy,
-		Health:               h.shardHealth(ns, leaderID, lastApplied),
+		Health:               shardHealth(ns, engNode, failed, leaderID, lastApplied),
 		LastApplied:          lastApplied,
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
@@ -15257,8 +15276,7 @@ func (h *Host) shardIsObserver(ns *nodeState) bool {
 // It reads the snapshot the step worker publishes rather than the Peer, so it
 // takes no raft lock: ShardInfo is an operator call and must not be able to
 // queue behind a SaveState.
-func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
-	engNode := h.engine.GetNode(shardID)
+func replicaProgress(engNode *engine.Node) []ReplicaProgress {
 	if engNode == nil {
 		return nil
 	}
@@ -15284,13 +15302,6 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 	return out
 }
 
-// shardSealHeld reports whether shardID's engine node is held on a log write
-// the sealed barrier refused (see engine.Node.IsSealHeld).
-func (h *Host) shardSealHeld(shardID uint64) bool {
-	engNode := h.engine.GetNode(shardID)
-	return engNode != nil && engNode.IsSealHeld()
-}
-
 // shardLaggingThreshold is the number of committed-but-unapplied entries at
 // which a loaded, led shard is reported as ShardLagging. It is deliberately
 // generous: a healthy shard under load carries a small apply backlog, so the
@@ -15303,13 +15314,15 @@ const shardLaggingThreshold uint64 = 1000
 // derived here from the engine node so that a wedged shard is not reported
 // as healthy. Only a stored ShardHealthy is refined — ShardUnloaded is a
 // terminal lifecycle state and must not be overridden.
-func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHealth {
+//
+// failed is the caller's one reading of engNode's failure latch, the same one
+// its leadership fields follow; shardHealth must not read the latch again.
+func shardHealth(ns *nodeState, engNode *engine.Node, failed bool, leaderID, lastApplied uint64) ShardHealth {
 	stored := ShardHealth(ns.health.Load())
 	if stored != ShardHealthy {
 		return stored
 	}
 
-	engNode := h.engine.GetNode(ns.shardID)
 	if engNode == nil {
 		// No engine node to derive live state from; report the stored value.
 		return stored
@@ -15317,7 +15330,7 @@ func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHea
 	// The engine trips node.failed on a Peer.Commit error or an apply gap
 	// (the shard failure latch). The shard is wedged at that point: every
 	// proposal times out, so HealthCheck must report degraded rather than ok.
-	if engNode.IsFailed() {
+	if failed {
 		return ShardError
 	}
 	// A snapshot gate is the most specific answer available: while it is up
