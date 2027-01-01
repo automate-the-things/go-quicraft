@@ -343,7 +343,6 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 		// the others. The limit of a step applies to the wait for each result.
 		rs, err := nh.Propose(session, buf, n*contractTimeout)
 		states = append(states, contractRequest(t, fmt.Sprintf("Propose %d", i), rs, err))
-		t.Cleanup(rs.Release)
 		for j := range buf {
 			buf[j] = 0xFF
 		}
@@ -635,12 +634,15 @@ func stopUnderRequests(t *testing.T, issue func(nh *NodeHost, sessions []*dbClie
 }
 
 // contractRequest returns the request of a submission, and fails the test when
-// the submission returned an error.
+// the submission returned an error. The request is released at the end of the
+// test, whatever ends it, also a failure before its result is awaited. Release
+// may be called again after awaitResult.
 func contractRequest(t testing.TB, what string, rs *RequestState, err error) *RequestState {
 	t.Helper()
 	if err != nil {
 		t.Fatalf("%s: %v", what, err)
 	}
+	t.Cleanup(rs.Release)
 	return rs
 }
 
@@ -785,7 +787,6 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 	stopUnderRequests(t, func(nh *NodeHost, sessions []*dbClient.Session) {
 		add := func(what string, rs *RequestState, err error, want func(RequestResult) bool) {
 			async = append(async, pending{what, contractRequest(t, what, rs, err), want})
-			t.Cleanup(rs.Release)
 		}
 		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
 		add("RequestAddNonVoting", rs, err, terminated)
