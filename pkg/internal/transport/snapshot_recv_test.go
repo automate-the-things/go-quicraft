@@ -3076,6 +3076,20 @@ func TestSnapshotReceive_LimitAllowsAPacedSender(t *testing.T) {
 	})
 }
 
+// TestSnapshotReceive_LimitAllowsASenderWithoutARate receives frames of 2 MiB
+// that each take nearly all of the 30 seconds the receiver waits for one. The
+// last one is short. A sender that has no rate set is asked for no more.
+func TestSnapshotReceive_LimitAllowsASenderWithoutARate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 12
+		x := newTestTransfer(1, (chunks-1)*config.MaxSnapshotSendChunkSize+1, config.MaxSnapshotSendChunkSize)
+		go x.receive(defaultSnapshotReceiver(t))
+		x.send(t, func(uint64, int) { time.Sleep(config.SnapshotChunkReadTimeout - time.Second) })
+		<-x.link.gone
+		x.checkReceived(t)
+	})
+}
+
 // TestSnapshotReceive_BelowTheLeastProgressEnds sends the same chunks at three
 // quarters of the least progress a receiver asks.
 func TestSnapshotReceive_BelowTheLeastProgressEnds(t *testing.T) {
