@@ -25,10 +25,11 @@ const (
 )
 
 // autoSnapWaitBound is how long the polling helpers wait for a condition, and
-// how long one call to the host may take. Each wait and each call gets the
-// whole bound, whatever the ones before it used; the first that reaches it
-// ends the test, well before go test's default 10 minute package limit. The
-// bound guards against a snapshot that never comes, or never completes,
+// how long one call to the host may take, at most. Each wait and each call
+// gets the whole bound, whatever the ones before it used, unless the time
+// limit of the test binary is near: then it ends autoSnapCloseMargin before
+// that limit (see autoSnapDeadline). The first that reaches its end ends the
+// test with a message that names it. The bound guards against a snapshot that never comes, or never completes,
 // hanging the test, not against a slow one: a loaded host can hold a save in
 // its persistence and compaction for many seconds, so the bound is far above
 // that. A passing run does not pay for it, since the helpers return once the
@@ -39,10 +40,23 @@ const autoSnapWaitBound = 2 * time.Minute
 // waits leave for the close of the host.
 const autoSnapCloseMargin = 30 * time.Second
 
-// autoSnapDeadline returns when a wait that starts at now ends. binary is the
-// time limit of the test binary, which has one only if limited is true.
+// autoSnapDeadline returns when a wait that starts at now ends: after
+// autoSnapWaitBound, or autoSnapCloseMargin before binary if that is earlier.
+// binary is the time limit of the test binary, which has one only if limited
+// is true.
 func autoSnapDeadline(now, binary time.Time, limited bool) time.Time {
-	return now.Add(autoSnapWaitBound)
+	deadline := now.Add(autoSnapWaitBound)
+	if last := binary.Add(-autoSnapCloseMargin); limited && last.Before(deadline) {
+		return last
+	}
+	return deadline
+}
+
+// autoSnapWaitEnd returns when a wait of t that starts now ends.
+func autoSnapWaitEnd(t *testing.T) time.Time {
+	t.Helper()
+	binary, limited := t.Deadline()
+	return autoSnapDeadline(time.Now(), binary, limited)
 }
 
 // autoSnapSM is a key/value state machine that counts SaveSnapshot calls and
@@ -170,7 +184,7 @@ func startAutoSnapHost(t *testing.T, walDir, nodeDir string, s *autoSnapSM, snap
 // its own.
 func proposeAutoSnapCmd(t *testing.T, h *Host, i int, cmd []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
 		t.Fatalf("SyncPropose %d: %v", i, err)
@@ -185,10 +199,10 @@ func proposeAutoSnap(t *testing.T, h *Host, from, to int) {
 	}
 }
 
-// waitAutoSnap polls cond until it holds or autoSnapWaitBound has passed.
+// waitAutoSnap polls cond until it holds or the wait ends (autoSnapWaitEnd).
 func waitAutoSnap(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(autoSnapWaitBound)
+	deadline := autoSnapWaitEnd(t)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -217,7 +231,7 @@ func settleAutoSnap(t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64
 	if node == nil {
 		t.Fatalf("shard %d has no engine node", autoSnapShardID)
 	}
-	deadline := time.Now().Add(autoSnapWaitBound)
+	deadline := autoSnapWaitEnd(t)
 	for {
 		saves := s.saveIndices()
 		if len(saves) >= minSaves &&
@@ -376,7 +390,7 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 
 	r := &autoSnapSM{}
 	h = startAutoSnapHost(t, walDir, nodeDir, r, autoSnapEntries)
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	var got interface{}
 	var err error
@@ -415,7 +429,7 @@ func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 		t.Fatalf("SnapshotsDisabled shard took %d snapshots %v on its own, want none",
 			len(saves), saves)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	index, err := h.SyncRequestSnapshot(ctx, autoSnapShardID, SnapshotOption{})
 	if err != nil {
