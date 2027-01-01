@@ -618,6 +618,51 @@ func TestParameters_StampFillsTheBarriersRecord(t *testing.T) {
 	}
 }
 
+// TestParameters_StampOfTheEarlierForm checks that the earlier form, which means
+// one algorithm for every epoch it names, is stamped only when each of those
+// epochs has that algorithm in the barrier.
+func TestParameters_StampOfTheEarlierForm(t *testing.T) {
+	ctx := context.Background()
+	b, _, _, _ := mixedBarrier(t, nil, []byte("data"))
+	own := b.SealedRootKeyData()
+	own.HKDFVersion, own.Parameters = HKDFV2, nil
+	for _, tc := range []struct {
+		name  string
+		alg   SymmetricAlgorithm
+		epoch uint64
+		known []uint64
+		valid bool
+	}{
+		{"every epoch", AlgAES256GCM, 3, []uint64{1, 2, 3}, false},
+		{"the algorithm of the earliest epoch", AlgAES128GCM, 3, []uint64{1, 2, 3}, false},
+		{"another algorithm for one epoch", AlgAES192GCM, 3, []uint64{3}, false},
+		{"an unknown algorithm", unknownAlg, 3, []uint64{3}, false},
+		{"an epoch below the barrier's first", AlgAES256GCM, 3, []uint64{0, 3}, false},
+		{"the epochs of the current algorithm", AlgAES256GCM, 3, []uint64{3, 2}, true},
+		{"the earliest epoch alone", AlgAES128GCM, 1, []uint64{1}, true},
+		{"no algorithm, which means the barrier's", 0, 3, []uint64{2, 3}, true},
+		{"no algorithm for an epoch of another", 0, 3, []uint64{1, 3}, false},
+	} {
+		blob := cloneSealedRootKey(own)
+		blob.Algorithm, blob.Epoch, blob.KnownEpochs, blob.StateMAC = tc.alg, tc.epoch, tc.known, nil
+		before := cloneSealedRootKey(blob)
+		err := b.StampSealedStateMAC(ctx, blob)
+		if tc.valid {
+			if err != nil || len(blob.StateMAC) == 0 || blob.Parameters != nil {
+				t.Errorf("%s: StampSealedStateMAC = %v with MAC %x and record %+v, want a MAC and no record",
+					tc.name, err, blob.StateMAC, blob.Parameters)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrInvalidSealedParameters) {
+			t.Errorf("%s: StampSealedStateMAC = %v, want ErrInvalidSealedParameters", tc.name, err)
+		}
+		if !reflect.DeepEqual(blob, before) {
+			t.Errorf("%s: the refused stamp changed the sealed root key", tc.name)
+		}
+	}
+}
+
 // TestParameters_StampWithRootKeyNeedsTheRecord checks the stamp that has no
 // barrier to ask for a missing record.
 func TestParameters_StampWithRootKeyNeedsTheRecord(t *testing.T) {
