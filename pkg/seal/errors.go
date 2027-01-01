@@ -253,6 +253,12 @@ var (
 	// DEK-derivation info layout this build does not implement.
 	ErrUnsupportedHKDFVersion = errors.New("quicraft/seal: unsupported HKDF info version")
 
+	// ErrInvalidSealedParameters is returned when the record of algorithms in a
+	// SealedRootKey is missing, is present where the version allows none, or does
+	// not fit the epochs and the Algorithm beside it. A name this build does not
+	// have is an *UnsupportedParameterError instead.
+	ErrInvalidSealedParameters = errors.New("quicraft/seal: sealed root key has invalid algorithm parameters")
+
 	// ErrKDFInvalidPassphrase is returned when DeriveKey receives an
 	// empty passphrase.
 	ErrKDFInvalidPassphrase = errors.New("quicraft/seal: KDF passphrase must not be empty")
@@ -478,6 +484,23 @@ func (e *AlgorithmMismatchError) Error() string {
 			"set BarrierConfig.Algorithm to %s to read this data",
 		e.Sealed.String(), e.Configured.String(), e.Sealed.String())
 }
+
+// UnsupportedParameterError is returned when a sealed root key names an algorithm
+// this build does not have. It matches ErrUnsupportedAlgorithm.
+type UnsupportedParameterError struct {
+	// Kind is what the name stands for: "aead", "kdf" or "mac".
+	Kind string
+	// Name is the name as it was recorded.
+	Name string
+}
+
+// Error returns a description that names the unknown algorithm.
+func (e *UnsupportedParameterError) Error() string {
+	return fmt.Sprintf("quicraft/seal: sealed root key names the %s %q, which this build does not have", e.Kind, e.Name)
+}
+
+// Unwrap returns ErrUnsupportedAlgorithm.
+func (e *UnsupportedParameterError) Unwrap() error { return ErrUnsupportedAlgorithm }
 
 // AADBindingProbeError reports why the one-shot behavioural probe of a
 // delegated encryptor's AAD binding did not hold. The barrier classifies such

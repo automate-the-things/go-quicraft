@@ -1233,7 +1233,7 @@ func TestReloadOfAnotherHKDFVersionNamesTheKeyChange(t *testing.T) {
 
 	reload := func(b *Barrier, blob *SealedRootKey, wantKeyChange bool) {
 		t.Helper()
-		for _, v := range []HKDFVersion{0, 1, currentHKDFVersion + 1} {
+		for _, v := range []HKDFVersion{0, 1, sealedRootKeyVersion + 1} {
 			before := viewForReload(b)
 			changed := cloneSealedRootKey(blob)
 			changed.HKDFVersion = v
