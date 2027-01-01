@@ -1126,6 +1126,47 @@ func TestParameters_StampRefusesEpochZero(t *testing.T) {
 	}
 }
 
+// TestParameters_StampJudgesEachNamedEpoch checks that the stamp compares what a
+// record says for the epochs a sealed root key names, and not where its entries
+// start: an entry can start at an epoch that was purged since.
+func TestParameters_StampJudgesEachNamedEpoch(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, ct := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	sealed.Epoch, sealed.KnownEpochs = 4, []uint64{1, 2, 4}
+	sealed.Parameters = defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(2, AlgAES256GCM), defaultEpoch(3, AlgAES128GCM))
+	restamp(t, s, 1, sealed)
+	b := unsealedWith(t, s, sealed)
+
+	fewer := cloneSealedRootKey(sealed)
+	fewer.KnownEpochs, fewer.Parameters = []uint64{1, 4}, defaultRecord(defaultEpoch(1, AlgAES128GCM))
+	restamp(t, s, 1, fewer)
+	if err := b.SetSealedRootKey(fewer); err != nil {
+		t.Fatalf("SetSealedRootKey without epoch 2: %v", err)
+	}
+
+	stamped := cloneSealedRootKey(sealed)
+	stamped.StateMAC = nil
+	if err := b.StampSealedStateMAC(ctx, stamped); err != nil {
+		t.Fatalf("StampSealedStateMAC of the original: %v", err)
+	}
+	if !reflect.DeepEqual(stamped, sealed) {
+		t.Errorf("the stamp made %+v of the original %+v", stamped, sealed)
+	}
+	mustDecrypt(t, unsealedWith(t, s, stamped), ct, []byte("data"))
+
+	for name, record := range map[string]*Parameters{
+		"another algorithm for epoch 2": defaultRecord(defaultEpoch(1, AlgAES128GCM)),
+		"another algorithm for epoch 1": defaultRecord(defaultEpoch(1, AlgAES256GCM), defaultEpoch(3, AlgAES128GCM)),
+		"a third algorithm for epoch 2": defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(2, AlgAES192GCM), defaultEpoch(3, AlgAES128GCM)),
+		"an entry for no named epoch": defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(2, AlgAES256GCM),
+			defaultEpoch(3, AlgAES192GCM), defaultEpoch(4, AlgAES128GCM)),
+	} {
+		wrong := cloneSealedRootKey(sealed)
+		wrong.Parameters, wrong.StateMAC = record, nil
+		checkStampRefused(t, b, name, wrong)
+	}
+}
+
 // TestDecrypt_HeaderAlgorithmMustBeTheEpochs checks that the algorithm byte of
 // a frame is compared with its epoch's AEAD and selects nothing.
 func TestDecrypt_HeaderAlgorithmMustBeTheEpochs(t *testing.T) {
