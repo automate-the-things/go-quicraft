@@ -172,11 +172,9 @@ func TestAudit_LocalReadParkedBehindUpdateAcrossStopShard(t *testing.T) {
 // waitForGoroutineIn waits until some goroutine's stack holds every one of
 // frames.
 func waitForGoroutineIn(timeout time.Duration, frames ...string) error {
-	buf := make([]byte, 1<<20)
 	deadline := time.Now().Add(timeout)
 	for {
-		n := runtime.Stack(buf, true)
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		for _, g := range goroutineStacks() {
 			found := true
 			for _, f := range frames {
 				if !strings.Contains(g, f) {
