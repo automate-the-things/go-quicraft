@@ -133,7 +133,10 @@ func (c ContextBinding) Resolved() bool {
 // Unseal with the encryptor in hand, at which point the capability is known by
 // construction. Whether the barrier has REACHED that point is state, not
 // encryptor shape, and is decided by Barrier.ContextBinding.
-func contextBindingFor(enc SymmetricEncrypter, plaintext bool, rand io.Reader) ContextBinding {
+//
+// The caller must hold b.mu (write lock): a failed probe is logged through
+// recordLocked.
+func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) ContextBinding {
 	if enc == nil {
 		return ContextBindingBarrier
 	}
@@ -144,16 +147,46 @@ func contextBindingFor(enc SymmetricEncrypter, plaintext bool, rand io.Reader) C
 	if !ok {
 		return ContextBindingUnsupported
 	}
-	if err := verifyAADBinding(aadEnc, rand); err != nil {
-		slog.Error("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
-			"authenticate the AAD; treating it as incapable of positional binding",
-			"error", err,
-			"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
-				"RequireContextAAD will refuse this barrier",
-		)
+	if err := verifyAADBinding(aadEnc, b.randReader); err != nil {
+		b.recordValueLocked(slog.LevelError, loggedProbeError(err), func(logged any) {
+			slog.Error("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
+				"authenticate the AAD; treating it as incapable of positional binding",
+				"error", logged,
+				"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
+					"RequireContextAAD will refuse this barrier",
+			)
+		})
 		return ContextBindingUnsupported
 	}
 	return ContextBindingDelegated
+}
+
+// loggedProbeError returns what a log record holds for err, the result of
+// verifyAADBinding: err itself, or, when its cause has a logged form of its own
+// (slog.LogValuer), the same *AADBindingProbeError with the cause in a
+// loggedCause. It calls no method of the cause.
+func loggedProbeError(err error) error {
+	if e, ok := err.(*AADBindingProbeError); ok && e != nil {
+		if _, ok := e.Err.(slog.LogValuer); ok {
+			return &AADBindingProbeError{Stage: e.Stage, Err: &loggedCause{err: e.Err}}
+		}
+	}
+	return err
+}
+
+// loggedCause is a cause inside an error that a log record holds. slog resolves
+// the LogValue method of the outermost value only, so the text of a loggedCause
+// is that form of err. It unwraps to err, so errors.As finds err by its type.
+type loggedCause struct{ err error }
+
+// Error returns the logged form of the cause.
+func (e *loggedCause) Error() string {
+	return slog.AnyValue(e.err).Resolve().String()
+}
+
+// Unwrap returns the cause.
+func (e *loggedCause) Unwrap() error {
+	return e.err
 }
 
 // aadProbeSize is the byte length of the plaintext and of each AAD value used
@@ -304,16 +337,19 @@ func (b *Barrier) IsPlaintextMode() bool {
 // setup. It returns ErrContextAADUnsupported when the deployment demands
 // authenticated positional binding and the encryptor about to be installed
 // cannot provide it — including no-encryption mode, where the demand is
-// unsatisfiable by construction (see BarrierConfig.RequireContextAAD).
+// unsatisfiable by construction (see BarrierConfig.RequireContextAAD). The
+// caller must hold b.mu (write lock): a refusal is logged through recordLocked.
 func (b *Barrier) checkContextAADPolicy(binding ContextBinding) error {
 	if !b.config.RequireContextAAD || binding.Binds() {
 		return nil
 	}
-	slog.Error("quicraft/seal: barrier setup refused; RequireContextAAD is set but the barrier cannot authenticate caller context",
-		"binding", binding.String(),
-		"deployment_id", b.config.DeploymentID,
-		"remedy", "supply an encryptor implementing seal.AADSymmetricEncrypter, select a software sealing strategy, or clear RequireContextAAD",
-	)
+	b.recordLocked(func() {
+		slog.Error("quicraft/seal: barrier setup refused; RequireContextAAD is set but the barrier cannot authenticate caller context",
+			"binding", binding.String(),
+			"deployment_id", b.config.DeploymentID,
+			"remedy", "supply an encryptor implementing seal.AADSymmetricEncrypter, select a software sealing strategy, or clear RequireContextAAD",
+		)
+	})
 	return ErrContextAADUnsupported
 }
 
