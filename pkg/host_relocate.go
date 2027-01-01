@@ -213,7 +213,8 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 //
 // The call is a no-op (Changed false) when the replica never started on
 // this host, or when the records already name dataDir and its tree, so it
-// may be made before every start. A replica that joined before joins were
+// may be made before every start. Even then a path to the replica's files with
+// more than 40 symbolic links, or with a link cycle, is refused. A replica that joined before joins were
 // recorded has a snapshot record and no bootstrap record: its snapshot path
 // moves alone. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
@@ -335,7 +336,8 @@ func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string)
 
 // planRelocate reads the recorded bootstrap and snapshot and computes the
 // replica directories. done is true when nothing is to change; result is
-// then the one to return.
+// then the one to return. Before it answers so, it refuses requested paths with
+// too many links; for a move checkRelocateTrees does.
 func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocatePlan, RelocateResult, bool, error) {
 	bs, hasBoot, err := h.logdb.GetBootstrap(shardID, replicaID)
 	if err != nil {
@@ -393,6 +395,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path outside the shard's snapshot tree",
 					ss.Filepath, fmt.Errorf("%w: %w", ErrInvalidOperation, outside))
 			}
+			if err := p.checkLinks(ss.Filepath); err != nil {
+				return nil, RelocateResult{}, true, err
+			}
 			result.PreviousDataDir = bs.DataDir
 			return nil, result, true, nil
 		}
@@ -412,6 +417,10 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	}
 	result.PreviousDataDir = p.previousDataDir
 	if (!hasBoot || p.previousDataDir == dataDir) && p.oldReplicaDir == p.newReplicaDir {
+		// The recorded snapshot already lies in the new tree.
+		if err := p.checkLinks(ss.Filepath); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		return nil, result, true, nil
 	}
 	return p, result, false, nil
@@ -430,15 +439,22 @@ func (p *relocatePlan) refuseTooManyLinks(paths ...string) error {
 	return nil
 }
 
+// checkLinks refuses too many links on the way to the requested root and to the
+// paths the replica runs on under it. newSnapshotDir is where its snapshot lies
+// there, "" without one.
+func (p *relocatePlan) checkLinks(newSnapshotDir string) error {
+	return p.refuseTooManyLinks(append([]string{relocateRoot(p.nodeHostDir, p.dataDir)}, p.livePaths(newSnapshotDir)...)...)
+}
+
 // checkRelocateTrees refuses a new path with too many links, a new root that is
 // missing or not a directory, and a new tree that would not outlive the removal
 // of an old directory. newSnapshotDir is where the recorded snapshot must lie in
 // the new tree, "" without one.
 func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir string) error {
-	live := p.livePaths(newSnapshotDir)
-	if err := p.refuseTooManyLinks(append([]string{newRoot}, live...)...); err != nil {
+	if err := p.checkLinks(newSnapshotDir); err != nil {
 		return err
 	}
+	live := p.livePaths(newSnapshotDir)
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
