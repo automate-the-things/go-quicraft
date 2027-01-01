@@ -282,27 +282,43 @@ func TestStartShard_MovedHostWithoutRelocateIsRefused(t *testing.T) {
 }
 
 // TestRelocate_WALDirInsideOldDirectory: when the log lies inside the old
-// directory, the relocated shard's directory there can be removed after the move
-// and the replica keeps every value, with what was written after the move; the
-// log stays where it is.
+// directory, or the WALDir is the old snapshot root, the relocated replica's own
+// snapshot directory can be removed after the move. The replica and a second
+// shard, whose log lies in the same partition, keep every value, with what was
+// written after the move; the log stays where it is.
 func TestRelocate_WALDirInsideOldDirectory(t *testing.T) {
+	// The log puts shards 1 and 17 in its partition shard-1, which has the name
+	// of shard 1's snapshot directory.
+	const secondShard = relocateShard + waldb.DefaultShardCount
 	for _, tc := range []struct {
 		name             string
 		wal              string // below the test's directory, as all paths here
-		oldNode, newNode string
+		newNode          string // the NodeHostDir after the move; "node" before
 		oldData, newData string // "" for no DataDir
 		from, to         string // the directory copied before the move
 	}{
 		{
-			name: "NodeHostDir", wal: "node/wal", oldNode: "node", newNode: "node.moved",
+			name: "NodeHostDir", wal: "node/wal", newNode: "node.moved",
 			from: "node", to: "node.moved",
 		},
 		{
-			name: "NodeHostDirStaysInUse", wal: "node/wal", oldNode: "node", newNode: "node",
+			name: "NodeHostDirStaysInUse", wal: "node/wal", newNode: "node",
 			newData: "data", from: "node/snapshots", to: "data",
 		},
 		{
-			name: "DataDir", wal: "data/wal", oldNode: "node", newNode: "node",
+			name: "DataDir", wal: "data/wal", newNode: "node",
+			oldData: "data", newData: "data.moved", from: "data", to: "data.moved",
+		},
+		{
+			name: "WALDirIsSnapshotRootOfNodeHostDir", wal: "node/snapshots", newNode: "node.moved",
+			from: "node", to: "node.moved",
+		},
+		{
+			name: "WALDirIsDataDir", wal: "data", newNode: "node",
+			oldData: "data", newData: "data.moved", from: "data", to: "data.moved",
+		},
+		{
+			name: "WALDirIsShardDirectory", wal: "data/shard-1", newNode: "node",
 			oldData: "data", newData: "data.moved", from: "data", to: "data.moved",
 		},
 	} {
@@ -314,45 +330,75 @@ func TestRelocate_WALDirInsideOldDirectory(t *testing.T) {
 				}
 				return filepath.Join(root, filepath.FromSlash(rel))
 			}
-			before := relocateDirs{wal: path(tc.wal), node: path(tc.oldNode)}
+			before := relocateDirs{wal: path(tc.wal), node: path("node")}
 			after := relocateDirs{wal: before.wal, node: path(tc.newNode)}
-			dataDir := path(tc.newData)
-			want := seedRelocateReplica(t, before, path(tc.oldData), true)
+			oldData, newData := path(tc.oldData), path(tc.newData)
+
+			startSecond := func(h *Host) []string {
+				t.Helper()
+				cfg := testShardConfig(secondShard, relocateReplica)
+				cfg.DataDir = path("second")
+				members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+				if err := h.StartShard(members, false, relocateCreate(), cfg); err != nil {
+					t.Fatalf("StartShard of the second shard: %v", err)
+				}
+				waitForLeader(t, h, secondShard)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				return syncReadRetry(ctx, t, h, secondShard)
+			}
+			propose := func(h *Host, shardID uint64, value string) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if _, err := h.SyncPropose(ctx, shardID, []byte(value)); err != nil {
+					t.Fatalf("SyncPropose on shard %d: %v", shardID, err)
+				}
+			}
+
+			want := seedRelocateReplica(t, before, oldData, true)
+			func() {
+				h := newRelocateHost(t, before)
+				defer mustCloseHost(t, h)
+				startSecond(h)
+				propose(h, secondShard, "second-before")
+			}()
 			copyTree(t, path(tc.from), path(tc.to))
 
 			func() {
 				h := newRelocateHost(t, after)
 				defer mustCloseHost(t, h)
-				if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || !res.Changed {
+				if res, err := h.RelocateReplica(relocateShard, relocateReplica, newData); err != nil || !res.Changed {
 					t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
 				}
-				got, err := startRelocated(t, h, dataDir)
+				got, err := startRelocated(t, h, newData)
 				if err != nil {
 					t.Fatalf("StartShard after RelocateReplica: %v", err)
 				}
 				assertValues(t, got, want)
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				if _, err := h.SyncPropose(ctx, relocateShard, []byte("after-move")); err != nil {
-					t.Fatalf("SyncPropose: %v", err)
-				}
-				want = append(want, "after-move")
+				assertValues(t, startSecond(h), []string{"second-before"})
+				propose(h, relocateShard, "after-move")
+				propose(h, secondShard, "second-after")
 			}()
-			oldShardDir := shardSnapshotBaseDir(before.node, path(tc.oldData), relocateShard)
-			if _, err := os.Stat(oldShardDir); err != nil {
-				t.Fatalf("the old shard directory before its removal: %v", err)
+			want = append(want, "after-move")
+
+			removed := engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(before.node, oldData, relocateShard), relocateShard, relocateReplica)
+			if _, err := os.Stat(removed); err != nil {
+				t.Fatalf("the old replica directory before its removal: %v", err)
 			}
-			if err := os.RemoveAll(oldShardDir); err != nil {
+			if err := os.RemoveAll(removed); err != nil {
 				t.Fatal(err)
 			}
 
 			h := newRelocateHost(t, after)
 			defer mustCloseHost(t, h)
-			got, err := startRelocated(t, h, dataDir)
+			got, err := startRelocated(t, h, newData)
 			if err != nil {
-				t.Fatalf("StartShard without the old shard directory: %v", err)
+				t.Fatalf("StartShard without the old replica directory: %v", err)
 			}
 			assertValues(t, got, want)
+			assertValues(t, startSecond(h), []string{"second-before", "second-after"})
 		})
 	}
 }

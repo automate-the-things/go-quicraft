@@ -1546,12 +1546,19 @@ deletes nothing, apart from plaintext scratch files a crashed decrypt left in
 the old tree. Remove the old directory only once every replica whose
 records name it has been relocated, started from its new place and caught
 up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
-and each of their relocations needs its original. If the host's `WALDir` or its
-present `NodeHostDir` is the old directory or lies inside it, never remove the old
-directory itself: the host still uses it, and the log of the relocated replicas
-stays in the `WALDir`. Then remove only the `shard-<shardID>` directories of the
-relocated shards. They lie directly in an old `DataDir`, and under `snapshots`
-in an old `NodeHostDir`. Keep one that holds the `WALDir` or the `NodeHostDir`.
+and each of their relocations needs its original. The log of a relocated
+replica stays in the host's `WALDir`. If the `WALDir`, the host's present
+`NodeHostDir` or a present `DataDir` of any shard is the old directory or lies
+inside it, never remove the old directory itself: the host still uses it. Then
+remove only the relocated replica's own snapshot directory. It is
+`shard-<shardID>/shard-<shardID>/replica-<replicaID>` in an old `DataDir`, and
+`snapshots/shard-<shardID>/shard-<shardID>/replica-<replicaID>` in an old
+`NodeHostDir`. Keep that one too if the `WALDir`, the present `NodeHostDir` or a
+present `DataDir` is this directory or lies inside it. Never remove a
+`shard-<n>` directory instead: a `shard-<n>` directory in the `WALDir` is a
+partition of the log and holds entries of many shards. It can have the same path
+as a snapshot directory `shard-<shardID>`, for example when the `WALDir` is the
+old `DataDir` or the `snapshots` directory of the old `NodeHostDir`.
 A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
 removing the original would remove the copy. The old directory is the one that
