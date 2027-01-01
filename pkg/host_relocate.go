@@ -724,9 +724,10 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 			return RelocateResult{}, err
 		}
 	} else {
-		// Without a snapshot the record names the new root alone: it, and
-		// every directory above it up to the one it shares with the old root,
-		// are made durable first. With DataDir "" the old root is this host's
+		// Without a snapshot the record names the new root alone: it, the
+		// directories below it on the way to a link of the replica directory,
+		// and every directory above it up to the one it shares with the old
+		// root, are made durable first. With DataDir "" the old root is this host's
 		// NodeHostDir, which may have been created under a new directory just
 		// before the host opened: what lies above it is not known to be
 		// durable, so it is no anchor and the flush goes to the filesystem root.
@@ -734,8 +735,8 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		if p.previousDataDir != "" {
 			anchor = p.oldRoot()
 		}
-		if err := syncDir(h.snapshotFsys(), newRoot); err != nil {
-			return RelocateResult{}, p.refuse("sync new directory", newRoot, err)
+		if dir, err := syncRootToFirstLink(h.snapshotFsys(), newRoot, p.newReplicaDir); err != nil {
+			return RelocateResult{}, p.refuse("sync new directory", dir, err)
 		}
 		if dir, err := syncRelocateAncestors(h.snapshotFsys(), newRoot, anchor); err != nil {
 			return RelocateResult{}, p.refuse("sync new directory's ancestors", dir, err)
@@ -843,6 +844,36 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	return nil
 }
 
+// syncRootToFirstLink syncs newRoot and, where the way from it to replicaDir
+// passes a symbolic link, every directory below it down to the one that holds
+// the first link, deepest first: each holds the entry of the next. The
+// directory that holds the link is left to syncLinkedDirectories unless it is
+// newRoot. Where the first link lies above newRoot, syncLinkedDirectories covers
+// everything from there on and newRoot alone is synced here. It returns the
+// directory whose sync failed, or the path that could not be followed.
+func syncRootToFirstLink(fsys snapshotFS, newRoot, replicaDir string) (string, error) {
+	root, err := filepath.Abs(newRoot)
+	if err != nil {
+		return newRoot, err
+	}
+	_, linked, err := lookupDirectories(replicaDir)
+	if err != nil {
+		return replicaDir, err
+	}
+	dir := root
+	// Up to the first link the walk goes by the text of the path, so a
+	// directory below root there is reached through root.
+	if len(linked) > 0 && pathWithin(linked[0], root) {
+		dir = filepath.Dir(linked[0])
+	}
+	for {
+		if err := syncDir(fsys, dir); err != nil || dir == root {
+			return dir, err
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
 // syncLinkedDirectories syncs the directories on the way to paths that a walk
 // by the text of the path misses or reaches only through a link: for each path
 // with a symbolic link, every directory lookupDirectories meets from the one
@@ -850,10 +881,11 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 // entry of every link and of every directory on the way to its target, up to
 // the filesystem root for an absolute target. None is left out because the old
 // path passes it too: nothing shows that the entry of a link in the old path
-// was ever flushed. The directories before the first link are those
-// syncRelocateAncestors handles. A path without links needs no sync here. It
-// returns the directory whose sync failed, or the path that could not be
-// followed.
+// was ever flushed. The directories before the first link are synced by the
+// caller before: those above the new root by syncRelocateAncestors, those from
+// it on by checkRelocatedSnapshot or, without a snapshot, syncRootToFirstLink.
+// A path without links needs no sync here. It returns the directory whose sync
+// failed, or the path that could not be followed.
 func syncLinkedDirectories(fsys snapshotFS, paths []string) (string, error) {
 	synced := make(map[string]bool)
 	for _, path := range paths {
