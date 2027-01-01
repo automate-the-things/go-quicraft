@@ -3401,8 +3401,8 @@ const previousSealedStateMACVersion byte = 2
 
 // sealedStateMAC computes the metadata authentication tag for a sealed root
 // key: the MAC its record names, or HMAC-SHA256 without a record, keyed by HKDF
-// from the root key, over a canonical encoding of the fields that decide how the barrier will use
-// the key.
+// from the root key, over a canonical encoding of the fields that decide how the
+// barrier will use the key.
 //
 // Every variable-length field is length-prefixed with a fixed 8-byte big-endian
 // count, so no concatenation of one field's contents can imitate the boundary
@@ -3411,9 +3411,9 @@ const previousSealedStateMACVersion byte = 2
 //
 // COVERED: Strategy, Version, DeploymentID, Epoch, LoadGeneration, Salt,
 // KnownEpochs, HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce,
-// HardwarePayload and, in version 3, Parameters. The ciphertext is included even though it authenticates
-// itself, so that genuine metadata from one blob cannot be paired with a
-// genuine ciphertext from another. Metadata carries the KDF version byte, which
+// HardwarePayload and, in version 3, Parameters. The ciphertext is included even
+// though it authenticates itself, so that genuine metadata from one blob cannot
+// be paired with a genuine ciphertext from another. Metadata carries the KDF version byte, which
 // selects the unwrapping KDF and is otherwise unauthenticated. LoadGeneration
 // is covered because the barrier REFUSES TO ENCRYPT on the strength of it:
 // left unauthenticated, inflating one number in a plaintext field would be a
