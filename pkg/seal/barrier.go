@@ -614,11 +614,19 @@ func (b *Barrier) ShouldRotateKey() bool {
 }
 
 // Config returns the barrier's configuration as it was given: an unset
-// Algorithm reads as unset. Algorithm returns the one in force.
+// Algorithm reads as unset. The method Algorithm returns the software barrier's.
 func (b *Barrier) Config() BarrierConfig { return b.config }
 
-// Algorithm returns the AEAD in force: that of the current epoch after
-// Initialize or SetSealedRootKey, and before both the one a new barrier takes.
+// Algorithm returns the AEAD of the software barrier: that of the current epoch
+// after Initialize or SetSealedRootKey, and before both the one a new barrier
+// takes.
+//
+// It returns a value in every mode, also where the barrier does not encrypt with
+// it: with StrategyNone the barrier writes plaintext, and a delegated encryptor
+// chooses its own cipher, which the barrier does not know. Before reporting the
+// value as active, check on the unsealed barrier that IsHardwareMode is false;
+// where it is true, IsPlaintextMode tells plaintext from a delegated encryptor.
+// Both are false while the barrier is sealed, whatever the strategy.
 func (b *Barrier) Algorithm() SymmetricAlgorithm {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
