@@ -253,7 +253,7 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 | `MaxSnapshotReceiveRate` | `config.TransportConfig` | 256 MiB/s for each transfer; the total can reach this times `MaxConcurrentSnapshotReceives` |
 | `MaxSnapshotSendRate` | `config.TransportConfig` | 0, no limit. Bytes per second this host sends in snapshots, over all its transfers together. See [Tune snapshot transfer](user.md#tune-snapshot-transfer) |
 | `MaxConcurrentSnapshotReceives` | `config.TransportConfig` | 4 |
-| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together. A transfer is held in memory; the records of its chunks and its frame buffer come on top, up to one sixty-fourth of this budget and 512 KiB for each transfer; one sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB). |
+| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together. A transfer is held in memory; the records of its chunks and one buffer come on top, up to one sixty-fourth of this budget and 512 KiB for each transfer; one sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB). |
 
 ## Versioning and deprecation
 

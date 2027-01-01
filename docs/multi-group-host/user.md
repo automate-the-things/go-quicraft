@@ -617,9 +617,10 @@ What to alert on:
 - `unknown_member` that does not clear after a membership change: the replica
   missed the change that added the sender. Restart it with
   `Config.MemberIdentities` naming the current leader;
-- `quicraft_transport_messages_dropped_total` with `reason` `unsendable` or
-  `peer_rejected`, which retries cannot fix (`peer_rejected` usually means
-  version skew);
+- `quicraft_transport_messages_dropped_total` with `reason` `unsendable`,
+  `peer_rejected` or `snapshot_send_rate`, which retries cannot fix
+  (`peer_rejected` usually means version skew; for `snapshot_send_rate` the log
+  names the `MaxSnapshotSendRate` to set);
 - a rising `quicraft_raft_elections_total`.
 
 ### Health

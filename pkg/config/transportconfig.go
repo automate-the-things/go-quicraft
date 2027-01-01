@@ -255,9 +255,11 @@ type TransportConfig struct {
 	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
 	// plus what the file path and the membership in each of its files take.
 	//
-	// The fixed record of each chunk and one frame buffer for each transfer
-	// count against an allowance on top of the budget: one sixty-fourth of it,
-	// and 512 KiB for each of MaxConcurrentSnapshotReceives.
+	// The fixed record of each chunk and one buffer for each transfer count
+	// against an allowance on top of the budget: one sixty-fourth of it, and
+	// 512 KiB for each of MaxConcurrentSnapshotReceives. A membership that
+	// needs a larger buffer takes the rest from the budget until the transfer
+	// ends.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
 	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus

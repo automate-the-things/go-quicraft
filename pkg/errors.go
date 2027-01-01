@@ -669,8 +669,8 @@ var ErrNodeIdentityChanged = transport.ErrNodeIdentityChanged
 type NodeIdentityChangedError = transport.NodeIdentityChangedError
 
 // SnapshotSendRateTooLowError reports a snapshot this host did not send,
-// because TransportConfig.MaxSnapshotSendRate cannot pass one frame of it in the
-// time a receiver waits. NeededRate is the least rate that sends it. No call of
+// because TransportConfig.MaxSnapshotSendRate cannot pass one frame of it in
+// 15 seconds. NeededRate is the least rate that sends it. No call of
 // this package returns it: the host logs it with the failed send and counts it
 // in IncMessagesDropped with the reason "snapshot_send_rate". It is an alias of
 // the transport type.
