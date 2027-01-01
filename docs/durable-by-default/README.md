@@ -9,6 +9,14 @@ acknowledged only after a quorum of the shard's voting members has written it
 to the WAL and synced it (`fdatasync` on Linux, `fsync` elsewhere). Nothing has to be set to get this behaviour.
 Every setting that acknowledges earlier is opt-in, and you have to name it.
 
+A witness counts toward the commit quorum but stores no log payload, so in a
+shard with witnesses the quorum can be the leader and witnesses, and a commit
+can rest on one full copy of the payload, the leader's. The entry survives any
+minority of crash-restart failures, but if every replica that holds it loses
+its storage for good, the entry is gone. `WitnessConfig.RequireFullReplicaMajority`
+(on by default) bounds the membership shape, not which replicas a given
+commit rests on.
+
 ## What the default gives
 
 - `HostConfig.NoSyncWAL` is `false`, so a replica syncs the WAL write
