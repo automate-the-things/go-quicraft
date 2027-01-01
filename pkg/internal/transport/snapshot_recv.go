@@ -86,11 +86,19 @@ const maxRateLimitChunkSleep = 5 * time.Second
 // peer that emits one frame header just inside each deadline holds its
 // concurrency slot indefinitely. These bound the transfer as a whole.
 const (
-	// maxSnapshotTransferDuration is the absolute ceiling on one inbound
-	// transfer, regardless of progress and regardless of how much work the
-	// sender declared. It is the clamp on the derived per-transfer budget
-	// (see transferBudget), never the budget itself.
+	// maxSnapshotTransferDuration is the ceiling on the time transferBudget
+	// derives from the declared work and this host's own receive rate. Only a
+	// transfer of many chunks may take longer: see snapshotChunkAllowance.
 	maxSnapshotTransferDuration = time.Hour
+
+	// snapshotChunkAllowance is how long a transfer may take for each chunk it
+	// declares, whatever transferBudget says. A host that paces what it sends
+	// (Config.MaxSnapshotSendRate) writes a chunk a second, and one of
+	// config.MaxConcurrentSnapshotSends transfers gets every eighth; this is
+	// twice that. A peer gains no more from it than from declaring the work:
+	// the count is bounded by maxAdmissibleChunkCount, and the throughput
+	// floor holds for as long as the transfer runs.
+	snapshotChunkAllowance = 2 * config.MaxConcurrentSnapshotSends * time.Second
 
 	// minSnapshotTransferDuration is the floor on the derived per-transfer
 	// budget, so a small snapshot on a congested link is not failed by an
@@ -115,9 +123,11 @@ const (
 	snapshotProgressGracePeriod = 60 * time.Second
 
 	// minSnapshotReceiveBytesPerSec is the average throughput a transfer must
-	// sustain past the grace period. Far below any real link, it exists only to
-	// evict a peer trickling bytes to occupy a concurrency slot.
-	minSnapshotReceiveBytesPerSec = 1024
+	// sustain past the grace period: half of what a transfer gets when it shares
+	// config.MinMaxSnapshotReceiveRate, the least rate a host sends at, with
+	// seven others. It evicts a peer trickling bytes to occupy a concurrency
+	// slot.
+	minSnapshotReceiveBytesPerSec = 4096
 
 	// maxConsecutiveZeroLengthFrames bounds zero-length chunk frames in a row.
 	// A legitimate sender emits none — SendSnapshot and SendSnapshotStreaming
@@ -180,14 +190,16 @@ type snapshotReceiver struct {
 	// the per-peer slot limit exists to prevent, one level down.
 	maxPerPeerMemory int64
 
-	// maxTransferDuration, minTransferDuration, progressGracePeriod and
-	// minBytesPerSec are the whole-transfer liveness bounds, seeded from the
-	// package constants. Fields rather than direct constant references so
+	// maxTransferDuration, minTransferDuration, chunkAllowance,
+	// progressGracePeriod and minBytesPerSec are the whole-transfer liveness
+	// bounds, seeded from the package constants. Fields rather than direct constant references so
 	// tests can exercise the bounds without waiting out production-scale
 	// timeouts. maxTransferDuration and minTransferDuration clamp the
 	// per-transfer budget derived by transferBudget; they are not the budget.
+	// chunkAllowance may pass it (see transferLimit).
 	maxTransferDuration time.Duration
 	minTransferDuration time.Duration
+	chunkAllowance      time.Duration
 	progressGracePeriod time.Duration
 	minBytesPerSec      int64
 
@@ -257,6 +269,7 @@ func newSnapshotReceiver(
 		maxPerPeerMemory:    perPeerSnapshotMemory(maxMemory, maxConcurrent, maxPerPeer),
 		maxTransferDuration: maxSnapshotTransferDuration,
 		minTransferDuration: minSnapshotTransferDuration,
+		chunkAllowance:      snapshotChunkAllowance,
 		progressGracePeriod: snapshotProgressGracePeriod,
 		minBytesPerSec:      minSnapshotReceiveBytesPerSec,
 		maxMemory:           maxMemory,
@@ -445,12 +458,26 @@ func (sr *snapshotReceiver) releaseChunkMemory(peerKey string, n int64) {
 	sr.releasePeerMemory(peerKey, n)
 }
 
+// transferLimit returns how long ONE inbound transfer of the declared chunk
+// count may run before it is failed regardless of progress: transferBudget, or
+// chunkAllowance for each chunk when that is longer, which a sender that paces
+// its chunks needs. 0 is no limit.
+func (sr *snapshotReceiver) transferLimit(chunkCount uint64) time.Duration {
+	budget := sr.transferBudget(chunkCount)
+	if budget <= 0 {
+		return 0
+	}
+	// Saturated for the same reason as in transferBudget.
+	chunkCount = min(chunkCount, uint64(defaultMaxSnapshotChunkCount))
+	return max(budget, time.Duration(chunkCount)*sr.chunkAllowance)
+}
+
 // transferBudget returns how long ONE inbound transfer of the declared chunk
-// count may run before it is failed regardless of progress.
+// count may run by this host's own receive rate (see transferLimit).
 //
 // A flat ceiling is the wrong shape for this bound. Combined with the
 // throughput floor it fixes the work a single held slot represents at
-// ceiling * minBytesPerSec — a bit over 3 MB for an hour-and-1 KB/s pair
+// ceiling * minBytesPerSec — about 14 MB for an hour-and-4 KB/s pair
 // applied to every transfer alike — while saying nothing about how much work
 // the sender actually claimed to be doing. Deriving the budget from
 // the DECLARED work ties the two together: a peer that wants a long slot has
@@ -475,7 +502,7 @@ func (sr *snapshotReceiver) transferBudget(chunkCount uint64) time.Duration {
 		return 0
 	}
 	if sr.bytesPerSec <= 0 {
-		// No configured rate to derive from; fall back to the absolute ceiling.
+		// No configured rate to derive from; fall back to the ceiling.
 		return sr.maxTransferDuration
 	}
 
@@ -675,7 +702,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// The absolute deadline is derived from the work the sender DECLARED, so a
 	// slot's lifetime is proportional to the transfer it was taken out for
 	// rather than a flat ceiling every transfer inherits alike.
-	transferBudget := sr.transferBudget(hdr.ChunkCount)
+	transferLimit := sr.transferLimit(hdr.ChunkCount)
 
 	// truncated tracks whether the transfer ended before all expected chunks
 	// arrived (early EOF or stop). A truncated transfer must NOT be committed
@@ -692,11 +719,11 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		// on every iteration, so without these a peer can trickle one frame
 		// header per deadline and hold its concurrency slot for years.
 		elapsed := time.Since(recvStart)
-		if transferBudget > 0 && elapsed > transferBudget {
+		if transferLimit > 0 && elapsed > transferLimit {
 			sr.rejectSnapshot(hdr, snapshotRejectLiveness, "transfer exceeded maximum duration", totalBytes,
 				&SnapshotTransferTimeoutError{
 					Elapsed:       elapsed,
-					Limit:         transferBudget,
+					Limit:         transferLimit,
 					ReceivedBytes: totalBytes,
 				})
 			return
@@ -724,7 +751,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 			break
 		}
 
-		if err := stream.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		if err := stream.SetReadDeadline(time.Now().Add(config.SnapshotChunkReadTimeout)); err != nil {
 			truncated = true
 			break
 		}
