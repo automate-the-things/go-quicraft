@@ -5849,19 +5849,9 @@ func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint6
 	// abnormally: the next pass then syncs before it recomputes, and the
 	// clean-up of a failed open keeps the segment number.
 	//
-	// Only a pass that issued no removal puts them back: it deleted no file
-	// and did not stop at one. The collection stops at the first removal that
-	// reports an error and counts only the files before it, and that error
-	// does not prove that the file is still there, so the directory is synced
-	// after it too. A pass that could not list the directory removed nothing.
-	unsynced, owed := s.unlinkUnsynced, s.floorRecomputeOwed
-	s.unlinkUnsynced, s.floorRecomputeOwed = true, true
-	var deleted int
-	deleted, res.gcErr = comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
-	var removal *CompactionDeleteError
-	if deleted == 0 && !errors.As(res.gcErr, &removal) {
-		s.unlinkUnsynced, s.floorRecomputeOwed = unsynced, owed
-	}
+	// Only a collection that issued no removal puts them back, however it
+	// ends (collectTracked).
+	res.gcErr = s.collectTracked(comp, liveSegments)
 
 	// Fsync the shard directory so the unlinks survive a crash: without it a
 	// deleted segment can come back and replay records that were gone. This
@@ -5898,6 +5888,40 @@ func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint6
 	}
 	s.settleReplacementsLocked(durableSurvivors(comp.survivors, settled))
 	return res
+}
+
+// collectTracked runs the collection with unlinkUnsynced and
+// floorRecomputeOwed set, and restores their earlier values when it issued no
+// removal: nothing is unlinked then, so the next pass owes only what was owed
+// before, also when the collection ended by a panic or by runtime.Goexit, or
+// could not list the directory. Any removal leaves both set, one that reported
+// an error or did not return too, because neither proves that the file is
+// still there. Caller holds s.mu.
+func (s *walShard) collectTracked(comp *compactor, liveSegments map[uint64]bool) error {
+	tracked := &removalFS{FS: comp.fs}
+	comp.fs = tracked
+	unsynced, owed := s.unlinkUnsynced, s.floorRecomputeOwed
+	s.unlinkUnsynced, s.floorRecomputeOwed = true, true
+	defer func() {
+		if !tracked.removed {
+			s.unlinkUnsynced, s.floorRecomputeOwed = unsynced, owed
+		}
+	}()
+	_, err := comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
+	return err
+}
+
+// removalFS is the file system of one collection. removed reports that a
+// removal was issued, whatever became of it.
+type removalFS struct {
+	FS
+	removed bool
+}
+
+// Remove removes the file name.
+func (f *removalFS) Remove(name string) error {
+	f.removed = true
+	return f.FS.Remove(name)
 }
 
 // NodeRemoved reports whether RemoveNodeData has removed the node, and so
