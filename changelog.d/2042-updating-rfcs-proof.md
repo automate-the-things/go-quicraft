@@ -6,5 +6,5 @@
   without `supported_versions` over QUIC, and the certificate check for host
   names outside ASCII. A host name with such letters is configured as its
   A-label (`xn--…`); another form matches no certificate. The index also says
-  where the test of reused key shares stops, and which packet limits of RFC 9001
-  quic-go does not enforce (#2042).
+  which groups the test of reused key shares covers, and which packet limits of
+  RFC 9001 quic-go does not enforce (#2042).
