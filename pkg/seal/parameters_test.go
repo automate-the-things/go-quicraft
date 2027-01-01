@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 // defaultEpoch is an entry with the default key derivation.
@@ -1317,6 +1318,99 @@ func TestEarlierForm_WithoutAnAlgorithmKeepsItsForm(t *testing.T) {
 			t.Errorf("the barrier derives with version %d and holds a version %d key", b.hkdfVersion, b.sealed.HKDFVersion)
 		}
 	}
+}
+
+// TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm checks that the
+// earlier form of the claimed generation, which an older build that claimed the
+// same number writes, does not come back in place of the claimed one.
+func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
+	ctx := context.Background()
+	current, s, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	claimed := func(t *testing.T) (*Barrier, *recordingPersister, *SealedRootKey) {
+		t.Helper()
+		p := &recordingPersister{}
+		cfg := DefaultBarrierConfig(1)
+		cfg.StatePersister = p.persist
+		cfg.InvocationLimit = -1 // an uncounted epoch encrypts without a rotation
+		b := MustNewBarrier(cfg)
+		if err := b.SetSealedRootKey(current); err != nil {
+			t.Fatalf("SetSealedRootKey: %v", err)
+		}
+		if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+			t.Fatalf("Unseal: %v", err)
+		}
+		return b, p, b.SealedRootKeyData()
+	}
+	want := defaultRecord(defaultEpoch(1, AlgAES128GCM))
+	checkFailedUnseal := func(t *testing.T, b *Barrier, p *recordingPersister) {
+		t.Helper()
+		_, before := p.snapshot()
+		if err := b.Unseal(ctx, refusingStrategy{s}, Credentials{}); err == nil {
+			t.Fatal("the refusing strategy opened the barrier")
+		}
+		last, calls := p.snapshot()
+		if calls != before+1 {
+			t.Fatalf("the failed unseal made %d writes, want 1", calls-before)
+		}
+		checkRecord(t, "the write of the failed unseal", last, want)
+		if last.FailedAttempts != 1 {
+			t.Errorf("the write has %d failed attempts, want 1", last.FailedAttempts)
+		}
+	}
+
+	for name, change := range map[string]func(*SealedRootKey){
+		"the same state": func(*SealedRootKey) {},
+		"wrapped anew":   func(k *SealedRootKey) { k.CreatedAt = k.CreatedAt.Add(time.Hour) },
+	} {
+		t.Run("unsealed, "+name, func(t *testing.T) {
+			b, p, own := claimed(t)
+			same := earlierForm(t, s, 1, own)
+			change(same)
+			if err := b.SetSealedRootKey(same); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			held := b.SealedRootKeyData()
+			checkRecord(t, "after the reload", held, want)
+			if held.LoadGeneration != own.LoadGeneration || b.hkdfVersion != held.HKDFVersion {
+				t.Errorf("generation %d and version %d in force, want %d and %d",
+					held.LoadGeneration, b.hkdfVersion, own.LoadGeneration, held.HKDFVersion)
+			}
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			checkFailedUnseal(t, b, p)
+		})
+	}
+	t.Run("sealed", func(t *testing.T) {
+		b, p, own := claimed(t)
+		if err := b.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		if err := b.SetSealedRootKey(earlierForm(t, s, 1, own)); err != nil {
+			t.Fatalf("SetSealedRootKey: %v", err)
+		}
+		checkFailedUnseal(t, b, p)
+	})
+	t.Run("superseded", func(t *testing.T) {
+		b, p, own := claimed(t)
+		b.superseded.Store(true)
+		_, before := p.snapshot()
+		if err := b.SetSealedRootKey(earlierForm(t, s, 1, own)); !errors.Is(err, ErrBarrierSuperseded) {
+			t.Errorf("SetSealedRootKey = %v, want ErrBarrierSuperseded", err)
+		}
+		if _, calls := p.snapshot(); calls != before {
+			t.Errorf("a superseded barrier made %d writes", calls-before)
+		}
+		checkRecord(t, "after the refused reload", b.SealedRootKeyData(), want)
+	})
+	t.Run("without a persister", func(t *testing.T) {
+		earlier := earlierForm(t, s, 1, current)
+		b := unsealedWith(t, s, earlier)
+		if err := b.SetSealedRootKey(earlier); err != nil {
+			t.Fatalf("SetSealedRootKey: %v", err)
+		}
+		checkEarlierForm(t, "after the reload", b.SealedRootKeyData(), AlgAES128GCM)
+	})
 }
 
 // TestParameters_JSON checks the stored names of the fields, and that a sealed
