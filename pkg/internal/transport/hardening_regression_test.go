@@ -51,13 +51,13 @@ func minimalChunk(id, count uint64, hdr *SnapshotHeader) proto.SnapshotChunk {
 	}
 }
 
-// TestSnapshotBudgetChargesRetainedChunkHeaders pins that the inbound snapshot
-// memory budget accounts for what the receiver actually HOLDS. receiveChunks
+// TestSnapshotBudgetChargesRetainedChunkHeaders pins that the accounting of
+// inbound snapshots covers what the receiver actually HOLDS. receiveChunks
 // accumulates every accepted chunk in a slice for the whole transfer, so a
 // peer sending many minimum-size chunks retains a proto.SnapshotChunk header
-// (336 bytes here) per 226-byte frame. Charging the frame length alone
-// under-counts residency ~2.5x and lets concurrent transfers hold multiples of
-// the configured budget.
+// for each, which is longer than the frame it came in. The headers are charged
+// to the allowance beside the memory budget, a fixed share of it. Leaving them
+// out lets concurrent transfers hold multiples of the configured budget.
 func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 10}
 
@@ -69,8 +69,9 @@ func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	structBytes := int64(unsafe.Sizeof(proto.SnapshotChunk{}))
 
 	// A budget that comfortably fits every chunk's WIRE bytes but not the
-	// headers retained alongside them. Correct accounting must refuse the
-	// transfer; frame-length-only accounting completes it while holding
+	// headers retained alongside them, and whose allowance for records is
+	// smaller still. Correct accounting must refuse the transfer;
+	// frame-length-only accounting completes it while holding
 	// ChunkCount*structBytes of unaccounted memory.
 	budget := int64(hdr.ChunkCount)*frameLen + structBytes
 	if budget >= int64(hdr.ChunkCount)*(frameLen+structBytes) {
@@ -98,8 +99,9 @@ func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	}
 }
 
-// TestSnapshotBudgetRestoredAfterCompleteTransfer pins that the corrected
-// accounting still balances exactly on the success path.
+// TestSnapshotBudgetRestoredAfterCompleteTransfer pins that the memory
+// budget balances exactly on the success path: what a chunk does not keep is
+// returned at once, and the rest when the transfer ends.
 func TestSnapshotBudgetRestoredAfterCompleteTransfer(t *testing.T) {
 	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 4}
 	chunks := make([]proto.SnapshotChunk, hdr.ChunkCount)
