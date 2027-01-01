@@ -14998,7 +14998,7 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// A new voter joins as an observer first (see voterAdd).
 	if cc.Type == proto.AddNode {
 		if _, observer := engNode.Peer().GetMembership().Observers[cc.ReplicaID]; !observer {
-			return h.startVoterAdd(ctx, ns, engNode, cc, func() {}, true)
+			return h.startVoterAdd(ctx, ns, engNode, cc, nextRequestKey(), func() {}, true)
 		}
 	}
 
@@ -15079,7 +15079,7 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		}
 	}
 	if cc.Type == proto.AddNode {
-		return h.startVoterAdd(ctx, ns, engNode, cc, rollbackPreRegister, false)
+		return h.startVoterAdd(ctx, ns, engNode, cc, proposalKey, rollbackPreRegister, false)
 	}
 
 	buf := make([]byte, cc.Size())
@@ -15197,7 +15197,12 @@ type voterAdd struct {
 // startVoterAdd starts the voterAdd for cc, which requestConfigChange has
 // checked, and returns its request. With join it first submits the change that
 // adds the server as an observer, whose refusal is returned directly.
-func (h *Host) startVoterAdd(ctx context.Context, ns *nodeState, node *engine.Node, cc proto.ConfigChange, rollback func(), join bool) (*RequestState, error) {
+//
+// key is the key of the request and of the log entry of the promotion
+// (raft.CatchUp.Key). A caller that pre-registered the address passes the key of
+// that record, because the entry finds the record by it
+// (holdLoggedAddressLocked). The join has a key of its own.
+func (h *Host) startVoterAdd(ctx context.Context, ns *nodeState, node *engine.Node, cc proto.ConfigChange, key uint64, rollback func(), join bool) (*RequestState, error) {
 	if !h.admitCloseWaiter(&h.voterAddWG) {
 		rollback()
 		return nil, ErrClosed
@@ -15225,7 +15230,6 @@ func (h *Host) startVoterAdd(ctx context.Context, ns *nodeState, node *engine.No
 
 	// A catch-up takes as long as the state is large, like a snapshot.
 	deadline := pendingDeadlineWithin(ctx, defaultPendingSnapshotTimeout)
-	key := nextRequestKey()
 	a := &voterAdd{
 		h:        h,
 		ns:       ns,

@@ -635,7 +635,7 @@ func TestAddNode_PromotionKeepsTheGuard(t *testing.T) {
 			}
 			rs, err := h.startVoterAdd(ctx, ns, h.engine.GetNode(1), proto.ConfigChange{
 				Type: proto.AddNode, ReplicaID: 2, Address: addr, MustMatchConfigChangeID: true,
-			}, func() {}, false)
+			}, nextRequestKey(), func() {}, false)
 			return rs, 0, err
 		}},
 	} {
