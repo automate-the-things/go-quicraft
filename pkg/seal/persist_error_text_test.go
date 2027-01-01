@@ -637,6 +637,8 @@ func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 
 			var logs bytes.Buffer
 			out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+				// A failed step must not leave the log handler held.
+				defer release()
 				wait := func(ch <-chan struct{}, what string) error {
 					select {
 					case <-ch:
