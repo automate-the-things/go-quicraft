@@ -18,6 +18,8 @@
 #   publish  checks the signatures, then: draft release with every asset ->
 #            tags -> image tags -> published
 #
+# `plan` gives no tag when the commit's workflow files are not main's, and the
+# jobs after it are skipped (release-publish.sh).
 # A green `publish` job may have published nothing: it stops when main's
 # workflow files changed during the run (release-publish.sh). A job a project
 # adds after `publish` must ask for `needs.publish.outputs.published == 'true'`.

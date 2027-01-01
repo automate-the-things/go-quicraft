@@ -819,6 +819,89 @@ def comparison_fails(r, n):
     check(rc == 0 and o == ["published=true"], f"{n}: then it is published: {out} {o}")
 
 
+def plan_stops(r, n, sha, chosen, *names, tag="v0.1.0-alpha"):
+    """plan for `sha`, which chooses `chosen`: a notice and no outputs."""
+    rc, out, o = r.plan(sha)
+    notice = [x for x in out.splitlines() if x.startswith("::notice::")]
+    check(rc == 0 and o == {}, f"{n}: a clean stop without outputs: {rc} {out} {o}")
+    check(len(notice) == 1 and all(x in notice[0] for x in (chosen, tag, f"({', '.join(names)})")), f"{n}: the notice: {out}")
+    check("becomes" not in out and "::error::" not in out, f"{n}: nothing else is said: {out}")
+
+
+def plan_behind_a_workflow_change(r, n):
+    new = ".github/workflows/new.yml"
+    a = r.change("main.go", CI_FILE)
+    b = r.change(CI_FILE, new)
+    plan_stops(r, n, a, a, CI_FILE, new)
+    check(r.tags() == set() and r.releases() == {}, f"{n}: nothing is made: {r.tags()} {r.releases()}")
+    released_next(r, n, b)
+
+
+def plan_reads_main_again(r, n):
+    # The workflow change lands after plan's first fetch of main.
+    a = r.change("main.go", CI_FILE)
+    b = r.change(CI_FILE, push=False)
+    r.wrap_git(f'[ "$1" != ls-remote ] || git push -q origin {b}:refs/heads/main')
+    plan_stops(r, n, a, a, CI_FILE)
+
+
+def plan_for_documentation_behind_a_workflow_change(r, n):
+    a = r.change("main.go", CI_FILE)
+    r.publish("v0.1.0-alpha", a)
+    b, d = r.change("main.go"), r.change("docs/a.md")
+    r.runs(**{"c" + b: ["success"]})
+    rc, out, o = r.plan(d)
+    check(rc == 0 and o.get("sha") == b and "::notice::" not in out, f"{n}: equal files: {out} {o}")
+    # Between the two: the only such file that counts as documentation.
+    note = ".github/workflows/README.md"
+    e = r.change(note)
+    plan_stops(r, n, e, b, note, tag="v0.1.1-alpha")
+    # After the documentation commit, whose own files are those of b.
+    c = r.change(CI_FILE)
+    plan_stops(r, n, d, b, note, CI_FILE, tag="v0.1.1-alpha")
+    rc, out, o = r.plan(c)
+    check(rc == 0 and o == {"tag": "v0.1.1-alpha", "version": "0.1.1-alpha", "sha": c}, f"{n}: the next commit: {out} {o}")
+    rc, out, done = r.release("v0.1.1-alpha", c)
+    check(rc == 0 and done == ["published=true"], f"{n}: and is published: {out} {done}")
+
+
+def plan_when_main_moved_on(r, n):
+    a = r.change("main.go", CI_FILE)
+    want = {"tag": "v0.1.0-alpha", "version": "0.1.0-alpha", "sha": a}
+    for moved in ("nothing", "main.go", ".github/dependabot.yml", "sub/.github/workflows/ci.yml"):
+        if moved != "nothing":
+            r.change(moved)
+        rc, out, o = r.plan(a)
+        check(rc == 0 and o == want and "::notice::" not in out, f"{n}: {moved} changed: {out} {o}")
+
+
+def plan_with_a_tag_and_no_release(r, n):
+    a = r.change("main.go", CI_FILE)
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    tagged = r.tags()
+    b = r.change(CI_FILE)
+    os.unlink(os.path.join(r.stub, "releases.json"))
+    rc, out, o = r.plan(b)
+    check(len(tagged) == 2 and rc == 0 and o == {"tag": "v0.1.0-alpha", "version": "0.1.0-alpha", "sha": a}, f"{n}: handed out again: {out} {o}")
+    check("::notice::" not in out, f"{n}: it is not stopped: {out}")
+    rc, out, done = r.release("v0.1.0-alpha", a)
+    check(rc == 0 and done == ["published=true"] and r.tags() == tagged, f"{n}: and published: {out} {done}")
+
+
+def plan_comparison_fails(r, n):
+    a = r.change("main.go", CI_FILE)
+    flag = os.path.join(r.stub, "broken")
+    r.wrap_git(f'[ ! -e {flag} ] || case "$*" in $(cat {flag})) exit 128 ;; esac')
+    for broken in ("diff*FETCH_HEAD*", "fetch*--no-tags*"):
+        with open(flag, "w") as f:
+            f.write(broken)
+        rc, out, o = r.plan(a)
+        check(rc != 0 and o == {} and "::error::cannot" in out and "::notice::" not in out, f"{n}: {broken}: {rc} {out} {o}")
+        os.unlink(flag)
+    rc, out, o = r.plan(a)
+    check(rc == 0 and o.get("sha") == a, f"{n}: then it gets its number: {out} {o}")
+
+
 for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_resumes, finish_lookup_fails_once,
            older_draft_is_named, draft_of_the_same_number, another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
@@ -829,7 +912,9 @@ for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_
            same_workflow_files, workflow_changed_before_the_draft, workflow_changed_beside_an_old_draft,
            workflow_changed_just_before_the_comparison, workflow_changed_during_the_upload,
            workflow_changed_and_the_draft_stays, documentation_after_a_workflow_change,
-           tags_exist_and_workflows_differ, comparison_fails):
+           tags_exist_and_workflows_differ, comparison_fails,
+           plan_behind_a_workflow_change, plan_reads_main_again, plan_for_documentation_behind_a_workflow_change,
+           plan_when_main_moved_on, plan_with_a_tag_and_no_release, plan_comparison_fails):
     case(fn)
 
 # ---- the workflow --------------------------------------------------------------
@@ -841,6 +926,8 @@ check("needs: [plan, gates, build]\n" in jobs["sign"] and "if:" not in jobs["sig
 check([j for j in jobs if "environment:" in jobs[j]] == ["sign"] == [j for j in jobs if "secrets.RELEASE_SIGNING_KEY" in jobs[j]], "one job reaches the signing key")
 check("checkout@" not in jobs["sign"] and "scripts/" not in jobs["sign"] and "permissions: {}" in jobs["sign"], "the signing job runs nothing of the repository")
 check("if:" not in jobs["publish"].split("steps:")[0], "publish carries no `if` that could run it past a failed gate")
+check("    if: ${{ needs.plan.outputs.tag != '' }}\n" in jobs["gates"], "a plan without a tag skips the gates")
+check([j for j in ("build", "publish") if re.search(r"^    if:", jobs[j], re.M)] == [], "and with them the build and the publication")
 check([j for j in jobs if "release-publish.sh publish" in jobs[j]] == ["publish"], "one job publishes")
 check(jobs["plan"].index("release-publish.sh finish") < jobs["plan"].index("release-publish.sh plan"), "an interrupted release is finished before a number is given")
 check("contains(needs.*.result, 'cancelled')" in jobs["cut-off"] and "exit 1" in jobs["cut-off"] and "sign, publish]" in jobs["cut-off"] and "sign, publish, cut-off]" in jobs["failure-issue"], "a cancelled job opens the issue")

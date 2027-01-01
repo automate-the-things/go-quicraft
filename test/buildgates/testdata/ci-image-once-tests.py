@@ -89,11 +89,12 @@ state in a directory; no daemon, no network.
       line. The reaper removes nothing, warns of nothing and takes the lock on
       the next round. A lock without a creation time is not removed, nor is
       one younger than 600 s; an older one is.
+  O31 the image lock of ci.yml, each of its two copies: as O30.
 
   CI_IMAGE_TEST_TOP names another copy of the templates: O15 to O18 and O21
   fail on those of v1.91.1, O22 and O23 on those of v1.93.0, O24 on those with
   ci-image-cache.sh v16.1, O25, O26 and O29 on those with ci-image-once.sh v5,
-  O30 on those with reap-stale-ci-stacks.sh v9.3.
+  O30 on those with reap-stale-ci-stacks.sh v9.3, O31 on that of ci.yml v1.95.0.
 
   python3 -I test/buildgates/testdata/ci-image-once-tests.py [o1 o2 ...]
 """
@@ -478,12 +479,14 @@ def o13(h):
     check(all(rc == 0 for _, rc in res) and h.image("r:1") is None, f"O13 drop: {res} {h.image('r:1')}")
 
 
+def image_locks(path):
+    text = open(path).read()
+    return [re.sub("(?m)^" + m.group(1), "", m.group(0))
+            for m in re.finditer(r"(?ms)^( *)image_lock\(\) \{\n.*?^\1\}\n", text)]
+
+
 def o14(h):
-    def functions(name):
-        text = open(name).read()
-        return [re.sub("(?m)^" + m.group(1), "", m.group(0))
-                for m in re.finditer(r"(?ms)^( *)image_lock\(\) \{\n.*?^\1\}\n", text)]
-    ci, reap = functions(CI), functions(os.path.join(TOP, "scripts", "reap-stale-ci-stacks.sh"))
+    ci, reap = image_locks(CI), image_locks(os.path.join(TOP, "scripts", "reap-stale-ci-stacks.sh"))
     check(len(ci) == 2 and ci[0] == ci[1] and len(reap) == 1, f"O14 image_lock copies: {len(ci)}, {len(reap)}")
     pre = ("lock=repo-ci-image-lock; lock_wait=60; dk() { docker \"$@\"; }; in_budget() { return 0; }\n")
     for name, fn in (("ci.yml", ci[0]), ("reaper", reap[0])):
@@ -1055,8 +1058,37 @@ def o30(h):
               f"{name}: {creates} tries, still held: {held}: {p.stdout}")
 
 
+def o31(h):
+    os.rename(os.path.join(h.d, "bin/docker"), os.path.join(h.d, "bin/docker-base"))
+    h.write("bin/docker", REAP_DOCKER)
+    zone = f"X{time.gmtime().tm_hour - 12:+d}"   # as in O30
+    copies = image_locks(CI)
+    check(len(copies) == 2, f"O31 image_lock copies: {len(copies)}")
+    for copy, fn in enumerate(copies, 1):
+        for what, age, taken, removed in (("gone", 5, True, False), ("untimed", 5, False, False),
+                                          ("", 500, False, False), ("", 700, True, True)):
+            h.forget("image-lock")
+            if os.path.isdir(os.path.join(h.d, "gone")):   # the stub's mark of the copy before
+                os.rmdir(os.path.join(h.d, "gone"))
+            os.mkdir(os.path.join(h.d, "ctr/repo-ci-image-lock"))
+            for n, v in (("id", "c-held"), ("image", "x"), ("label", ""),
+                         ("created", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age)))):
+                h.write(f"ctr/repo-ci-image-lock/{n}", v + "\n", 0o644)
+            h.write("log", "", 0o644)
+            # A lock that stays held is asked for until the timeout ends the wait.
+            p = subprocess.run(["timeout", "30" if taken else "3", "bash", "-e", "-c", fn + "image_lock"], text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=h.env(TZ=zone, STUB_LOCK_INSPECT=what))
+            rms = [c for c in open(os.path.join(h.d, "log")).read().split("\n") if c.startswith("rm ")]
+            name = f"O31 copy {copy}, {what or 'a lock'} {age} s old"
+            check(p.returncode == (0 if taken else 124), f"{name}: exit {p.returncode}: {p.stdout}")
+            # In `gone` the one removal is the stub's own, for the holder.
+            check(rms == (["rm c-held"] if removed or what == "gone" else []), f"{name}: removals {rms}: {p.stdout}")
+            check(("removed the stale" in p.stdout) == removed and "could not be removed" not in p.stdout,
+                  f"{name}: {p.stdout}")
+
+
 HOST_CASES = (o1, o2, o3, o4, o4b, o5, o5b, o6, o7, o8, o9, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o22, o23, o24,
-              o25, o26, o27, o28, o29, o30)
+              o25, o26, o27, o28, o29, o30, o31)
 FILE_CASES = (o10, o21)
 asked = sys.argv[1:]
 unknown = set(asked) - {c.__name__ for c in HOST_CASES + FILE_CASES}
@@ -1071,4 +1103,4 @@ for case in FILE_CASES:
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     raise SystemExit(1)
-print("ok: ci-image-once.sh " + (" ".join(asked) or "O1 to O30"))
+print("ok: ci-image-once.sh " + (" ".join(asked) or "O1 to O31"))
