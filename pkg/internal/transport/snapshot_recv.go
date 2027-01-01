@@ -110,13 +110,14 @@ const (
 	maxSnapshotTransferDuration = time.Hour
 
 	// snapshotChunkAllowance is how long a transfer may take for each chunk it
-	// declares, whatever transferBudget says. A host that paces what it sends
-	// (Config.MaxSnapshotSendRate) has each chunk through in at most eight
-	// seconds, config.MaxConcurrentSnapshotSends, however large its frame and
-	// however many transfers share the rate; this is twice that. A peer gains no more from it than from declaring the work:
-	// the count is bounded by maxAdmissibleChunkCount, and the throughput
-	// floor holds for as long as the transfer runs.
-	snapshotChunkAllowance = 2 * config.MaxConcurrentSnapshotSends * time.Second
+	// declares, whatever transferBudget says: 30 seconds. A host that paces
+	// what it sends (Config.MaxSnapshotSendRate) has each chunk through in at
+	// most snapshotFrameSeconds, however large its frame and however many
+	// transfers share the rate; this is twice that. A peer gains no more from
+	// it than from declaring the work: the count is bounded by
+	// maxAdmissibleChunkCount, and the throughput floor holds for as long as
+	// the transfer runs.
+	snapshotChunkAllowance = time.Duration(2*snapshotFrameSeconds) * time.Second
 
 	// minSnapshotTransferDuration is the floor on the derived per-transfer
 	// budget, so a small snapshot on a congested link is not failed by an

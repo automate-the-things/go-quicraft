@@ -54,8 +54,9 @@ const (
 
 	// MaxConcurrentSnapshotSends is how many snapshot transfers of one host
 	// run at once, at most, when MaxSnapshotSendRate is set. They share the
-	// rate evenly. Each of their frames has this many seconds, so fewer run
-	// at once when the frames are larger than the rate passes in one second. A
+	// rate evenly. Each of their frames has 15 seconds, half of
+	// SnapshotChunkReadTimeout, so fewer run at once when a large membership
+	// makes the frames larger than the rate passes in about two seconds. A
 	// further transfer waits for its turn before it opens its stream. With no
 	// rate set there is no such limit.
 	MaxConcurrentSnapshotSends = 8
@@ -225,8 +226,9 @@ type TransportConfig struct {
 	//
 	// Every chunk repeats the path and the membership of the snapshot. A
 	// snapshot for which these are so large that the rate does not pass one
-	// frame in eight seconds is not sent; the log names the rate it needs. At
-	// 64 KB/s that is more than 256 KiB, about 1000 members with addresses of
+	// frame in 15 seconds is not sent; the log names the rate it needs. At
+	// 64 KB/s that is a frame of more than 960 KiB, which takes a path and a
+	// membership of more than 480 KiB, about 1800 members with addresses of
 	// 256 bytes.
 	//
 	// Set it only when every host that receives snapshots from this one runs
