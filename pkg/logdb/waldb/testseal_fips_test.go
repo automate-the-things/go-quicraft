@@ -17,8 +17,10 @@
 package waldb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
@@ -42,4 +44,57 @@ func openChaChaFrame(_ []byte, _ uint64, _, _ []byte) ([]byte, error) {
 // Callers must have enabled seal.AllowWeakKDFParams.
 func newTestSealStrategy(passphrase []byte) (*seal.SoftwareStrategy, error) {
 	return seal.NewSoftwareStrategyFIPS(context.Background(), passphrase, 1000)
+}
+
+// TestChaChaFrameRefusedByBarrier hands a barrier of this build a well-formed
+// frame that names ChaCha20-Poly1305. Every failed decryption returns the same
+// ErrDecryptionFailed, so the error alone does not separate a refused algorithm
+// from a failed authentication. The frame is therefore one the barrier sealed
+// itself, with only the algorithm byte changed: AES-256-GCM has the same nonce
+// and tag lengths, and the byte is not authenticated, which the AES-128-GCM case
+// shows. Nothing but the algorithm is left to refuse.
+func TestChaChaFrameRefusedByBarrier(t *testing.T) {
+	t.Cleanup(seal.AllowWeakKDFParams())
+	cfg := testBarrierConfig(1)
+	barrier, err := seal.NewBarrier(cfg)
+	if err != nil {
+		t.Fatalf("NewBarrier: %v", err)
+	}
+	strategy, err := newTestSealStrategy([]byte("chacha-refusal"))
+	if err != nil {
+		t.Fatalf("newTestSealStrategy: %v", err)
+	}
+	t.Cleanup(func() { strategy.Close() })
+	if err := barrier.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("barrier.Initialize: %v", err)
+	}
+
+	plaintext, callerContext := []byte("one sealed frame"), []byte("position")
+	sealed, err := barrier.EncryptWithContext(nil, plaintext, callerContext)
+	if err != nil {
+		t.Fatalf("EncryptWithContext: %v", err)
+	}
+	const algorithmOffset = 8 // the epoch comes first
+	if got := seal.SymmetricAlgorithm(sealed[algorithmOffset]); got != seal.AlgAES256GCM {
+		t.Fatalf("the sealed frame names %v, want %v", got, seal.AlgAES256GCM)
+	}
+	openAs := func(alg seal.SymmetricAlgorithm) ([]byte, error) {
+		frame := bytes.Clone(sealed)
+		frame[algorithmOffset] = byte(alg)
+		return barrier.DecryptWithContext(nil, frame, callerContext)
+	}
+	for _, alg := range []seal.SymmetricAlgorithm{seal.AlgAES256GCM, seal.AlgAES128GCM} {
+		if got, err := openAs(alg); err != nil || !bytes.Equal(got, plaintext) {
+			t.Fatalf("the frame that names %v opened as %q, %v; want %q", alg, got, err, plaintext)
+		}
+	}
+	if got, err := openAs(seal.AlgChaCha20Poly1305); !errors.Is(err, seal.ErrDecryptionFailed) {
+		t.Fatalf("the frame that names ChaCha20-Poly1305 opened as %q, %v; want %v", got, err, seal.ErrDecryptionFailed)
+	}
+
+	// Where the cipher is configured, the refusal has an error of its own.
+	cfg.Algorithm = seal.AlgChaCha20Poly1305
+	if _, err := seal.NewBarrier(cfg); !errors.Is(err, seal.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewBarrier with ChaCha20-Poly1305 = %v, want %v", err, seal.ErrUnsupportedAlgorithm)
+	}
 }
