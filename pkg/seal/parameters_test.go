@@ -1093,6 +1093,39 @@ func TestParameters_StampWithRootKeyNeedsTheRecord(t *testing.T) {
 	}
 }
 
+// TestParameters_StampRefusesEpochZero checks that no stamp makes a sealed root
+// key whose epoch 0 the load then refuses.
+func TestParameters_StampRefusesEpochZero(t *testing.T) {
+	b, _, s, _ := mixedBarrier(t, nil, []byte("data"))
+	own := b.SealedRootKeyData()
+	rootKey, err := s.UnsealRootKey(context.Background(), own, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*SealedRootKey)
+	}{
+		{"HKDFV3", func(*SealedRootKey) {}},
+		{"HKDFV3 without a record", func(k *SealedRootKey) { k.Parameters = nil }},
+		{"HKDFV2", func(k *SealedRootKey) {
+			k.HKDFVersion, k.Parameters, k.KnownEpochs = HKDFV2, nil, []uint64{k.Epoch}
+		}},
+	} {
+		blob := cloneSealedRootKey(own)
+		tc.change(blob)
+		blob.KnownEpochs = append([]uint64{0}, blob.KnownEpochs...)
+		checkStampRefused(t, b, tc.name, blob)
+		before := cloneSealedRootKey(blob)
+		if err := StampSealedStateMACWithRootKey(rootKey, 1, blob); !errors.Is(err, ErrInvalidSealedParameters) {
+			t.Errorf("%s: StampSealedStateMACWithRootKey = %v, want ErrInvalidSealedParameters", tc.name, err)
+		}
+		if !reflect.DeepEqual(blob, before) {
+			t.Errorf("%s: the refused stamp with the root key changed the sealed root key", tc.name)
+		}
+	}
+}
+
 // TestDecrypt_HeaderAlgorithmMustBeTheEpochs checks that the algorithm byte of
 // a frame is compared with its epoch's AEAD and selects nothing.
 func TestDecrypt_HeaderAlgorithmMustBeTheEpochs(t *testing.T) {
