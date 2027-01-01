@@ -394,8 +394,14 @@ type DB struct {
 	poisonHook func(cause error)
 }
 
-// poison marks the DB fail-stopped after an fsync failure. Idempotent;
-// the first call logs the cause at Error level.
+// errWriteDidNotReturn is the cause of the stop after a write that ended by a
+// panic or by runtime.Goexit: its records may be on disk, and nothing took
+// them back.
+var errWriteDidNotReturn = errors.New("waldb: a write ended without returning; its records may be on disk")
+
+// poison marks the DB fail-stopped after an fsync failure, or after a write
+// that did not return. Idempotent; the first call logs the cause at Error
+// level. The flag is set before the log call, which may not return.
 func (db *DB) poison(cause error) {
 	if db.poisonHook != nil {
 		db.poisonHook(cause)
@@ -3588,7 +3594,41 @@ func (s *walShard) reserveLanding(framedLen int) error {
 // is applied here. That record may well be on the medium, and a floor above a
 // record recovery still has to decrypt is the one direction that breaks the
 // node (WALDecryptError at startup) rather than merely retaining a key.
+//
+// A write can end without returning: the log handler and the disk monitor
+// callbacks of the application run inside it. The DB is then stopped and the
+// record's epoch kept, before the caller releases s.mu.
 func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
+	var sealed recordLanding
+	settled := false
+	defer s.stopUnlessSettled(&settled, &sealed)
+	landing, err := s.appendRecord(data, &sealed)
+	settled = true
+	return landing, err
+}
+
+// stopUnlessSettled stops the DB for a step of a write that did not return.
+// The step defers it before its first byte can reach a segment and sets
+// settled once it has returned. The records stay on disk as they are: a
+// truncation here could not be completed or proven. So the epoch of sealed,
+// the record the step had sealed, is folded into the floor; nil means that the
+// step seals none. The panic is not recovered. Caller holds s.mu.
+func (s *walShard) stopUnlessSettled(settled *bool, sealed *recordLanding) {
+	if *settled {
+		return
+	}
+	if sealed != nil {
+		s.commitEpoch(*sealed)
+	}
+	if s.poison != nil {
+		s.poison(errWriteDidNotReturn)
+	}
+}
+
+// appendRecord is writeRecord without its guard. It keeps sealed up to date
+// with the record it has sealed: the segment the record goes to, its epoch and
+// the seal pin it still holds.
+func (s *walShard) appendRecord(data []byte, sealed *recordLanding) (recordLanding, error) {
 	if err := s.ensureActiveSegment(); err != nil {
 		return recordLanding{}, err
 	}
@@ -3616,7 +3656,6 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 	// lands so recomputeMinWriteEpoch can never purge a DEK a live record still
 	// needs.
 	writeData := data
-	var writeEpoch, pinnedEpoch uint64
 	var positional bool
 	if s.barrier != nil {
 		// A barrier that cannot authenticate a caller context seals the record
@@ -3636,6 +3675,7 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 		// error return below releases the pin; on success it travels on the
 		// landing (see recordLanding).
 		var encrypted []byte
+		var writeEpoch, pinnedEpoch uint64
 		var err error
 		if s.pinner != nil {
 			encrypted, pinnedEpoch, err = s.pinner.EncryptWithEpochPinnedContext(nil, data, contextAAD)
@@ -3649,7 +3689,9 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 		if len(encrypted) >= ciphertextEpochSize {
 			writeEpoch = binary.BigEndian.Uint64(encrypted[:ciphertextEpochSize])
 		}
+		*sealed = recordLanding{epoch: writeEpoch, pinnedEpoch: pinnedEpoch}
 	}
+	sealed.segID = s.activeSegmentID
 
 	_, err := s.activeSegment.Write(writeData)
 	if errors.Is(err, ErrSegmentFull) {
@@ -3659,26 +3701,25 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 			// another segment now would store a ciphertext bound to a position
 			// it does not occupy, which recovery could never open — fail
 			// instead of writing an unreadable record.
-			s.releaseSealPin(&recordLanding{pinnedEpoch: pinnedEpoch})
+			s.releaseSealPin(sealed)
 			return recordLanding{}, ErrLandingSegmentOverflow
 		}
 		// No context was bound (plaintext, or hardware mode), so these bytes
 		// are position-independent and may be moved to a fresh segment AS IS.
 		// Nothing is re-encrypted.
 		if rotErr := s.rotateSegment(); rotErr != nil {
-			s.releaseSealPin(&recordLanding{pinnedEpoch: pinnedEpoch})
+			s.releaseSealPin(sealed)
 			return recordLanding{}, rotErr
 		}
+		// The record goes to the post-rotation segment.
+		sealed.segID = s.activeSegmentID
 		_, err = s.activeSegment.Write(writeData)
 	}
 	if err != nil {
-		s.releaseSealPin(&recordLanding{pinnedEpoch: pinnedEpoch})
+		s.releaseSealPin(sealed)
 		return recordLanding{}, err
 	}
-
-	// s.activeSegmentID is the post-rotation segment when a rotation occurred
-	// above, so this names the segment that actually holds the record.
-	landing := recordLanding{segID: s.activeSegmentID, epoch: writeEpoch, pinnedEpoch: pinnedEpoch}
+	landing := *sealed
 
 	// Queued, not reported: the caller reports it with the fsync samples
 	// once it has committed the write or rolled it back.
@@ -3698,6 +3739,7 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 			// cannot skip them.
 			s.commitEpoch(landing)
 			landing.pinnedEpoch = 0 // consumed by commitEpoch
+			sealed.pinnedEpoch = 0
 			if s.poison != nil {
 				s.poison(syncErr)
 			}
@@ -3734,16 +3776,22 @@ func (s *walShard) syncSegment() error {
 // result it waits for. synced is false when no sync was issued (noSync, or
 // no active segment). The caller must hold s.mu.
 func (s *walShard) syncActiveSegment() (d time.Duration, synced bool, err error) {
+	d, synced, err = s.timedSync()
+	if err != nil && s.poison != nil {
+		s.poison(err)
+	}
+	return d, synced, err
+}
+
+// timedSync is syncActiveSegment without the stop: the caller must poison the
+// DB on an error. It calls no code of the application.
+func (s *walShard) timedSync() (d time.Duration, synced bool, err error) {
 	if s.opts.noSync || s.activeSegment == nil {
 		return 0, false, nil
 	}
 	fsyncStart := time.Now()
 	err = s.activeSegment.Sync()
-	d = time.Since(fsyncStart)
-	if err != nil && s.poison != nil {
-		s.poison(err)
-	}
-	return d, true, err
+	return time.Since(fsyncStart), true, err
 }
 
 // observeFsync hands one fsync latency to the metrics collector. It is called
@@ -4063,14 +4111,11 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 	writeStart := time.Now()
 
 	// Stack-allocated per-shard bookkeeping, avoiding map allocation on the
-	// hot path. dirtyShards/dirtyCount track shards that took a successful
-	// write (fsync + commit targets); checkpoints capture each touched shard's
-	// pre-batch segment state for rollback; pending stages in-memory updates
-	// applied only after all WAL writes and sync succeed.
-	var dirtyShards [DefaultShardCount]*walShard
+	// hot path. checkpoints capture each touched shard's pre-batch segment
+	// state for rollback; pending stages in-memory updates applied only after
+	// all WAL writes and sync succeed.
 	var checkpoints [DefaultShardCount]shardCheckpoint
 	var pending [DefaultShardCount]pendingMemUpdates
-	dirtyCount := 0
 
 	// Lock every WAL shard this batch touches for the ENTIRE batch lifecycle:
 	// checkpoint capture -> record write -> fsync -> in-memory commit (or
@@ -4129,6 +4174,55 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		return err
 	}
 
+	// A batch that ends without returning has neither committed nor rolled
+	// back. This runs before the metrics and the unlocks above.
+	settled := false
+	defer func() {
+		if !settled {
+			db.stopUnsettledBatch(&checkpoints, &pending)
+		}
+	}()
+	err := db.writeBatchLocked(updates, &checkpoints, &pending)
+	settled = true
+	if err != nil {
+		return err
+	}
+
+	if db.metrics != nil {
+		db.metrics.ObserveWriteLatency(time.Since(writeStart))
+	}
+	return nil
+}
+
+// stopUnsettledBatch stops the DB for a SaveState batch that ended by a panic
+// or by runtime.Goexit, and keeps the seal epochs of its staged records, as
+// after a failed sync (commitPendingEpochs). It truncates nothing and recovers
+// nothing. A batch without a checkpoint has written no record. The caller
+// holds every touched shard's mu.
+func (db *DB) stopUnsettledBatch(
+	checkpoints *[DefaultShardCount]shardCheckpoint,
+	pending *[DefaultShardCount]pendingMemUpdates,
+) {
+	for i := range checkpoints {
+		if checkpoints[i].valid {
+			db.commitPendingEpochs(pending)
+			db.poison(errWriteDidNotReturn)
+			return
+		}
+	}
+}
+
+// writeBatchLocked writes, syncs and commits a validated SaveState batch, or
+// rolls it back. The caller holds every touched shard's mu.
+func (db *DB) writeBatchLocked(
+	updates []logdb.Update,
+	checkpoints *[DefaultShardCount]shardCheckpoint,
+	pending *[DefaultShardCount]pendingMemUpdates,
+) error {
+	// The shards that took a successful write (fsync + commit targets).
+	var dirtyShards [DefaultShardCount]*walShard
+	dirtyCount := 0
+
 	// Phase 1: Write all records to their shards WITHOUT fsyncing. All touched
 	// shard locks are already held.
 	for i := range updates {
@@ -4139,26 +4233,13 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		// Capture the segment checkpoint before the first write to this shard.
 		// For non-lazy shards with an existing active segment, capture now;
 		// lazy shards capture inside saveUpdate after ensureActiveSegment.
-		// Flush the open block first so rollbackShard->DiscardPending can
-		// reliably reload the pre-batch tail from disk (see
-		// captureCheckpointAfterEnsure for the invariant).
-		if !checkpoints[shardIdx].valid && shard.activeSegment != nil {
-			if err := shard.activeSegment.flushBlock(); err != nil {
-				return db.rollbackBatch(&checkpoints, &pending, err)
-			}
-			checkpoints[shardIdx] = shardCheckpoint{
-				fileOffset:  shard.activeSegment.fileOffset,
-				blockOffset: shard.activeSegment.blockOffset,
-				recordCount: shard.activeSegment.RecordCount(),
-				seg:         shard.activeSegment,
-				segID:       shard.activeSegmentID,
-				valid:       true,
-			}
+		if err := captureCheckpointAfterEnsure(shard, &checkpoints[shardIdx]); err != nil {
+			return db.rollbackBatch(checkpoints, pending, err)
 		}
 
 		err := shard.saveBatchedUpdate(u, &pending[shardIdx], &checkpoints[shardIdx])
 		if err != nil {
-			return db.rollbackBatch(&checkpoints, &pending, err)
+			return db.rollbackBatch(checkpoints, pending, err)
 		}
 
 		if dirtyShards[shardIdx] == nil {
@@ -4167,8 +4248,8 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		}
 	}
 
-	// Phase 2: Sync all dirty shards to stable storage. A failure here has
-	// already poisoned the DB (see syncSegment): the batch's records are
+	// Phase 2: Sync all dirty shards to stable storage. A failure here stops
+	// the DB (see syncSegment): the batch's records are
 	// written but not provably durable, and a rollback truncation could not be
 	// proven durable either after a failed fsync. Surface the fail-stop to the
 	// caller alongside the underlying cause.
@@ -4177,7 +4258,7 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		// Phase 3 never runs, so the batch's staged epochs would be dropped —
 		// yet its records ARE written and nothing truncates them, so they can
 		// replay on the next start. Retain their DEKs; see commitPendingEpochs.
-		db.commitPendingEpochs(&pending)
+		db.commitPendingEpochs(pending)
 		return errors.Join(ErrDBPoisoned, err)
 	}
 
@@ -4193,11 +4274,6 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 			pending[i].applyTo(dirtyShards[i])
 		}
 	}
-
-	if db.metrics != nil {
-		db.metrics.ObserveWriteLatency(time.Since(writeStart))
-	}
-
 	return nil
 }
 
@@ -4594,15 +4670,16 @@ type shardSyncResult struct {
 // fdatasyncs run concurrently to bound batch latency; each goroutine touches a
 // distinct shard whose lock the caller holds (excluding all other accessors),
 // and the go statement establishes happens-before from the Phase 1 writes, so
-// the concurrent syncActiveSegment calls are race-free. No metrics
-// collector is called here: each shard's latency is queued (pendingFsync)
-// and SaveState observes it once the batch is settled.
+// the concurrent syncs are race-free. No code of the application is called
+// here: each shard's latency is queued (pendingFsync) and SaveState observes
+// it once the batch is settled, and SaveState, not this function, poisons the
+// DB on the error returned.
 func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
-				d, synced, err := dirtyShards[i].syncActiveSegment()
+				d, synced, err := dirtyShards[i].timedSync()
 				if synced {
 					dirtyShards[i].pendingFsync = append(dirtyShards[i].pendingFsync, d)
 				}
@@ -4613,17 +4690,18 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 	}
 	if dirtyCount > 1 {
 		// Parallel sync across shards — each fdatasync runs concurrently.
-		// The goroutines call no metrics collector: a collector that panicked
-		// in one would end the process, and one that called runtime.Goexit
-		// would leave its result unsent and this loop waiting forever. Each
-		// failed shard is poisoned inside its goroutine (syncActiveSegment),
-		// and the latencies are queued here once every result is in.
+		// The goroutines call no metrics collector and no log handler: a
+		// panic of one would end the process instead of reaching the caller
+		// of SaveState. The result is sent in a defer, so this loop ends even
+		// when a file system ends the goroutine inside the sync. The
+		// latencies are queued here once every result is in.
 		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
-					d, synced, err := s.syncActiveSegment()
-					resCh <- shardSyncResult{shard: s, latency: d, synced: synced, err: err}
+					r := shardSyncResult{shard: s, err: errWriteDidNotReturn}
+					defer func() { resCh <- r }()
+					r.latency, r.synced, r.err = s.timedSync()
 				}(dirtyShards[i])
 			}
 		}
@@ -4917,7 +4995,11 @@ func (db *DB) rollbackStandalone(s *walShard, cp *shardCheckpoint, writeErr erro
 	if !cp.valid {
 		return writeErr
 	}
-	if dErr := rollbackShard(s, cp); dErr != nil {
+	settled := false
+	defer s.stopUnlessSettled(&settled, nil)
+	dErr := rollbackShard(s, cp)
+	settled = true
+	if dErr != nil {
 		return &BatchWriteError{WriteErr: writeErr, DiscardErrors: []error{dErr}}
 	}
 	return writeErr
@@ -4934,11 +5016,18 @@ func (db *DB) rollbackStandalone(s *walShard, cp *shardCheckpoint, writeErr erro
 // makes that invariant unconditional rather than relying on a prior Sync
 // having happened to flush the same block, so any future write path that
 // advances blockOffset before a batch cannot silently corrupt the rollback.
+//
+// The flush writes to the segment, so it has the guard of a write
+// (stopUnlessSettled).
 func captureCheckpointAfterEnsure(s *walShard, cp *shardCheckpoint) error {
 	if cp.valid || s.activeSegment == nil {
 		return nil
 	}
-	if err := s.activeSegment.flushBlock(); err != nil {
+	settled := false
+	defer s.stopUnlessSettled(&settled, nil)
+	err := s.activeSegment.flushBlock()
+	settled = true
+	if err != nil {
 		return err
 	}
 	cp.fileOffset = s.activeSegment.fileOffset
