@@ -863,6 +863,15 @@ step workers are the only producers of snapshot sends, and each send does
 transport first would allow `WaitGroup.Add` concurrent with `Wait`, and send
 goroutines touching a torn-down transport.
 
+**The engine's worker only hands a snapshot send over.** It starts the transfer
+and pins the snapshot's directory, both in memory. The goroutine of the transfer
+opens the file, reads its record, and then takes the pin away, also when it
+panics or the host closes. The pins have a small lock of their own, which nobody
+holds over disk work, so the worker never waits for a save or a clean-up that
+holds the snapshot-directory lock. The clean-up asks for the pins again right
+before each removal. If it had already begun to remove the directory, the open
+fails, nothing is sent, and the leader sends the newer snapshot.
+
 `Close` returns the `errors.Join` of an incomplete drain, each state machine's
 `Close`, the LogDB `Close`, each barrier's `Seal` and the directory lock's
 release. A transport stop failure is

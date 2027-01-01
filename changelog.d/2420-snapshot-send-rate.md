@@ -5,8 +5,9 @@
   bytes per second, over all its transfers together. They share the rate evenly
   and at most eight run at once, fewer where a large membership makes the chunk
   frames larger; a further one waits for its turn. With a rate set, a frame is
-  what the rate passes in one second, between 64 KiB and 2 MiB, and at least half
-  of it is data. Heartbeats, votes and log entries are not delayed. 0, the
+  what the rate passes in one second, between 64 KiB and 2 MiB, and larger where
+  at least half of it would not be data or a receiver would refuse the number of
+  chunks. Heartbeats, votes and log entries are not delayed. 0, the
   default, is no limit; a rate below 64 KB/s is refused. Upgrade every host that
   receives snapshots before you give a host that sends to it a rate.
 - `SnapshotSendRateTooLowError`: a snapshot is not sent when the rate cannot pass
@@ -21,9 +22,15 @@
   transfer must move at least 4 KB/s on average over the last minute, once its
   first minute is over, where 1 KB/s over its whole time was enough (#2420).
 - A snapshot in small chunks takes no more of `MaxSnapshotReceiveMemory` than
-  one in large chunks: the file path, the file record and the membership are
-  decoded and count once for each file, and every chunk keeps only its data in
-  memory. The record of each chunk and one buffer for each transfer count against
-  an allowance on top of the setting: one sixty-fourth of it, and 512 KiB for
-  each transfer a host receives at once. A membership that needs a larger buffer
-  takes the rest from the setting during the transfer (#2420).
+  one in large chunks. A receiver keeps the membership once for each snapshot and
+  the path and record of a file once for each file, and counts these and the data.
+  The fixed record of each chunk counts against an allowance of one sixty-fourth
+  of the setting on top of it, and against the setting once that is full. Each
+  transfer a host receives at once has a fixed reserve of 4.64 MiB besides (#2420).
+- A snapshot whose chunks do not all have the same membership is refused as
+  `malformed` (#2420).
+
+### Fixed
+
+- A slow disk no longer holds back the shards of an engine worker that sends a
+  snapshot: the transfer opens the snapshot's file itself (#2420).
