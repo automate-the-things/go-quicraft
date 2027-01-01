@@ -494,7 +494,7 @@ func (h *Host) checkOldRoot(p *relocatePlan, oldRoot, oldTree, newRoot, newTree 
 		} else if same {
 			return p.refuse("new tree leads to the old directory", path, ErrInvalidOperation)
 		}
-		if within, err := h.directoryWithin(path, oldRoot); err != nil {
+		if within, err := h.directoryWithin(path, oldRoot, true); err != nil {
 			return p.refuse("compare new tree and old directory", path, err)
 		} else if within {
 			return p.refuse("new tree leads into the old directory", path, ErrInvalidOperation)
@@ -516,27 +516,30 @@ func (h *Host) oneDirectory(a, b string) (bool, error) {
 	return h.sameDirectory(absA, absB)
 }
 
-// directoriesNest reports whether one of a and b lies strictly inside the
-// other.
-func (h *Host) directoriesNest(a, b string) (bool, error) {
-	if within, err := h.directoryWithin(a, b); err != nil || within {
+// directoriesNest reports whether the old or the new directory lies strictly
+// inside the other, or the path of the new one passes through the old one. The
+// reverse, an old path that only passes a link standing in the new directory,
+// is no nesting: nothing of the new path depends on the old directory.
+func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
+	if within, err := h.directoryWithin(oldDir, newDir, false); err != nil || within {
 		return within, err
 	}
-	return h.directoryWithin(b, a)
+	return h.directoryWithin(newDir, oldDir, true)
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk: whether a name on the way to inner is looked up in outer under any
-// name, so that removing outer takes inner away. The directories looked at are
-// those above the text of inner and those lookupDirectories meets while it
-// follows each symbolic link: a link inside outer that leads out of it counts.
-// A second name of outer itself does not lie below it, whatever links it
+// on disk. The directories looked at are those above the text of inner and
+// those above the directory inner leads to. With everyHop they are also all
+// those lookupDirectories meets while it follows each symbolic link of inner,
+// so a link inside outer that leads out of it counts: whether a name on the way
+// to inner is looked up in outer under any name, and removing outer takes inner
+// away. A second name of outer itself does not lie below it, whatever links it
 // passes. A directory that does not exist is passed over, so an outer that is
 // gone holds nothing and an inner not yet made is judged by the directories
 // that exist on the way to it; any other lookup error is returned, so the
 // caller refuses rather than guesses. A mount of a directory inside outer at
 // another place is not recognised: nothing above the mount leads to outer.
-func (h *Host) directoryWithin(inner, outer string) (bool, error) {
+func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error) {
 	// A relative NodeHostDir against an absolute DataDir is otherwise never
 	// nested.
 	inner, outer, err := absolutePair(inner, outer)
@@ -569,9 +572,16 @@ func (h *Host) directoryWithin(inner, outer string) (bool, error) {
 	if same, err := isOuter(inner); err != nil || same {
 		return false, err
 	}
-	dirs, _, err := lookupDirectories(inner)
+	dirs, _, end, err := lookupDirectories(inner)
 	if err != nil {
 		return false, err
+	}
+	if !everyHop {
+		dirs = nil
+		for dir := end; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			dirs = append(dirs, dir)
+		}
 	}
 	for _, dir := range dirs {
 		if found, err := isOuter(dir); err != nil || found {
@@ -590,13 +600,15 @@ const maxRelocateLinks = 40
 // path without symbolic links. A link sends the walk on to its target, from the
 // directory that holds the link when the target is relative. linked is the tail
 // of dirs that starts with the directory holding the first link, empty without
-// one. The walk ends at the first name that does not exist. More than
+// one. end is what path leads to, itself a path without symbolic links. The walk
+// ends at the first name that does not exist, and end is then that name in the
+// directory it was looked up in. More than
 // maxRelocateLinks links are refused with ErrInvalidOperation; any other lookup
 // error is returned.
-func lookupDirectories(path string) (dirs, linked []string, err error) {
+func lookupDirectories(path string) (dirs, linked []string, end string, err error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	const sep = string(filepath.Separator)
 	dir := filepath.VolumeName(abs) + sep
@@ -616,17 +628,18 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		next := filepath.Join(dir, name)
 		info, err := os.Lstat(next)
 		if errors.Is(err, fs.ErrNotExist) {
+			dir = next
 			break
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		if info.Mode()&fs.ModeSymlink == 0 {
 			dir = next
 			continue
 		}
 		if links++; links > maxRelocateLinks {
-			return nil, nil, fmt.Errorf("%w: more than %d symbolic links on the way to %s",
+			return nil, nil, "", fmt.Errorf("%w: more than %d symbolic links on the way to %s",
 				ErrInvalidOperation, maxRelocateLinks, path)
 		}
 		if firstLink < 0 {
@@ -634,7 +647,7 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		}
 		target, err := os.Readlink(next)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		target = filepath.FromSlash(target)
 		if filepath.IsAbs(target) {
@@ -646,9 +659,9 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		rest = target + sep + rest
 	}
 	if firstLink < 0 {
-		return dirs, nil, nil
+		return dirs, nil, dir, nil
 	}
-	return dirs, dirs[firstLink:], nil
+	return dirs, dirs[firstLink:], dir, nil
 }
 
 // absolutePair returns a and b as absolute paths, so that pathWithin
@@ -856,7 +869,7 @@ func syncRootToFirstLink(fsys snapshotFS, newRoot, replicaDir string) (string, e
 	if err != nil {
 		return newRoot, err
 	}
-	_, linked, err := lookupDirectories(replicaDir)
+	_, linked, _, err := lookupDirectories(replicaDir)
 	if err != nil {
 		return replicaDir, err
 	}
@@ -889,7 +902,7 @@ func syncRootToFirstLink(fsys snapshotFS, newRoot, replicaDir string) (string, e
 func syncLinkedDirectories(fsys snapshotFS, paths []string) (string, error) {
 	synced := make(map[string]bool)
 	for _, path := range paths {
-		_, linked, err := lookupDirectories(path)
+		_, linked, _, err := lookupDirectories(path)
 		if err != nil {
 			return path, err
 		}

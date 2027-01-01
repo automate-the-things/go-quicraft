@@ -1697,13 +1697,14 @@ func TestLookupDirectories_LinkLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	atLimit := filepath.Join(root, fmt.Sprintf("link-%d", maxRelocateLinks), "in")
-	dirs, linked, err := lookupDirectories(atLimit)
-	if err != nil || len(dirs) == 0 || dirs[len(dirs)-1] != end || len(linked) == 0 || linked[0] != root {
-		t.Errorf("lookupDirectories with %d links = %v, %v, %v; want the last directory %s and the first link in %s",
-			maxRelocateLinks, dirs, linked, err, end, root)
+	dirs, linked, leadsTo, err := lookupDirectories(atLimit)
+	if err != nil || len(dirs) == 0 || dirs[len(dirs)-1] != end || len(linked) == 0 || linked[0] != root ||
+		leadsTo != filepath.Join(end, "in") {
+		t.Errorf("lookupDirectories with %d links = %v, %v, %q, %v; want the last directory %s, the first link in %s and the end in the last directory",
+			maxRelocateLinks, dirs, linked, leadsTo, err, end, root)
 	}
 	for _, name := range []string{fmt.Sprintf("link-%d", maxRelocateLinks+1), "loop"} {
-		if dirs, _, err := lookupDirectories(filepath.Join(root, name, "in")); !errors.Is(err, ErrInvalidOperation) {
+		if dirs, _, _, err := lookupDirectories(filepath.Join(root, name, "in")); !errors.Is(err, ErrInvalidOperation) {
 			t.Errorf("lookupDirectories through %s = %v, %v; want ErrInvalidOperation", name, dirs, err)
 		}
 	}
