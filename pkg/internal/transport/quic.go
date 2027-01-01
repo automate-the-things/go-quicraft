@@ -284,6 +284,9 @@ type QUICTransport struct {
 	sendQueues   map[string]*sendQueue
 
 	snapshotRecv *snapshotReceiver
+	// snapshotSend paces everything this host sends in snapshots. Nil when
+	// Config.MaxSnapshotSendRate is 0, which is no limit.
+	snapshotSend *snapshotSendBudget
 
 	// msgRecvBudget is the remaining aggregate memory budget (bytes) for inbound
 	// message-frame payload buffers across all connections/streams. A frame
@@ -730,6 +733,7 @@ func NewQUICTransport(
 		t.streamShards[i].owners = make(map[streamKey]*quic.Conn)
 	}
 
+	t.snapshotSend = newSnapshotSendBudget(cfg.MaxSnapshotSendRate, wallClock{})
 	t.snapshotRecv = newSnapshotReceiver(
 		cfg.MaxConcurrentSnapshotRecv,
 		cfg.MaxSnapshotReceiveMemory,
@@ -2736,9 +2740,18 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	}
 	defer t.snapshotTracker.Done()
 
+	first := &chunks[0]
+	// With a send rate set, only so many transfers run at once. The wait for
+	// a turn comes before the stream is opened and before the address is
+	// resolved, so neither is stale when the transfer begins.
+	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID)
+	if err != nil {
+		return err
+	}
+	defer endTurn()
+
 	snapStart := time.Now()
 
-	first := &chunks[0]
 	// A partition that let snapshots through would not be a partition: a
 	// follower cut off from its leader must fall behind, which is the whole
 	// point of the catch-up tests. Reported as a stream error rather than a
@@ -2843,6 +2856,10 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		case <-t.stopC:
 			return ErrStreamClosed
 		default:
+		}
+		// The write deadline starts after this wait (writeSnapshotChunkFrame).
+		if err := t.awaitSnapshotShare(stream, &chunks[i]); err != nil {
+			return err
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
@@ -3004,6 +3021,13 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	}
 	defer t.snapshotTracker.Done()
 
+	// Wait for a turn when a send rate is set; see SendSnapshot.
+	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID)
+	if err != nil {
+		return err
+	}
+	defer endTurn()
+
 	snapStart := time.Now()
 
 	// A partition that let snapshots through would not be a partition: a
@@ -3104,6 +3128,10 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		case <-t.stopC:
 			return ErrStreamClosed
 		default:
+		}
+		// The write deadline starts after this wait (writeSnapshotChunkFrame).
+		if err := t.awaitSnapshotShare(stream, &chunk); err != nil {
+			return err
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk;
 		// the final chunk is written and recorded finished in one step
