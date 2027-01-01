@@ -181,6 +181,13 @@ func newHandoverCluster(t *testing.T) *handoverCluster {
 	leaves := testpki.NewCA(t).Leaves(t, 3)
 	c := &handoverCluster{transferCluster: &transferCluster{t: t}, members: make(map[uint64]string, 3)}
 	t.Cleanup(func() {
+		// Stopped first: a host that closes hands its leadership over, and
+		// with this election timeout it would wait long for that.
+		for _, h := range c.hosts {
+			if err := h.StopShard(transferShard); err != nil {
+				t.Errorf("StopShard: %v", err)
+			}
+		}
 		for _, h := range c.hosts {
 			h.Close()
 		}
@@ -220,12 +227,15 @@ func newHandoverCluster(t *testing.T) *handoverCluster {
 	}
 	close(gate)
 	for i := range c.hosts {
-		c.configs[i] = testShardConfig(transferShard, uint64(i+1))
+		// No election but the one asked for below: the leader keeps its role
+		// however long a stall or a loaded machine holds it.
+		c.configs[i] = testSteadyShardConfig(transferShard, uint64(i+1))
 		c.configs[i].MemberIdentities = ids
-		steadyElections(&c.configs[i])
 		c.start(uint64(i + 1))
 	}
-
+	if !campaignUntilLeader(c.hosts[0], transferShard, transferWait) {
+		t.Fatal("the first host was not elected")
+	}
 	c.leader, _ = c.agreedLeader(transferWait)
 	c.behind = c.leader%3 + 1
 	c.healthy = c.behind%3 + 1

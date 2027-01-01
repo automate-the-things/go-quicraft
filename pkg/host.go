@@ -1002,13 +1002,12 @@ func (s *transportSender) Send(msgs []proto.Message) {
 // on failure, a rejected SnapshotStatus tells the leader to transition
 // the remote out of snapshot state so replication can be retried.
 func (s *transportSender) SendSnapshot(msg proto.Message) {
-	// Open the artifact NOW, before the asynchronous hand-off, and read only
-	// through the handle from here on. Opening inside the goroutine left a
-	// window in which a newer snapshot's GC removed the directory raft had
-	// just chosen; an open file stays readable whatever happens to its name.
-	// The snapshot.meta record the send verifies the handle's bytes against is
-	// read here too, for the same reason. Both are a handful of syscalls on a
-	// path taken once per lagging follower, cheap enough for the step worker.
+	// The worker that calls this hands the transfer over and does nothing
+	// else: it does no disk work and takes no lock that is held over disk
+	// work, because every shard on it waits meanwhile, heartbeats included. It
+	// pins the directory raft has chosen in memory, so a newer snapshot's GC
+	// spares it until the transfer has opened the file in it; an open file
+	// stays readable whatever happens to its name.
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
@@ -1048,13 +1047,15 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 		refuse()
 		return
 	}
-	var src *verifiedSnapshotFile
-	var openErr error
-	if msg.Snapshot.Filepath != "" {
-		src, openErr = openVerifiedSnapshotFile(s.snapshotFsys(), msg.Snapshot.Filepath)
+	unpin := func() {}
+	if node != nil && msg.Snapshot.Filepath != "" {
+		dir := filepath.Dir(msg.Snapshot.Filepath)
+		node.PinSnapshotDir(dir)
+		unpin = func() { node.UnpinSnapshotDir(dir) }
 	}
 	s.snapshotWg.Add(1)
 	go func() {
+		var src *verifiedSnapshotFile
 		defer s.snapshotWg.Done()
 		defer s.endSnapshotStream(key)
 		if node != nil {
@@ -1093,9 +1094,22 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 				})
 			}
 		}()
+		var openErr error
+		src, openErr = s.openPinnedSnapshotFile(msg.Snapshot.Filepath, unpin)
 		s.doSendSnapshot(msg, src, openErr)
 		normalReturn = true
 	}()
+}
+
+// openPinnedSnapshotFile opens the data file of the snapshot to send and reads
+// its record, and then takes away the pin on their directory, a panic in
+// either included. A snapshot without a data file (path is "") has no file.
+func (s *transportSender) openPinnedSnapshotFile(path string, unpin func()) (*verifiedSnapshotFile, error) {
+	defer unpin()
+	if path == "" {
+		return nil, nil
+	}
+	return openVerifiedSnapshotFile(s.snapshotFsys(), path)
 }
 
 // safeNotifySnapshotRejected attempts to deliver a rejected SnapshotStatus
@@ -1185,11 +1199,12 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	}
 	defer cleanup()
 
-	// src was opened by SendSnapshot before this goroutine was handed the
-	// transfer, and every read below goes through it or through the
-	// anonymous decrypt scratch file — never through a path. A snapshot
-	// directory the GC removes meanwhile (a newer receive or save, the next
-	// incarnation, an offline import) takes only its names with it.
+	// src was opened while its directory was pinned (see SendSnapshot), and
+	// every read below goes through it or through the anonymous decrypt
+	// scratch file — never through a path. A snapshot directory the GC removes
+	// from now on (a newer receive or save, the next incarnation, an offline
+	// import) takes only its names with it. One it removed before the open
+	// fails the open, and the leader asks again.
 	if openErr != nil {
 		s.logger.Warn("snapshot send refused: the artifact could not be opened",
 			"shard", msg.ShardID,
@@ -11754,7 +11769,15 @@ func (h *Host) gcShardSnapshots(baseDir string, shardID, replicaID uint64, spare
 			"shard_id", shardID, "replica_id", replicaID, "error", recErr)
 		return
 	}
-	if err := engine.GCSnapshotDirs(baseDir, shardID, replicaID, recorded, spare...); err != nil {
+	// A snapshot send pins its directory at any moment, so a loaded node is
+	// asked again before each removal.
+	pinned := func(string) bool { return false }
+	if h.engine != nil {
+		if node := h.engine.GetNode(shardID); node != nil {
+			pinned = node.IsSnapshotDirPinned
+		}
+	}
+	if err := engine.GCUnheldSnapshotDirs(baseDir, shardID, replicaID, recorded, pinned, spare...); err != nil {
 		h.logger.Warn("snapshot recorded, but reclaiming the superseded snapshot "+
 			"directories failed; they will be reclaimed by a later snapshot",
 			"shard_id", shardID, "replica_id", replicaID, "error", err)
