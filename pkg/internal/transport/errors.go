@@ -780,7 +780,7 @@ func (e *FrameDrainError) Unwrap() error {
 // single snapshot receive exceeds the configured memory budget, or its next
 // chunk does not fit in what remains of the host-global or the per-peer budget,
 // or of the allowance beside it for the records of the chunks and for the frame
-// buffers (see reserveAllowance).
+// buffers (see transferMemory).
 // This prevents a malicious or misconfigured peer from causing unbounded
 // memory growth on the receiver.
 type SnapshotMemoryBudgetExceededError struct {

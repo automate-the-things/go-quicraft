@@ -279,9 +279,9 @@ A peer must not be able to make this process allocate by asserting a size.
   with per-peer sub-limits: a transfer is held in memory, and one peer gets
   ceil(n/2) of the n slots and the same share of the memory (512 MiB at the
   defaults), so a larger snapshot is refused on every attempt. The records of
-  the chunks and one frame buffer for each transfer have an allowance of their
-  own on top: one sixty-fourth of the memory, and 512 KiB for each transfer. The
-  rate paces each transfer separately, so the host-wide ceiling is the rate
+  the chunks and one buffer for each transfer, for what stands before the data
+  of a chunk, have an allowance of their own on top: one sixty-fourth of the
+  memory, and 512 KiB for each transfer. The rate paces each transfer separately, so the host-wide ceiling is the rate
   times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.

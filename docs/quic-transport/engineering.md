@@ -1209,22 +1209,29 @@ The `snapshotReceiver` enforces host-wide limits:
   across every peer.
 - **MaxSnapshotReceiveMemory** (default 1 GB): total in-flight chunk memory.
   `receiveChunks` keeps every accepted chunk for the whole transfer, and what it
-  keeps is charged for that long. A chunk frame of up to 512 KiB is read into one
-  buffer of the transfer (`chunkFile`), which every such frame uses again. Its
-  data is copied into memory of its own length, and nothing else refers to the
-  buffer. The file path and the membership, which every chunk repeats, are kept
-  and charged once for each file of the snapshot. A digest of them is compared
-  for every further chunk. A larger frame is kept whole, because its data is a
-  part of it, and is charged whole. While a chunk is read, its whole frame and
-  its `proto.SnapshotChunk` struct are reserved, so memory is charged before it
-  is filled.
+  keeps is charged for that long, before the memory is allocated. `chunkFile`
+  reads every frame the same way, whatever its size. What stands before the data
+  goes into one buffer of the transfer, which every frame uses again. The data,
+  which comes last, is read from the stream into memory of its own length, so no
+  frame is kept and no data is copied. A length the peer declares is checked
+  against the rest of the frame and against the budget before memory is taken.
 
-  An allowance on top of the budget (`reserveAllowance`) has two parts. The
+  The file path, the file record and the membership, which every chunk repeats,
+  are decoded for the first chunk of a file and kept with their encoded bytes.
+  For a further chunk `proto.SnapshotChunkFront` compares the bytes, and nothing
+  is decoded when they are equal. When they differ, the budget is charged for the
+  decoded copy before it is made: the encoded length, a fixed size for each entry
+  the counts declare, and a fixed size for the whole. That charge stays until the
+  transfer ends, because its chunks refer to the copy.
+
+  An allowance on top of the budget (`transferMemory`) has two parts. The
   record of each chunk, its struct and fixed fields, counts against one
   sixty-fourth of the budget, and for one peer one sixty-fourth of its share. The
   buffers have 512 KiB for each transfer that may run at once, and for one peer
   for each of its transfers. Neither part can use the other, so a flood of
-  minimum-size chunks ends at the sixty-fourth. Received snapshots use at most
+  minimum-size chunks ends at the sixty-fourth. A buffer that has to be larger
+  than 512 KiB takes the rest from the budget for the time of the transfer.
+  Received snapshots use at most
   the sum: `MaxSnapshotReceiveMemory` × 65/64 +
   `MaxConcurrentSnapshotReceives` × 512 KiB. A snapshot the budget admits in
   2 MiB chunks is admitted in the 64 KiB chunks of a host with the least send
@@ -1263,7 +1270,7 @@ close that:
 
 | Bound | Value | Purpose |
 |-------|-------|---------|
-| `transferLimit` | `transferBudget`, or 16 s (`chunkAllowance`) for each declared chunk when that is longer | Absolute deadline |
+| `transferLimit` | `transferBudget`, or 30 s (`chunkAllowance`) for each declared chunk when that is longer | Absolute deadline |
 | `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | What the declared work takes at this host's own rate: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
 | `snapshotProgressGracePeriod` | 60 s | Grace before the throughput floor applies, absorbing stream setup and sender disk reads |
 | `minSnapshotReceiveBytesPerSec` | 4096 | Average throughput required over the last minute (`snapshotProgressWindow`), past the grace period; half of what a transfer gets that shares the least send rate with seven others, so it only evicts a peer trickling bytes to hold a slot |
@@ -1321,9 +1328,9 @@ last minute (`minSnapshotReceiveBytesPerSec`, `snapshotProgressWindow`): a fast
 start does not make up for a standstill later. And the whole transfer has a limit
 (`transferLimit`), the longer of two: what the declared work takes at
 `MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour
-(`transferBudget`), and 16 s for each declared chunk, which can pass the hour.
+(`transferBudget`), and 30 s for each declared chunk, which can pass the hour.
 The second is there for a host that paces what it sends: each of its frames is
-on its way for 8 s at the most (see the send rate below), so 16 s is twice what
+on its way for 15 s at the most (see the send rate below), so 30 s is twice what
 an honest chunk takes. The declared count is bounded by
 `maxAdmissibleChunkCount`, so the limit is too.
 
@@ -1338,19 +1345,20 @@ With the setting at 0 the data of a chunk is 2 MiB, and there is no
 budget, no turn and no wait.
 
 A transfer first takes a turn (`begin`). As many run at once as leave each frame
-8 s (`snapshotFrameSeconds`) on its way, against the 30 s a receiver waits for
+15 s (`snapshotFrameSeconds`) on its way, against the 30 s a receiver waits for
 it: eight with frames of the usual size, fewer when the largest frame of any of
 them is larger, one at the least. At 64 KB/s, eight transfers with frames of
-64 KiB run at once, and four with frames of 128 KiB. A further transfer waits
+64 KiB run at once, and three with frames of 320 KiB. A further transfer waits
 before it opens its stream, until it is its turn or the transport closes. The
 turns go in the order the transfers came, and none with small frames passes one
 with large ones, so each gets its turn.
 
-A frame that takes longer than 8 s with no other transfer running is never
+A frame that takes longer than 15 s with no other transfer running is never
 started. The send ends with `SnapshotSendRateTooLowError`, which names the rate
-it needs, one eighth of the frame for each second. The host logs it, and
+it needs, one fifteenth of the frame for each second. The host logs it, and
 `IncMessagesDropped` counts it with the reason `snapshot_send_rate`. At the least
-rate that is a path and membership of more than 256 KiB.
+rate that is a frame of more than 960 KiB, a path and membership of more than
+480 KiB.
 
 Before each chunk the transfer waits until the rate has passed that frame. The
 transfers take the rate in quarters of a usual frame, one behind the other, so

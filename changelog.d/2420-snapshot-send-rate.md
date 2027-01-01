@@ -10,18 +10,20 @@
   default, is no limit; a rate below 64 KB/s is refused. Upgrade every host that
   receives snapshots before you give a host that sends to it a rate.
 - `SnapshotSendRateTooLowError`: a snapshot is not sent when the rate cannot pass
-  one of its frames in eight seconds. The error names the rate that is needed. It is logged, and counted in
+  one of its frames in 15 seconds: at the least rate a frame of more than 960 KiB.
+  The error names the rate that is needed. It is logged, and counted in
   `IncMessagesDropped` with the new reason `snapshot_send_rate` (#2420).
 
 ### Changed
 
-- A host that receives a snapshot allows it 16 seconds for each chunk the sender
+- A host that receives a snapshot allows it 30 seconds for each chunk the sender
   declares, also when that is longer than an hour, which was the most before. A
   transfer must move at least 4 KB/s on average over the last minute, once its
   first minute is over, where 1 KB/s over its whole time was enough (#2420).
 - A snapshot in small chunks takes no more of `MaxSnapshotReceiveMemory` than
-  one in large chunks: the file path and the membership count once for each file,
-  and a small chunk keeps only its data in memory. The record of each chunk and
-  one buffer for each transfer count against an allowance on top of the setting:
-  one sixty-fourth of it, and 512 KiB for each transfer a host receives at once
-  (#2420).
+  one in large chunks: the file path, the file record and the membership are
+  decoded and count once for each file, and every chunk keeps only its data in
+  memory. The record of each chunk and one buffer for each transfer count against
+  an allowance on top of the setting: one sixty-fourth of it, and 512 KiB for
+  each transfer a host receives at once. A membership that needs a larger buffer
+  takes the rest from the setting during the transfer (#2420).
