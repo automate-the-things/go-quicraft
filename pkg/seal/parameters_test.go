@@ -57,6 +57,21 @@ func restamp(t *testing.T, s SealingStrategy, deploymentID uint64, sealed *Seale
 	}
 }
 
+// restampUnchecked is restamp for a blob that a load and a stamp refuse: it
+// computes the state MAC alone.
+func restampUnchecked(t *testing.T, s SealingStrategy, deploymentID uint64, sealed *SealedRootKey) {
+	t.Helper()
+	opened := cloneSealedRootKey(sealed)
+	opened.Strategy = s.ID()
+	rootKey, err := s.UnsealRootKey(context.Background(), opened, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	if sealed.StateMAC, err = sealedStateMAC(rootKey, deploymentID, sealed); err != nil {
+		t.Fatalf("sealedStateMAC: %v", err)
+	}
+}
+
 // earlierForm returns sealed as the last candidate wrote it: HKDFV2 without a
 // record, under a genuine version-2 state MAC.
 func earlierForm(t *testing.T, s SealingStrategy, deploymentID uint64, sealed *SealedRootKey) *SealedRootKey {
@@ -693,9 +708,7 @@ func TestParameters_NoneStrategyWithARecordIsRefused(t *testing.T) {
 	}
 	live := b.SealedRootKeyData()
 	live.Strategy = StrategyNone
-	if err := b.StampSealedStateMAC(ctx, live); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, 1, live)
 	if err := b.SetSealedRootKey(live); !errors.Is(err, ErrInvalidSealedParameters) {
 		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrInvalidSealedParameters", err)
 	}
@@ -747,6 +760,49 @@ func TestParameters_StampFillsTheBarriersRecord(t *testing.T) {
 		}
 		if !reflect.DeepEqual(changed, before) {
 			t.Errorf("%s: the refused stamp changed the sealed root key", name)
+		}
+	}
+}
+
+// TestParameters_StampRefusesWhatALoadRefuses checks that both stamps judge an
+// HKDFV3 blob as a load does, and leave a refused one unchanged.
+func TestParameters_StampRefusesWhatALoadRefuses(t *testing.T) {
+	ctx := context.Background()
+	b, _, s, _ := mixedBarrier(t, nil, []byte("data"))
+	own := b.SealedRootKeyData()
+	rootKey, err := s.UnsealRootKey(ctx, own, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	for name, change := range map[string]func(*SealedRootKey){
+		"the algorithm of an earlier epoch": func(k *SealedRootKey) { k.Algorithm = AlgAES128GCM },
+		"an unknown algorithm":              func(k *SealedRootKey) { k.Algorithm = unknownAlg },
+		"no algorithm":                      func(k *SealedRootKey) { k.Algorithm = 0 },
+		"the strategy none":                 func(k *SealedRootKey) { k.Strategy = StrategyNone },
+	} {
+		for _, recorded := range []bool{true, false} {
+			changed := cloneSealedRootKey(own)
+			change(changed)
+			if !recorded {
+				changed.Parameters = nil // the barrier fills in its own
+			}
+			before := cloneSealedRootKey(changed)
+			if err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(changed); !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Errorf("%s, record %t: SetSealedRootKey = %v, want ErrInvalidSealedParameters", name, recorded, err)
+			}
+			if err := b.StampSealedStateMAC(ctx, changed); !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Errorf("%s, record %t: StampSealedStateMAC = %v, want ErrInvalidSealedParameters", name, recorded, err)
+			}
+			if !reflect.DeepEqual(changed, before) {
+				t.Errorf("%s, record %t: the refused stamp changed the sealed root key", name, recorded)
+				changed = cloneSealedRootKey(before)
+			}
+			if err := StampSealedStateMACWithRootKey(rootKey, 1, changed); !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Errorf("%s, record %t: StampSealedStateMACWithRootKey = %v, want ErrInvalidSealedParameters", name, recorded, err)
+			}
+			if !reflect.DeepEqual(changed, before) {
+				t.Errorf("%s, record %t: the refused stamp with the root key changed the sealed root key", name, recorded)
+			}
 		}
 	}
 }
