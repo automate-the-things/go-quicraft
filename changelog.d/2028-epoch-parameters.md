@@ -13,6 +13,6 @@
 
 ### Added
 
-- seal: `HKDFV3`, `SealParameters`, `EpochParameters`, `MACParameters`,
+- seal: `HKDFV3`, `Parameters`, `EpochParameters`, `MACParameters`,
   `ErrInvalidSealedParameters` and `UnsupportedParameterError`, which matches
   `ErrUnsupportedAlgorithm` (#2028).

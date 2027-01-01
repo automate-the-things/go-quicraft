@@ -311,7 +311,7 @@ type SealedRootKey struct {
 	// An HKDFV3 sealed root key without it and an HKDFV2 one with it are both
 	// refused with ErrInvalidSealedParameters. An embedder that copies a sealed
 	// root key copies this field too; StampSealedStateMAC fills a missing one.
-	Parameters *SealParameters `json:"parameters,omitempty"`
+	Parameters *Parameters `json:"parameters,omitempty"`
 
 	// StateMAC authenticates this blob's METADATA under the root key it
 	// describes. It is the MAC Parameters names, and HMAC-SHA256 without

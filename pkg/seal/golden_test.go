@@ -269,7 +269,7 @@ func TestGoldenSealedStateMAC_LastCandidateVerifies(t *testing.T) {
 // goldenSealedJSON returns the stored form of a whole sealed root key that the
 // golden passphrase opens: the current one with params, or the one
 // v1.0.0-rc.2 wrote without.
-func goldenSealedJSON(t *testing.T, version HKDFVersion, params *SealParameters) []byte {
+func goldenSealedJSON(t *testing.T, version HKDFVersion, params *Parameters) []byte {
 	t.Helper()
 	s := goldenSealedState()
 	s.CreatedAt = time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC)

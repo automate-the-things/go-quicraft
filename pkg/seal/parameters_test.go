@@ -32,12 +32,12 @@ func defaultEpoch(from uint64, alg SymmetricAlgorithm) EpochParameters {
 }
 
 // defaultRecord is a record of epochs with the default MAC.
-func defaultRecord(epochs ...EpochParameters) *SealParameters {
-	return &SealParameters{Epochs: epochs, StateMAC: MACParameters{MAC: "HMAC-SHA-256", KDF: "HKDF-SHA-256"}}
+func defaultRecord(epochs ...EpochParameters) *Parameters {
+	return &Parameters{Epochs: epochs, StateMAC: MACParameters{MAC: "HMAC-SHA-256", KDF: "HKDF-SHA-256"}}
 }
 
 // checkRecord checks that sealed has the current form with the record want.
-func checkRecord(t *testing.T, when string, sealed *SealedRootKey, want *SealParameters) {
+func checkRecord(t *testing.T, when string, sealed *SealedRootKey, want *Parameters) {
 	t.Helper()
 	if sealed.HKDFVersion != HKDFV3 || !reflect.DeepEqual(sealed.Parameters, want) {
 		t.Fatalf("%s: version %d with record %+v, want version %d with %+v",
@@ -493,15 +493,15 @@ func TestParameters_UnknownNameUsesNoKey(t *testing.T) {
 	genuine := b.SealedRootKeyData()
 	for _, tc := range []struct {
 		name   string
-		change func(*SealParameters)
+		change func(*Parameters)
 		want   UnsupportedParameterError
 	}{
-		{"aead of an earlier epoch", func(p *SealParameters) { p.Epochs[0].AEAD = "AEGIS-256" }, UnsupportedParameterError{"aead", "AEGIS-256"}},
-		{"aead in lower case", func(p *SealParameters) { p.Epochs[1].AEAD = "aes-256-gcm" }, UnsupportedParameterError{"aead", "aes-256-gcm"}},
-		{"no aead", func(p *SealParameters) { p.Epochs[1].AEAD = "" }, UnsupportedParameterError{"aead", ""}},
-		{"kdf of an earlier epoch", func(p *SealParameters) { p.Epochs[0].KDF = "HKDF-MD5" }, UnsupportedParameterError{"kdf", "HKDF-MD5"}},
-		{"mac", func(p *SealParameters) { p.StateMAC.MAC = "HMAC-MD5" }, UnsupportedParameterError{"mac", "HMAC-MD5"}},
-		{"kdf of the mac", func(p *SealParameters) { p.StateMAC.KDF = "" }, UnsupportedParameterError{"kdf", ""}},
+		{"aead of an earlier epoch", func(p *Parameters) { p.Epochs[0].AEAD = "AEGIS-256" }, UnsupportedParameterError{"aead", "AEGIS-256"}},
+		{"aead in lower case", func(p *Parameters) { p.Epochs[1].AEAD = "aes-256-gcm" }, UnsupportedParameterError{"aead", "aes-256-gcm"}},
+		{"no aead", func(p *Parameters) { p.Epochs[1].AEAD = "" }, UnsupportedParameterError{"aead", ""}},
+		{"kdf of an earlier epoch", func(p *Parameters) { p.Epochs[0].KDF = "HKDF-MD5" }, UnsupportedParameterError{"kdf", "HKDF-MD5"}},
+		{"mac", func(p *Parameters) { p.StateMAC.MAC = "HMAC-MD5" }, UnsupportedParameterError{"mac", "HMAC-MD5"}},
+		{"kdf of the mac", func(p *Parameters) { p.StateMAC.KDF = "" }, UnsupportedParameterError{"kdf", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := cloneSealedRootKey(genuine)

@@ -21,12 +21,12 @@ import (
 	"slices"
 )
 
-// SealParameters names every algorithm a barrier used under one root key: the
+// Parameters names every algorithm a barrier used under one root key: the
 // AEAD and the key derivation of each epoch, and the MAC over the sealed root
 // key. It is stored in SealedRootKey.Parameters, which an HKDFV3 sealed root key
 // must have and every other one must not. Names are matched exactly, case
 // included.
-type SealParameters struct { //nolint:revive // the prefix tells it from the KDF parameters
+type Parameters struct {
 	// Epochs holds the parameters of the epochs in ascending order of From. An
 	// entry holds from its epoch up to the next entry, so epochs in a row with
 	// the same parameters share one.
@@ -37,7 +37,7 @@ type SealParameters struct { //nolint:revive // the prefix tells it from the KDF
 }
 
 // EpochParameters names the algorithms of an epoch and those after it, up to
-// the next entry of SealParameters.Epochs.
+// the next entry of Parameters.Epochs.
 type EpochParameters struct {
 	// From is the first epoch these parameters hold for.
 	From uint64 `json:"from"`
@@ -93,14 +93,14 @@ var (
 	}
 )
 
-// epochAlgorithms is an entry of SealParameters.Epochs with its names resolved.
+// epochAlgorithms is an entry of Parameters.Epochs with its names resolved.
 type epochAlgorithms struct {
 	EpochParameters
 	alg       SymmetricAlgorithm
 	deriveKey epochKeyDerivation
 }
 
-// sealAlgorithms is a SealParameters whose names this build has. It is never
+// sealAlgorithms is a Parameters record whose names this build has. It is never
 // changed after it is built.
 type sealAlgorithms struct {
 	epochs   []epochAlgorithms
@@ -122,7 +122,7 @@ func defaultParameters(alg SymmetricAlgorithm, from uint64) *sealAlgorithms {
 
 // resolveParameters looks every name of p up in the build's closed lists. The
 // error for a name that is not there is an *UnsupportedParameterError.
-func resolveParameters(p *SealParameters) (*sealAlgorithms, error) {
+func resolveParameters(p *Parameters) (*sealAlgorithms, error) {
 	a := &sealAlgorithms{epochs: make([]epochAlgorithms, 0, len(p.Epochs)), stateMAC: p.StateMAC}
 	for _, e := range p.Epochs {
 		alg, err := SymmetricAlgorithmByName(e.AEAD)
@@ -192,8 +192,8 @@ func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
 }
 
 // record returns a as the names a sealed root key stores.
-func (a *sealAlgorithms) record() *SealParameters {
-	p := &SealParameters{Epochs: make([]EpochParameters, 0, len(a.epochs)), StateMAC: a.stateMAC}
+func (a *sealAlgorithms) record() *Parameters {
+	p := &Parameters{Epochs: make([]EpochParameters, 0, len(a.epochs)), StateMAC: a.stateMAC}
 	for _, e := range a.epochs {
 		p.Epochs = append(p.Epochs, e.EpochParameters)
 	}
@@ -250,15 +250,15 @@ func writeParameters(s *SealedRootKey, a *sealAlgorithms) {
 }
 
 // clone returns a deep copy of p, or nil for nil.
-func (p *SealParameters) clone() *SealParameters {
+func (p *Parameters) clone() *Parameters {
 	if p == nil {
 		return nil
 	}
-	return &SealParameters{Epochs: slices.Clone(p.Epochs), StateMAC: p.StateMAC}
+	return &Parameters{Epochs: slices.Clone(p.Epochs), StateMAC: p.StateMAC}
 }
 
 // equal reports whether p and q hold the same record.
-func (p *SealParameters) equal(q *SealParameters) bool {
+func (p *Parameters) equal(q *Parameters) bool {
 	if p == nil || q == nil {
 		return p == q
 	}

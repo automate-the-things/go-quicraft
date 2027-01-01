@@ -215,7 +215,7 @@ type HKDFVersion uint8
 const HKDFV2 HKDFVersion = 2   // no SealedRootKey.Parameters
 const HKDFV3 HKDFVersion = 3   // with SealedRootKey.Parameters
 
-type SealParameters struct { Epochs []EpochParameters; StateMAC MACParameters }
+type Parameters struct { Epochs []EpochParameters; StateMAC MACParameters }
 type EpochParameters struct { From uint64; AEAD, KDF string }
 type MACParameters struct { MAC, KDF string }
 
@@ -875,7 +875,7 @@ type SealedRootKey struct {
     KDFVersion  int                 // informational, NOT MACed; unseal reads Metadata[0]
     HKDFVersion HKDFVersion         // HKDFV3, or HKDFV2 without Parameters
     Algorithm   SymmetricAlgorithm  // the AEAD of the current epoch
-    Parameters  *SealParameters     // the algorithms of every epoch and of StateMAC
+    Parameters  *Parameters         // the algorithms of every epoch and of StateMAC
 
     LoadGeneration uint64
     StateMAC       []byte           // over the covered fields, Parameters included
