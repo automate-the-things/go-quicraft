@@ -113,6 +113,26 @@ var (
 	errPeerProofTrailing = errors.New("transport: bytes after the last peer proof frame")
 )
 
+// peerFramingError marks err as the fault of bytes that arrived: a frame that
+// was read as far as its fault, or bytes where the exchange has none. It
+// stands whatever becomes of the connection afterwards, unlike an input or
+// output error, which the end of the connection can be the cause of.
+type peerFramingError struct{ err error }
+
+func (e *peerFramingError) Error() string { return e.err.Error() }
+func (e *peerFramingError) Unwrap() error { return e.err }
+
+// peerFramingErrorf returns a *peerFramingError of fmt.Errorf's error.
+func peerFramingErrorf(format string, args ...any) error {
+	return &peerFramingError{err: fmt.Errorf(format, args...)}
+}
+
+// isPeerFramingError reports whether err is or wraps a *peerFramingError.
+func isPeerFramingError(err error) bool {
+	_, ok := errors.AsType[*peerFramingError](err)
+	return ok
+}
+
 // peerProofBindings holds the two exporter values of one connection.
 type peerProofBindings struct {
 	dialer   [PeerProofBindingSize]byte
@@ -212,7 +232,8 @@ const peerFrameScratch = 1024
 // payload must start with version and carry at least one more byte. The
 // length is checked before the payload is read, and memory is taken for the
 // bytes that arrived, never beyond that length, so a peer that only declares
-// a length makes this end allocate nothing for it.
+// a length makes this end allocate nothing for it. A frame refused for what it
+// holds is a *peerFramingError; one that did not arrive whole is not.
 func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
 	// scratch takes the header and then each piece of the payload.
 	var scratch [peerFrameScratch]byte
@@ -221,22 +242,22 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 		return nil, fmt.Errorf("%w: read peer proof frame header: %w", errPeerProofMissing, err)
 	}
 	if header[0] != MagicByte0 || header[1] != MagicByte1 {
-		return nil, fmt.Errorf("read peer proof frame: %w", ErrInvalidMagic)
+		return nil, peerFramingErrorf("read peer proof frame: %w", ErrInvalidMagic)
 	}
 	if !w.AcceptsFrame(header[2]) {
-		return nil, fmt.Errorf("read peer proof frame: %w",
+		return nil, peerFramingErrorf("read peer proof frame: %w",
 			&FrameVersionError{Found: header[2], Current: w.FrameCurrent, Previous: w.FramePrevious})
 	}
 	if flags := FrameFlags(header[3]); flags != FlagPeerProof {
-		return nil, fmt.Errorf("%w: first frame flags %#02x, want %#02x alone",
+		return nil, peerFramingErrorf("%w: first frame flags %#02x, want %#02x alone",
 			errPeerProofMissing, byte(flags), byte(FlagPeerProof))
 	}
 	length := binary.BigEndian.Uint32(header[4:FrameHeaderSize])
 	if length == 0 {
-		return nil, fmt.Errorf("%w: peer proof frame has no payload", errPeerProofMissing)
+		return nil, peerFramingErrorf("%w: peer proof frame has no payload", errPeerProofMissing)
 	}
 	if length-1 > limit {
-		return nil, fmt.Errorf("%w: frame payload %d bytes, limit %d",
+		return nil, peerFramingErrorf("%w: frame payload %d bytes, limit %d",
 			errPeerProofTooLarge, length, 1+uint64(limit))
 	}
 	var payload []byte
@@ -256,11 +277,11 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 		payload = append(payload, piece...)
 	}
 	if payload[0] != version {
-		return nil, fmt.Errorf("%w: version %#02x, this end expects %#02x",
+		return nil, peerFramingErrorf("%w: version %#02x, this end expects %#02x",
 			errPeerProofVersion, payload[0], version)
 	}
 	if len(payload) == 1 {
-		return nil, fmt.Errorf("%w: peer proof frame carries an empty proof", errPeerProofMissing)
+		return nil, peerFramingErrorf("%w: peer proof frame carries an empty proof", errPeerProofMissing)
 	}
 	return payload[1:], nil
 }
@@ -271,7 +292,7 @@ func readPeerStreamEnd(r io.Reader) error {
 	var extra [1]byte
 	switch _, err := io.ReadFull(r, extra[:]); {
 	case err == nil:
-		return errPeerProofTrailing
+		return &peerFramingError{err: errPeerProofTrailing}
 	case !errors.Is(err, io.EOF):
 		return fmt.Errorf("transport: read the end of the proof stream: %w", err)
 	}
@@ -496,7 +517,8 @@ func peerProofInputs(state tls.ConnectionState) (peerProofBindings, []*x509.Cert
 
 // peerProofReason refines the step's reason from its error: a frame too
 // large or of an unknown version, the peer's QUICErrPeerProof close, and a
-// done ctx each have their own reason. A peer's QUICErrPeerProof close that
+// done ctx each have their own reason. A framing error keeps its reason
+// whatever ended since: on the acceptor ctx ends with the connection. A peer's QUICErrPeerProof close that
 // ended the exchange while this side was inside a hook is read from conn's
 // context and reported as refused by the peer, not as timed out, when the
 // exchange ctx ended or err is a context error; a hook's own refusal stays
@@ -508,6 +530,8 @@ func peerProofReason(ctx context.Context, conn *quic.Conn, step PeerVerification
 		return PeerVerificationProofTooLarge
 	case errors.Is(err, errPeerProofVersion):
 		return PeerVerificationUnknownVersion
+	case isPeerFramingError(err):
+		return step
 	case errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof:
 		return PeerVerificationRefusedByPeer
 	case peerClosedWithProofRefusal(conn) && (peerExchangeEnded(ctx) != nil ||
@@ -584,8 +608,7 @@ func peerProofConnLost(conn *quic.Conn, reason PeerVerificationReason, err error
 	if reason != PeerVerificationNoProof && reason != PeerVerificationTimedOut {
 		return nil
 	}
-	var frameErr *FrameVersionError
-	if errors.Is(err, ErrInvalidMagic) || errors.As(err, &frameErr) {
+	if isPeerFramingError(err) {
 		return nil
 	}
 	ended := conn.Context().Done()
