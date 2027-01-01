@@ -250,7 +250,7 @@ type EventListener struct {
 	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
-	// (WithPeerVerifier) refuses a peer on one connection, inbound or
+	// (WithPeerVerifier or WithPeerAuthenticator) refuses a peer on one connection, inbound or
 	// outbound. info.Address is the dialed target, or the remote address of
 	// an accepted connection; info.Err is the *PeerVerificationError. A
 	// refused dial then also fires OnConnectionFailed. A dial skipped because

@@ -229,6 +229,10 @@ type hostOptions struct {
 	// peerVerifierSet so NewHost can refuse WithPeerVerifier(nil).
 	peerVerifier    transport.PeerVerifier
 	peerVerifierSet bool
+	// peerAuthenticator is the hook of the second version of that exchange,
+	// set only by WithPeerAuthenticator, in the same way.
+	peerAuthenticator    transport.PeerAuthenticator
+	peerAuthenticatorSet bool
 }
 
 // HostOption configures optional Host dependencies.
@@ -342,15 +346,15 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
-// isNilPeerVerifier reports whether v is nil or a typed-nil interface
-// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
-// nil would pass a plain nil check and then fail, or panic, on the first
-// connection.
-func isNilPeerVerifier(v PeerVerifier) bool {
-	if v == nil {
+// isNilPeerHook reports whether hook, a PeerVerifier or a PeerAuthenticator,
+// is nil or a typed-nil interface wrapping a nil pointer/map/etc., as
+// isNilMetricsCollector does: a typed nil would pass a plain nil check and
+// then fail, or panic, on the first connection.
+func isNilPeerHook(hook any) bool {
+	if hook == nil {
 		return true
 	}
-	rv := reflect.ValueOf(v)
+	rv := reflect.ValueOf(hook)
 	switch rv.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
 		return rv.IsNil()
@@ -431,12 +435,41 @@ func withWireWindow(w transport.WireWindow) HostOption {
 // this option no proof is sent or expected. A host with a hook and a host
 // without one refuse each other, so a running cluster is converted with every
 // node at once, not by rolling restart (docs/quic-transport/user.md, "Peer
-// verification"). NewHost refuses a nil v (ErrNilPeerVerifier) and the
-// option on a host without a transport (ErrPeerVerifierWithoutTransport).
+// verification"). NewHost refuses a nil v (ErrNilPeerVerifier), the option on
+// a host without a transport (ErrPeerVerifierWithoutTransport) and the option
+// together with WithPeerAuthenticator (ErrPeerHookConflict).
 func WithPeerVerifier(v PeerVerifier) HostOption {
 	return func(o *hostOptions) {
 		o.peerVerifier = v
 		o.peerVerifierSet = true
+	}
+}
+
+// WithPeerAuthenticator sets the host's peer-verification hook for the second
+// version of the exchange, in which each end sends a request and answers the
+// request of the other, as the exported authenticators of RFC 9261 need. It
+// runs on every transport connection, in both directions, after the TLS 1.3
+// handshake and before any Raft message is accepted. a.Begin gets the
+// connection's role and TLS state and returns the calls of that connection:
+// Request makes this end's request, Authenticate answers the peer's request
+// and Verify checks the peer's answer. A peer whose answer is missing or
+// refused is refused with a *PeerVerificationError and none of its Raft
+// messages is processed; EventListener.OnPeerVerificationFailed reports it.
+// The transport treats requests and authenticators as bytes: it names no
+// algorithm, and it is the hook that binds an authenticator to its connection.
+//
+// The hook is set once and is never changed while the host runs. A host takes
+// this option or WithPeerVerifier, not both. A host with this hook refuses a
+// host with a PeerVerifier and a host without a hook, so a running cluster is
+// converted with every node at once, not by rolling restart
+// (docs/quic-transport/user.md, "Peer verification"). NewHost refuses a nil a
+// (ErrNilPeerAuthenticator), both hooks together (ErrPeerHookConflict) and
+// the option on a host without a transport
+// (ErrPeerAuthenticatorWithoutTransport).
+func WithPeerAuthenticator(a PeerAuthenticator) HostOption {
+	return func(o *hostOptions) {
+		o.peerAuthenticator = a
+		o.peerAuthenticatorSet = true
 	}
 }
 
@@ -4523,16 +4556,21 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
-	// transport would check nothing. Both are refused before anything
-	// touches the disk.
-	if options.peerVerifierSet {
-		switch {
-		case isNilPeerVerifier(options.peerVerifier):
-			return nil, ErrNilPeerVerifier
-		case transportDisabled:
-			return nil, ErrPeerVerifierWithoutTransport
-		}
+	// nil one, or a nil pointer in the interface, would silently run no
+	// exchange, one on a host without a transport would check nothing, and of
+	// two hooks one would not run. All are refused before anything touches the
+	// disk.
+	switch {
+	case options.peerVerifierSet && isNilPeerHook(options.peerVerifier):
+		return nil, ErrNilPeerVerifier
+	case options.peerAuthenticatorSet && isNilPeerHook(options.peerAuthenticator):
+		return nil, ErrNilPeerAuthenticator
+	case options.peerVerifierSet && options.peerAuthenticatorSet:
+		return nil, ErrPeerHookConflict
+	case options.peerVerifierSet && transportDisabled:
+		return nil, ErrPeerVerifierWithoutTransport
+	case options.peerAuthenticatorSet && transportDisabled:
+		return nil, ErrPeerAuthenticatorWithoutTransport
 	}
 
 	cfg.SetDefaults()
@@ -4711,6 +4749,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
 		trCfg.PeerVerifier = options.peerVerifier
+		trCfg.PeerAuthenticator = options.peerAuthenticator
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
@@ -13967,7 +14006,8 @@ func (h *Host) NodeIdentity() string {
 // certificate, in the form Host.NodeIdentity and the membership calls use:
 // "spki:" and the lower-case hex SHA-256 of its SubjectPublicKeyInfo. A
 // PeerVerifier that holds only the chain passed to Verify uses it on the leaf,
-// chain[0], to name the member. It returns "" for a nil certificate.
+// chain[0], to name the member; a PeerAuthenticator uses it on the leaf of
+// PeerConnection.TLS.VerifiedChains[0]. It returns "" for a nil certificate.
 func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
 	return transport.NodeIdentityFromCertificate(leaf)
 }
@@ -13983,12 +14023,13 @@ const (
 // the member that presents identity, in both directions, and returns how many
 // it closed. The member stays a member: its send queue, its registry entry
 // and its shards on this host are untouched. Its next connection, in either
-// direction, runs a new handshake and, with a PeerVerifier, the peer proof
-// again, and is refused if the PeerVerifier now refuses it.
+// direction, runs a new handshake and, with a PeerVerifier or a
+// PeerAuthenticator, peer verification again, and is refused if the hook now
+// refuses it.
 //
-// Order: change what the PeerVerifier answers for the member first, then
+// Order: change what the hook answers for the member first, then
 // call. A connection not yet registered when the call sweeps the connections
-// is not closed; with a PeerVerifier configured, its Verify starts after the
+// is not closed; with a hook configured, its Verify starts after the
 // sweep and sees the new answer. A caller that calls first and changes the
 // answer afterwards can let the member straight back in. A caller that only
 // wants a new proof calls without changing anything.
