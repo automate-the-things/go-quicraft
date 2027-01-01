@@ -54,8 +54,21 @@ records no algorithm loads only with `Algorithm` set to the one its data was
 written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
 marker of the strategy `none` holds no key and loads either way.
 
-`barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
-is what you set, and stays unset when you set nothing.
+`barrier.Algorithm()` returns the software barrier's algorithm.
+`barrier.Config().Algorithm` is what you set, and stays unset when you set
+nothing.
+
+`Algorithm()` returns a value even when the barrier does not encrypt with it.
+Before you report it as active, check the mode of the unsealed barrier:
+
+| `IsHardwareMode()` | `IsPlaintextMode()` | What the barrier writes |
+|---|---|---|
+| false | false | ciphertext under `Algorithm()` |
+| true | false | the output of a delegated encryptor, which chooses its own cipher; the barrier does not know which |
+| true | true | plaintext (strategy `none`) |
+
+Both are false while the barrier is sealed, whatever the strategy, so ask after
+`Initialize` or `Unseal`.
 
 ## Minimal correct setup
 

@@ -213,11 +213,12 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 //
 // The call is a no-op (Changed false) when the replica never started on
 // this host, or when the records already name dataDir and its tree, so it
-// may be made before every start. A replica that joined before joins were
+// may be made before every start. Even then a path to the replica's files with
+// more than 40 symbolic links, or with a link cycle, is refused. A replica that joined before joins were
 // recorded has a snapshot record and no bootstrap record: its snapshot path
-// moves alone. Too many links on the path refuse such a call too. A loaded,
-// stopping or closing replica is refused, as are a retired one, a pending
-// RemoveData, a running import, a relative dataDir, a missing dataDir, old and new trees or roots (the
+// moves alone. A loaded, stopping or closing replica is
+// refused, as are a retired one, a pending RemoveData, a running import, a
+// relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
 // snapshot tree under two roots, a new tree that links to an old root, into it
 // or through it, and a new path of more than 40 symbolic links. Directories are compared by name and on disk, so a
@@ -335,7 +336,8 @@ func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string)
 
 // planRelocate reads the recorded bootstrap and snapshot and computes the
 // replica directories. done is true when nothing is to change; result is
-// then the one to return.
+// then the one to return. Before it answers so, it refuses requested paths with
+// too many links; for a move checkRelocateTrees does.
 func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocatePlan, RelocateResult, bool, error) {
 	bs, hasBoot, err := h.logdb.GetBootstrap(shardID, replicaID)
 	if err != nil {
@@ -357,11 +359,6 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
 	}
-	// Every answer waits for this check, "Unchanged" too: a start follows the
-	// same path and would report the links only then.
-	if err := p.refuseTooManyLinks(relocateRoot(h.cfg.NodeHostDir, dataDir), p.newReplicaDir); err != nil {
-		return nil, RelocateResult{}, true, err
-	}
 	if !hasBoot && !hasSnapshot {
 		// Nothing is recorded, so nothing is written: the call only ever
 		// writes to the log the replica's records already live in. A new
@@ -369,6 +366,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		// record of it means the host was opened on another log (an empty
 		// or a foreign WALDir): refuse rather than answer "Unchanged", since
 		// the start would run the replica without its log.
+		if err := p.refuseTooManyLinks(p.newReplicaDir); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		snapDir, found, scanErr := replicaSnapshotOnDisk(p.newReplicaDir)
 		if scanErr != nil {
 			return nil, RelocateResult{}, true, p.refuse("scan the new tree for snapshots", p.newReplicaDir, scanErr)
@@ -395,7 +395,7 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path outside the shard's snapshot tree",
 					ss.Filepath, fmt.Errorf("%w: %w", ErrInvalidOperation, outside))
 			}
-			if err := p.refuseTooManyLinks(p.livePaths(ss.Filepath)...); err != nil {
+			if err := p.checkLinks(ss.Filepath); err != nil {
 				return nil, RelocateResult{}, true, err
 			}
 			result.PreviousDataDir = bs.DataDir
@@ -417,7 +417,8 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	}
 	result.PreviousDataDir = p.previousDataDir
 	if (!hasBoot || p.previousDataDir == dataDir) && p.oldReplicaDir == p.newReplicaDir {
-		if err := p.refuseTooManyLinks(p.livePaths(result.SnapshotPath)...); err != nil {
+		// The recorded snapshot already lies in the new tree.
+		if err := p.checkLinks(ss.Filepath); err != nil {
 			return nil, RelocateResult{}, true, err
 		}
 		return nil, result, true, nil
@@ -438,15 +439,22 @@ func (p *relocatePlan) refuseTooManyLinks(paths ...string) error {
 	return nil
 }
 
+// checkLinks refuses too many links on the way to the requested root and to the
+// paths the replica runs on under it. newSnapshotDir is where its snapshot lies
+// there, "" without one.
+func (p *relocatePlan) checkLinks(newSnapshotDir string) error {
+	return p.refuseTooManyLinks(append([]string{relocateRoot(p.nodeHostDir, p.dataDir)}, p.livePaths(newSnapshotDir)...)...)
+}
+
 // checkRelocateTrees refuses a new path with too many links, a new root that is
 // missing or not a directory, and a new tree that would not outlive the removal
 // of an old directory. newSnapshotDir is where the recorded snapshot must lie in
 // the new tree, "" without one.
 func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir string) error {
-	live := p.livePaths(newSnapshotDir)
-	if err := p.refuseTooManyLinks(append([]string{newRoot}, live...)...); err != nil {
+	if err := p.checkLinks(newSnapshotDir); err != nil {
 		return err
 	}
+	live := p.livePaths(newSnapshotDir)
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
@@ -546,8 +554,8 @@ func (h *Host) oneDirectory(a, b string) (bool, error) {
 // directoriesNest reports whether the old or the new directory lies strictly
 // inside the other, or the path of the new one passes through the old one. The
 // reverse, an old path that only passes a link standing in the new directory or
-// a second name of it, is no nesting: nothing of the new path depends on the
-// old directory. An old path whose text lies below the new one is.
+// a second name of the new directory, is no nesting: nothing of the new path
+// depends on the old directory.
 func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 	if within, err := h.directoryWithin(oldDir, newDir, false); err != nil || within {
 		return within, err
@@ -556,17 +564,17 @@ func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk. By text, only inner as given is compared. On disk the directories
-// looked at are those above the directory inner leads to, so an inner that only
-// passes a second name of outer and lies elsewhere is not within it. With everyHop they
-// are those above the text of inner and all those lookupDirectories meets while
-// it follows each symbolic link of inner, so a link inside outer that leads out
-// of it counts: whether a name on the way to inner is looked up in outer under
-// any name, and removing outer takes inner away. A second name of outer itself
-// does not lie below it, whatever links it passes. A directory that does not exist is passed over, so an outer that is
-// gone holds nothing and an inner not yet made is judged by the directories
-// that exist on the way to it; any other lookup error is returned, so the
-// caller refuses rather than guesses. A mount of a directory inside outer at
+// on disk. The directories looked at on disk are those above the directory inner
+// leads to; a second name of outer that inner only passes on the way to a
+// directory elsewhere does not count. With everyHop they are those above the
+// text of inner and all those lookupDirectories meets while it follows each
+// symbolic link of inner, so a link inside outer that leads out of it counts:
+// whether a name on the way to inner is looked up in outer under any name, and
+// removing outer takes inner away. A second name of outer itself does not lie
+// below it, whatever links it passes. A directory that does not exist is passed
+// over, so an outer that is gone holds nothing and an inner not yet made is
+// judged by the directories that exist on the way to it; any other lookup error
+// is returned, so the caller refuses rather than guesses. A mount of a directory inside outer at
 // another place is not recognised: nothing above the mount leads to outer.
 func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error) {
 	// A relative NodeHostDir against an absolute DataDir is otherwise never
@@ -592,16 +600,9 @@ func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error)
 		}
 		return err == nil && os.SameFile(info, outerInfo), err
 	}
-	// above returns the directories above the text of path.
-	above := func(path string) (dirs []string) {
-		for dir := path; dir != filepath.Dir(dir); {
-			dir = filepath.Dir(dir)
-			dirs = append(dirs, dir)
-		}
-		return dirs
-	}
 	if everyHop {
-		for _, dir := range above(inner) {
+		for dir := inner; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
 			if found, err := isOuter(dir); err != nil || found {
 				return found, err
 			}
@@ -615,7 +616,11 @@ func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error)
 		return false, err
 	}
 	if !everyHop {
-		dirs = above(end)
+		dirs = nil
+		for dir := end; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			dirs = append(dirs, dir)
+		}
 	}
 	for _, dir := range dirs {
 		if found, err := isOuter(dir); err != nil || found {
