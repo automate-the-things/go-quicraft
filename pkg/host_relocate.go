@@ -215,9 +215,9 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // this host, or when the records already name dataDir and its tree, so it
 // may be made before every start. A replica that joined before joins were
 // recorded has a snapshot record and no bootstrap record: its snapshot path
-// moves alone. Too many links on the path refuse such a call too. A loaded, stopping or closing replica is
-// refused, as are a retired one, a pending RemoveData, a running import, a
-// relative dataDir, a missing dataDir, old and new trees or roots (the
+// moves alone. Too many links on the path refuse such a call too. A loaded,
+// stopping or closing replica is refused, as are a retired one, a pending
+// RemoveData, a running import, a relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
 // snapshot tree under two roots, a new tree that links to an old root, into it
 // or through it, and a new path of more than 40 symbolic links. Directories are compared by name and on disk, so a
@@ -556,14 +556,14 @@ func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk. By text, only inner as given is compared. On disk the directories looked at
-// are those above the directory inner leads to, so an inner that only passes a
-// second name of outer and lies elsewhere is not within it. With everyHop they
+// on disk. By text, only inner as given is compared. On disk the directories
+// looked at are those above the directory inner leads to, so an inner that only
+// passes a second name of outer and lies elsewhere is not within it. With everyHop they
 // are those above the text of inner and all those lookupDirectories meets while
 // it follows each symbolic link of inner, so a link inside outer that leads out
 // of it counts: whether a name on the way to inner is looked up in outer under
-// any name, and removing outer takes inner away. A second name of outer itself does not lie below it, whatever links it
-// passes. A directory that does not exist is passed over, so an outer that is
+// any name, and removing outer takes inner away. A second name of outer itself
+// does not lie below it, whatever links it passes. A directory that does not exist is passed over, so an outer that is
 // gone holds nothing and an inner not yet made is judged by the directories
 // that exist on the way to it; any other lookup error is returned, so the
 // caller refuses rather than guesses. A mount of a directory inside outer at
