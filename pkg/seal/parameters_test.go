@@ -296,6 +296,49 @@ func TestParameters_LiveReloadOfTheSameAlgorithms(t *testing.T) {
 	mustDecrypt(t, b, ct, []byte("one AEAD"))
 }
 
+// TestParameters_LiveReloadKeepsEveryHeldEpochReadable checks that an epoch is
+// read with the algorithms its cipher was derived with, also when the sealed
+// root key of a live reload no longer names it, and so is an epoch opened after.
+func TestParameters_LiveReloadKeepsEveryHeldEpochReadable(t *testing.T) {
+	ctx := context.Background()
+	b, _, s, first := mixedBarrier(t, nil, []byte("written in epoch 1"))
+	frames := map[string][]byte{"written in epoch 1": first}
+	write := func(plaintext string) {
+		t.Helper()
+		ct, _ := mustRoundTrip(t, b, []byte(plaintext))
+		checkHeaderAlgorithm(t, ct, AlgAES256GCM)
+		frames[plaintext] = ct
+	}
+	readAll := func() {
+		t.Helper()
+		for plaintext, ct := range frames {
+			mustDecrypt(t, b, ct, []byte(plaintext))
+		}
+	}
+	write("written before the rotation")
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	write("written after the rotation")
+	readAll()
+
+	fewer := b.SealedRootKeyData()
+	fewer.KnownEpochs = fewer.KnownEpochs[1:]
+	fewer.Parameters = defaultRecord(defaultEpoch(2, AlgAES256GCM))
+	restamp(t, s, 1, fewer)
+	if err := b.SetSealedRootKey(fewer); err != nil {
+		t.Fatalf("SetSealedRootKey without epoch 1: %v", err)
+	}
+	checkRecord(t, "after the reload", b.SealedRootKeyData(), fewer.Parameters)
+	readAll()
+
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate after the reload: %v", err)
+	}
+	write("written after the reload")
+	readAll()
+}
+
 // TestParameters_ChangedNameIsRefused changes every field of the record of a
 // genuine sealed root key. A change the load cannot see is refused by the state
 // MAC, before a cipher is made.
