@@ -215,7 +215,7 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // this host, or when the records already name dataDir and its tree, so it
 // may be made before every start. A replica that joined before joins were
 // recorded has a snapshot record and no bootstrap record: its snapshot path
-// moves alone. A loaded, stopping or closing replica is
+// moves alone. Too many links on the path refuse such a call too. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
@@ -357,6 +357,11 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
 	}
+	// Every answer waits for this check, "Unchanged" too: a start follows the
+	// same path and would report the links only then.
+	if err := p.refuseTooManyLinks(relocateRoot(h.cfg.NodeHostDir, dataDir), p.newReplicaDir); err != nil {
+		return nil, RelocateResult{}, true, err
+	}
 	if !hasBoot && !hasSnapshot {
 		// Nothing is recorded, so nothing is written: the call only ever
 		// writes to the log the replica's records already live in. A new
@@ -364,9 +369,6 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		// record of it means the host was opened on another log (an empty
 		// or a foreign WALDir): refuse rather than answer "Unchanged", since
 		// the start would run the replica without its log.
-		if err := p.refuseTooManyLinks(p.newReplicaDir); err != nil {
-			return nil, RelocateResult{}, true, err
-		}
 		snapDir, found, scanErr := replicaSnapshotOnDisk(p.newReplicaDir)
 		if scanErr != nil {
 			return nil, RelocateResult{}, true, p.refuse("scan the new tree for snapshots", p.newReplicaDir, scanErr)
@@ -393,6 +395,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path outside the shard's snapshot tree",
 					ss.Filepath, fmt.Errorf("%w: %w", ErrInvalidOperation, outside))
 			}
+			if err := p.refuseTooManyLinks(p.livePaths(ss.Filepath)...); err != nil {
+				return nil, RelocateResult{}, true, err
+			}
 			result.PreviousDataDir = bs.DataDir
 			return nil, result, true, nil
 		}
@@ -412,6 +417,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	}
 	result.PreviousDataDir = p.previousDataDir
 	if (!hasBoot || p.previousDataDir == dataDir) && p.oldReplicaDir == p.newReplicaDir {
+		if err := p.refuseTooManyLinks(p.livePaths(result.SnapshotPath)...); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		return nil, result, true, nil
 	}
 	return p, result, false, nil
@@ -537,8 +545,9 @@ func (h *Host) oneDirectory(a, b string) (bool, error) {
 
 // directoriesNest reports whether the old or the new directory lies strictly
 // inside the other, or the path of the new one passes through the old one. The
-// reverse, an old path that only passes a link standing in the new directory,
-// is no nesting: nothing of the new path depends on the old directory.
+// reverse, an old path that only passes a link standing in the new directory or
+// a second name of it, is no nesting: nothing of the new path depends on the
+// old directory. An old path whose text lies below the new one is.
 func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 	if within, err := h.directoryWithin(oldDir, newDir, false); err != nil || within {
 		return within, err
@@ -547,12 +556,13 @@ func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk. The directories looked at are those above the text of inner and
-// those above the directory inner leads to. With everyHop they are also all
-// those lookupDirectories meets while it follows each symbolic link of inner,
-// so a link inside outer that leads out of it counts: whether a name on the way
-// to inner is looked up in outer under any name, and removing outer takes inner
-// away. A second name of outer itself does not lie below it, whatever links it
+// on disk. By text, only inner as given is compared. On disk the directories looked at
+// are those above the directory inner leads to, so an inner that only passes a
+// second name of outer and lies elsewhere is not within it. With everyHop they
+// are those above the text of inner and all those lookupDirectories meets while
+// it follows each symbolic link of inner, so a link inside outer that leads out
+// of it counts: whether a name on the way to inner is looked up in outer under
+// any name, and removing outer takes inner away. A second name of outer itself does not lie below it, whatever links it
 // passes. A directory that does not exist is passed over, so an outer that is
 // gone holds nothing and an inner not yet made is judged by the directories
 // that exist on the way to it; any other lookup error is returned, so the
@@ -582,10 +592,19 @@ func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error)
 		}
 		return err == nil && os.SameFile(info, outerInfo), err
 	}
-	for dir := inner; dir != filepath.Dir(dir); {
-		dir = filepath.Dir(dir)
-		if found, err := isOuter(dir); err != nil || found {
-			return found, err
+	// above returns the directories above the text of path.
+	above := func(path string) (dirs []string) {
+		for dir := path; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			dirs = append(dirs, dir)
+		}
+		return dirs
+	}
+	if everyHop {
+		for _, dir := range above(inner) {
+			if found, err := isOuter(dir); err != nil || found {
+				return found, err
+			}
 		}
 	}
 	if same, err := isOuter(inner); err != nil || same {
@@ -596,11 +615,7 @@ func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error)
 		return false, err
 	}
 	if !everyHop {
-		dirs = nil
-		for dir := end; dir != filepath.Dir(dir); {
-			dir = filepath.Dir(dir)
-			dirs = append(dirs, dir)
-		}
+		dirs = above(end)
 	}
 	for _, dir := range dirs {
 		if found, err := isOuter(dir); err != nil || found {

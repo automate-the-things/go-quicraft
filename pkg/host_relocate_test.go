@@ -281,6 +281,49 @@ func TestStartShard_MovedHostWithoutRelocateIsRefused(t *testing.T) {
 	assertValues(t, got, want)
 }
 
+// TestRelocate_WALDirInsideOldDirectory: when the log lies inside the old
+// NodeHostDir, the snapshots directory there can be removed after the move and
+// the replica keeps every value, with what was written after the move; the log
+// stays where it is.
+func TestRelocate_WALDirInsideOldDirectory(t *testing.T) {
+	root := t.TempDir()
+	old := filepath.Join(root, "node")
+	d := relocateDirs{wal: filepath.Join(old, "wal"), node: old}
+	want := seedRelocateReplica(t, d, "", true)
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.moved")}
+	copyTree(t, old, moved.node)
+
+	func() {
+		h := newRelocateHost(t, moved)
+		defer mustCloseHost(t, h)
+		if res, err := h.RelocateReplica(relocateShard, relocateReplica, ""); err != nil || !res.Changed {
+			t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+		}
+		got, err := startRelocated(t, h, "")
+		if err != nil {
+			t.Fatalf("StartShard after RelocateReplica: %v", err)
+		}
+		assertValues(t, got, want)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := h.SyncPropose(ctx, relocateShard, []byte("after-move")); err != nil {
+			t.Fatalf("SyncPropose: %v", err)
+		}
+		want = append(want, "after-move")
+	}()
+	if err := os.RemoveAll(filepath.Join(old, "snapshots")); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newRelocateHost(t, moved)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard without the old snapshots directory: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
 // TestRelocate_EmptyDataDirSecondCallIsUnchanged: after one relocation the
 // same call changes nothing, so it can be made before every start.
 func TestRelocate_EmptyDataDirSecondCallIsUnchanged(t *testing.T) {

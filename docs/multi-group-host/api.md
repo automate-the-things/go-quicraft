@@ -1546,7 +1546,12 @@ deletes nothing, apart from plaintext scratch files a crashed decrypt left in
 the old tree. Remove the old directory only once every replica whose
 records name it has been relocated, started from its new place and caught
 up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
-and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
+and each of their relocations needs its original. If the host's `WALDir` lies
+inside the old directory, or the old directory is still the host's
+`NodeHostDir`, never remove the old directory itself: the host still uses it.
+Of an old `NodeHostDir` remove only its `snapshots` directory, and of an old
+`DataDir` only the `shard-<shardID>` directories of the relocated shards, as
+long as the `WALDir` does not lie inside what you remove. A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
 removing the original would remove the copy. The old directory is the one that
 holds the recorded snapshot and, for a replica with a bootstrap record, also its
@@ -1567,13 +1572,17 @@ holds for any replica when `dataDir` is only a second name of its old directory:
 the records take the new name and nothing has moved, so do not remove the
 directory. The check compares the path names and the directories they lead
 to, and follows the new path link by link (at most 40 links), so a symbolic link or, on a filesystem that ignores case, another spelling does not
-hide the old directory; a directory it cannot look up refuses the call. It does
+hide the old directory; a directory it cannot look up refuses the call. An old
+path that only passes the new directory, through a link there or a second name
+of it, and leads to a place outside does not refuse the move. It does
 not recognise a directory inside the old one that is mounted at a second place
 (a bind mount): name such a directory by its place in the old one.
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
-deployment can make it before every start. A replica with neither a bootstrap
+deployment can make it before every start. More than 40 symbolic links, or a
+link cycle, on that path refuse this call too, since the start would fail on
+them. A replica with neither a bootstrap
 record nor a snapshot record naming a file is unchanged too (nothing is
 written to a log that holds no record of the replica), unless the snapshot tree
 under `dataDir` holds a snapshot of the replica: the host is then open on
