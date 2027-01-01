@@ -274,7 +274,7 @@ func ValidateFrameHeaderWindow(buf []byte, w WireWindow) error {
 	}
 	// An undefined bit (from a peer, or a later build that adds a flag)
 	// would have the body parsed under the old meaning; refuse it instead.
-	// FlagPeerProof is left out on purpose: only readPeerProofFrame reads a
+	// FlagPeerProof is left out on purpose: only readPeerFrame reads a
 	// proof frame, so on a message or snapshot stream it is refused here.
 	if FrameFlags(buf[3])&^(FlagCompressed|FlagSnapshot) != 0 {
 		return ErrUnknownFrameFlags
