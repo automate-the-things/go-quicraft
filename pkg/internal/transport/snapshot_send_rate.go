@@ -54,8 +54,10 @@ type snapshotSendClock interface {
 // wallClock is the snapshotSendClock of a running host.
 type wallClock struct{}
 
+// Now returns the current time.
 func (wallClock) Now() time.Time { return time.Now() }
 
+// After returns a channel that gets a value once d is over, and what stops it.
 func (wallClock) After(d time.Duration) (<-chan time.Time, func()) {
 	timer := time.NewTimer(d)
 	return timer.C, func() { timer.Stop() }
