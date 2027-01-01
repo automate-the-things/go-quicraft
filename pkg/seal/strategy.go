@@ -279,11 +279,12 @@ type SealedRootKey struct {
 	// in Metadata[0] and selects by that byte on unseal.
 	KDFVersion int `json:"kdf_version,omitempty"`
 
-	// HKDFVersion identifies the info-string layout used to derive epoch
-	// DEKs from the root key. Stamped by Initialize. HKDFV2 is the only
-	// accepted value: any other, including the retired v1 layout and the zero
-	// value of a blob that predates the field, is refused on load with
-	// ErrUnsupportedHKDFVersion.
+	// HKDFVersion identifies the info-string layout used to derive epoch DEKs
+	// from the root key, and with it the form of this record. HKDFV3 has
+	// Parameters and is what Initialize writes; HKDFV2 has none and is the
+	// earlier form and that of StrategyNone. Any other value, including the
+	// retired v1 layout and the zero value of a blob that predates the field, is
+	// refused on load with ErrUnsupportedHKDFVersion.
 	HKDFVersion HKDFVersion `json:"hkdf_version,omitempty"`
 
 	// Algorithm records the data-path AEAD this deployment's epoch DEKs were
@@ -301,13 +302,24 @@ type SealedRootKey struct {
 	// existed. It loads under the algorithm the barrier is configured with. A
 	// barrier with none configured refuses it with ErrUnsupportedAlgorithm,
 	// unless Strategy is StrategyNone: that marker never records one.
+	//
+	// With Parameters it names the AEAD of the current epoch, and a zero value
+	// or any other disagreement is refused with ErrInvalidSealedParameters.
 	Algorithm SymmetricAlgorithm `json:"algorithm,omitempty"`
 
+	// Parameters names the algorithms of every epoch and the MAC of StateMAC.
+	// An HKDFV3 sealed root key without it and an HKDFV2 one with it are both
+	// refused with ErrInvalidSealedParameters. An embedder that copies a sealed
+	// root key copies this field too; StampSealedStateMAC fills a missing one.
+	Parameters *SealParameters `json:"parameters,omitempty"`
+
 	// StateMAC authenticates this blob's METADATA under the root key it
-	// describes. It is HMAC-SHA256 over a canonical, length-prefixed encoding
+	// describes. It is the MAC Parameters names, and HMAC-SHA256 without
+	// Parameters, over a canonical, length-prefixed encoding
 	// of a MAC-format version byte, Strategy, Version, the barrier's
 	// BarrierConfig.DeploymentID, Epoch, LoadGeneration, Salt, KnownEpochs,
-	// HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce and HardwarePayload,
+	// HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce, HardwarePayload and,
+	// for HKDFV3, Parameters,
 	// keyed by a key HKDF'd from the root key; see sealedStateMAC.
 	//
 	// It exists because the wrapping AEAD covers only Ciphertext — its AAD is
