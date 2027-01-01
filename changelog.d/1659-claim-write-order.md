@@ -44,14 +44,18 @@
   superseded by another loader (`open_error`) hold the error itself, so a
   `ReplaceAttr` function can recognise it by type. The record of a delegated
   encryptor that fails the AAD probe (`error`) holds the `*AADBindingProbeError`;
-  a cause with a `slog.LogValuer` form shows that form there. No method of these
-  errors is called for a level that is not enabled. (#1659)
+  a cause with a `slog.LogValuer` form shows that form there, with the members of
+  a group resolved to any depth. No method of these errors is called for a level
+  that is not enabled. The log handler is asked `Enabled` once for each record
+  that holds an error itself, and gets that record. (#1659)
 - The warning about a refused release of a key holds the error itself, under
   `error`. In `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
   `SetSealedRootKey` it is a record of the call and keeps its place among the
   others. Every other operation writes it on another goroutine, with the limit
-  that applies to the records of `Rotate`. A log handler cannot block the release
-  or replace a panic with its own. (#1659)
+  that applies to the records of `Rotate`. The warnings of a barrier, also the one
+  of `RootKey`, are written one at a time with its other records that hold an
+  error. A log handler cannot block the release or replace a panic with its own.
+  (#1659)
 - A nil `*StatePersistError` that an injected key returns as its error is passed
   on to the caller unchanged. (#1659)
 - **BREAKING, API** (#1659): a `StatePersistError` literal without field names no

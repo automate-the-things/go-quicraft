@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"slices"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -148,8 +149,8 @@ func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) Cont
 		return ContextBindingUnsupported
 	}
 	if err := verifyAADBinding(aadEnc, b.randReader); err != nil {
-		b.recordValueLocked(slog.LevelError, loggedProbeError(err), func(logged any) {
-			slog.Error("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
+		b.recordValueLocked(slog.LevelError, loggedProbeError(err), func(log logFunc, logged any) {
+			log("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
 				"authenticate the AAD; treating it as incapable of positional binding",
 				"error", logged,
 				"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
@@ -176,12 +177,27 @@ func loggedProbeError(err error) error {
 
 // loggedCause is a cause inside an error that a log record holds. slog resolves
 // the LogValue method of the outermost value only, so the text of a loggedCause
-// is that form of err. It unwraps to err, so errors.As finds err by its type.
+// is that form of err, with the members of a group resolved too. It unwraps to
+// err, so errors.As finds err by its type.
 type loggedCause struct{ err error }
 
 // Error returns the logged form of the cause.
 func (e *loggedCause) Error() string {
-	return slog.AnyValue(e.err).Resolve().String()
+	return resolveMembers(slog.AnyValue(e.err)).String()
+}
+
+// resolveMembers resolves v and, when that is a group, its members to any depth,
+// as the handlers of slog do. The group the cause returned stays as it is.
+func resolveMembers(v slog.Value) slog.Value {
+	v = v.Resolve()
+	if v.Kind() != slog.KindGroup {
+		return v
+	}
+	members := slices.Clone(v.Group())
+	for i := range members {
+		members[i].Value = resolveMembers(members[i].Value)
+	}
+	return slog.GroupValue(members...)
 }
 
 // Unwrap returns the cause.

@@ -1029,8 +1029,9 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` write
 their records after the write lock is released, in order, before they return.
 `Rotate` and `Reset` write theirs on another goroutine, in order and best effort;
-so do the five calls above when embedder code panics in them. In all of them the
-handler may use the barrier, and its panic does not reach the caller.
+so do the five calls above when embedder code panics in them, and `RootKey` for
+the warning about a refused release. In all of them the handler may use the
+barrier, and its panic does not reach the caller.
 
 A handler may call any method of the barrier, also one that writes records of its
 own. The records of `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
@@ -1045,16 +1046,21 @@ such record, or builds one text of a returned error, at a time, so two calls tha
 hold the same error do not run its `Error` or `LogValue` method at once. A call
 that waits longer than a second for its turn, for example because the handler
 called the barrier from inside such a record, writes the record with the type of
-the error in place of the error.
+the error in place of the error. The barrier asks the handler `Enabled` once for
+such a record and gives the record to that handler.
+
+The turn ends when `Handle` returns. A handler that keeps such a record and
+formats it later must format the error before `Handle` returns, or serialise the
+later access to the error itself.
 
 How a record of these calls holds an error:
 
 | Field | Records |
 |---|---|
 | `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
-| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form and stays reachable with `errors.As`); in the five calls above, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form, with the members of a group resolved, and stays reachable with `errors.As`); in the methods of the barrier, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
 | `open_error`, the error itself, one at a time | sealed root key was claimed by another loader |
-| `error`, the error itself | the two release warnings in every other operation |
+| `error`, the error itself | locked memory release was refused or ran without a wipe, in a software sealing strategy |
 | `panic`, the value itself, one at a time | the verified epoch hook panicked while the panic of a tracker is passed on |
 | `cause`, the text of `ErrInvocationBudgetUnknown` | AEAD invocation budget for the current epoch is unrecoverable after restart |
 
