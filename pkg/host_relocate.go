@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -649,7 +650,9 @@ const maxRelocateLinks = 40
 // of dirs that starts with the directory holding the first link, empty without
 // one. end is what path leads to, itself a path without symbolic links. The walk
 // ends at the first name that does not exist, and end is then that name in the
-// directory it was looked up in. More than
+// directory it was looked up in. A name that exists and is not a directory ends
+// it with syscall.ENOTDIR while any part of the path remains, be it "..", "." or
+// a separator, so links behind it are neither followed nor counted. More than
 // maxRelocateLinks links are refused with ErrInvalidOperation; any other lookup
 // error is returned.
 func lookupDirectories(path string) (dirs, linked []string, end string, err error) {
@@ -682,6 +685,12 @@ func lookupDirectories(path string) (dirs, linked []string, end string, err erro
 			return nil, nil, "", err
 		}
 		if info.Mode()&fs.ModeSymlink == 0 {
+			if rest != "" && !info.IsDir() {
+				// A Windows junction is no directory to Lstat, so Stat decides.
+				if at, err := os.Stat(next); err == nil && !at.IsDir() {
+					return nil, nil, "", &fs.PathError{Op: "lookup", Path: next, Err: syscall.ENOTDIR}
+				}
+			}
 			dir = next
 			continue
 		}
