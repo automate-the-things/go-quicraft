@@ -36,21 +36,30 @@ import (
 // standard library only. A request is the role of its sender and a random
 // context. An authenticator is a signature, under a key every host shares,
 // over the request, the certificate its sender presented and the exporter
-// value of the sender's role. It records what each connection it judged used.
+// value of the sender's role. It records every connection it began.
 type keyAuthenticator struct {
 	key ed25519.PrivateKey
 	// refuse makes Verify refuse every authenticator.
 	refuse bool
 
-	mu       sync.Mutex
-	begun    []PeerConnection
-	exported [][]byte
-	accepted int
+	mu    sync.Mutex
+	begun []*begunConnection
+}
+
+// begunConnection is what one end saw of one connection: its role, the
+// certificate each end presented, the exporter value of each role, and
+// whether this end accepted its peer.
+type begunConnection struct {
+	dialer                       bool
+	local, peer                  []byte
+	dialerExport, acceptorExport []byte
+	accepted                     bool
 }
 
 type keyAuthentication struct {
 	a       *keyAuthenticator
 	conn    PeerConnection
+	record  *begunConnection
 	request []byte
 }
 
@@ -87,15 +96,25 @@ func authenticatorInput(request, certificate, exported []byte) []byte {
 }
 
 func (a *keyAuthenticator) Begin(_ context.Context, conn PeerConnection) (PeerAuthentication, error) {
-	exported, err := authenticatorExport(conn, conn.Dialer)
+	dialerExport, err := authenticatorExport(conn, true)
 	if err != nil {
 		return nil, err
 	}
+	acceptorExport, err := authenticatorExport(conn, false)
+	if err != nil {
+		return nil, err
+	}
+	record := &begunConnection{
+		dialer:         conn.Dialer,
+		local:          conn.TLS.LocalCertificate[0],
+		peer:           conn.TLS.VerifiedChains[0][0].Raw,
+		dialerExport:   dialerExport,
+		acceptorExport: acceptorExport,
+	}
 	a.mu.Lock()
-	a.begun = append(a.begun, conn)
-	a.exported = append(a.exported, exported)
+	a.begun = append(a.begun, record)
 	a.mu.Unlock()
-	return &keyAuthentication{a: a, conn: conn}, nil
+	return &keyAuthentication{a: a, conn: conn, record: record}, nil
 }
 
 func (p *keyAuthentication) Request(context.Context) ([]byte, error) {
@@ -131,22 +150,37 @@ func (p *keyAuthentication) Verify(_ context.Context, authenticator []byte) erro
 		return errors.New("the authenticator does not verify under the shared key")
 	}
 	p.a.mu.Lock()
-	p.a.accepted++
+	p.record.accepted = true
 	p.a.mu.Unlock()
 	return nil
 }
 
-// values returns the exporter value of every connection begun so far.
-func (a *keyAuthenticator) values() [][]byte {
+// connections returns every connection begun so far.
+func (a *keyAuthenticator) connections() []begunConnection {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([][]byte(nil), a.exported...)
+	out := make([]begunConnection, len(a.begun))
+	for i, c := range a.begun {
+		out[i] = *c
+	}
+	return out
 }
 
-func (a *keyAuthenticator) acceptedPeers() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.accepted
+// sharedConnection returns a connection on which a and b accepted each other,
+// as each of them saw it. Both ends of one connection, and no other, read the
+// same exporter values.
+func sharedConnection(a, b *keyAuthenticator) (onA, onB begunConnection, ok bool) {
+	theirs := b.connections()
+	for _, mine := range a.connections() {
+		for _, other := range theirs {
+			if mine.accepted && other.accepted && mine.dialer != other.dialer &&
+				bytes.Equal(mine.dialerExport, other.dialerExport) &&
+				bytes.Equal(mine.acceptorExport, other.acceptorExport) {
+				return mine, other, true
+			}
+		}
+	}
+	return begunConnection{}, begunConnection{}, false
 }
 
 // newHostRefusedUntouched starts a host with opts on directories that do not
@@ -288,62 +322,97 @@ func TestHost_PeerAuthenticatorFailedEvent(t *testing.T) {
 }
 
 // TestReloadMTLS_NextConnectionAuthenticatesAgain: an authentication belongs
-// to one connection. A connection made after ReloadMTLS runs the exchange
-// again, on exporter values no earlier connection had, and its pair elects.
+// to one connection. After a host reloads a new certificate, a peer it never
+// met and a peer it was already connected to each run the exchange with it
+// under that certificate, on exporter values no earlier connection had. The
+// known peer connects again because its host restarts: a live connection
+// outlasts a reload.
 func TestReloadMTLS_NextConnectionAuthenticatesAgain(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaves := testpki.NewCA(t).Leaves(t, 3)
+	ca := testpki.NewCA(t)
+	leaves := ca.Leaves(t, 3)
 	hooks := make([]*keyAuthenticator, 3)
 	events := make([]*pvEvents, 3)
 	hosts := make([]*Host, 3)
 	for i := range hosts {
 		hooks[i] = &keyAuthenticator{key: key}
 		events[i] = &pvEvents{}
-		hosts[i] = newAuthenticatorHost(t, leaves[i], events[i], hooks[i])
 	}
-	elect := func(shard uint64, a, b int) {
-		t.Helper()
-		startAuthenticatedPair(t, shard, hosts[a], hosts[b])
-		if !waitUntil(20*time.Second, func() bool {
-			for _, i := range []int{a, b} {
-				info, err := hosts[i].ShardInfo(shard)
-				if err != nil || info.LeaderID == 0 {
-					return false
-				}
-			}
-			return true
-		}) {
-			t.Fatalf("shard %d on hosts %d and %d elected no leader", shard, a, b)
-		}
+	hosts[0] = newAuthenticatorHost(t, leaves[0], events[0], hooks[0])
+	peerConfig := pvHostConfig(t, leaves[1], events[1].listener())
+	hosts[1], err = NewHost(peerConfig, WithoutEncryption(), WithPeerAuthenticator(hooks[1]))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
+	t.Cleanup(func() { hosts[1].Close() })
+	hosts[2] = newAuthenticatorHost(t, leaves[2], events[2], hooks[2])
 
-	elect(1, 0, 1)
-	before := hooks[0].values()
+	startAuthenticatedPair(t, 1, hosts[0], hosts[1])
+	waitPairLeader(t, 1, hosts[0], hosts[1])
+	before := hooks[0].connections()
+	first := leafDER(t, leaves[0])
 	if len(before) == 0 {
 		t.Fatal("host 0 authenticated no connection to its first peer")
 	}
-	if err := hosts[0].ReloadMTLS(leaves[0]); err != nil {
+	for _, c := range before {
+		if !bytes.Equal(c.local, first) {
+			t.Fatal("host 0 presented another certificate than its first one before the reload")
+		}
+	}
+
+	renewed := ca.Reissue(t, leaves[0])
+	second := leafDER(t, renewed)
+	if bytes.Equal(first, second) {
+		t.Fatal("fixture: the reissued certificate is the first one")
+	}
+	if err := hosts[0].ReloadMTLS(renewed); err != nil {
 		t.Fatalf("ReloadMTLS: %v", err)
 	}
-	elect(2, 0, 2)
 
-	after := hooks[0].values()[len(before):]
-	if len(after) == 0 {
-		t.Fatal("host 0 authenticated no connection made after the reload")
-	}
-	for _, value := range after {
+	// wantAuthenticated fails unless host 0 and the host of hook accepted each
+	// other on a connection made after the reload. peer is that host's
+	// certificate.
+	wantAuthenticated := func(name string, hook *keyAuthenticator, peer []byte) {
+		t.Helper()
+		var mine, theirs begunConnection
+		if !waitUntil(20*time.Second, func() (ok bool) {
+			mine, theirs, ok = sharedConnection(hooks[0], hook)
+			return ok
+		}) {
+			t.Fatalf("host 0 and the %s peer did not authenticate each other after the reload", name)
+		}
+		if !bytes.Equal(mine.local, second) || !bytes.Equal(theirs.peer, second) {
+			t.Fatalf("the connection to the %s peer does not use the reloaded certificate of host 0", name)
+		}
+		if !bytes.Equal(mine.peer, peer) || !bytes.Equal(theirs.local, peer) {
+			t.Fatalf("the connection to the %s peer does not use the certificate of that peer", name)
+		}
 		for _, old := range before {
-			if bytes.Equal(value, old) {
-				t.Fatal("a connection after the reload has the exporter value of an earlier one")
+			if bytes.Equal(mine.dialerExport, old.dialerExport) || bytes.Equal(mine.acceptorExport, old.acceptorExport) {
+				t.Fatalf("the connection to the %s peer has an exporter value of an earlier one", name)
+			}
+		}
+		for _, c := range hook.connections() {
+			if !bytes.Equal(c.peer, second) {
+				t.Fatalf("host 0 presented another certificate to the %s peer after the reload", name)
 			}
 		}
 	}
-	if hooks[2].acceptedPeers() == 0 {
-		t.Fatal("the new peer never accepted host 0")
-	}
+
+	startAuthenticatedPair(t, 2, hosts[0], hosts[2])
+	waitPairLeader(t, 2, hosts[0], hosts[2])
+	wantAuthenticated("new", hooks[2], leafDER(t, leaves[2]))
+
+	// The hook of the restarted host is a new one, so it holds connections
+	// made after the reload only.
+	again := &keyAuthenticator{key: key}
+	hosts[1] = restartSecondMember(t, 1, peerConfig, hosts[0], hosts[1], WithPeerAuthenticator(again))
+	waitPairLeader(t, 1, hosts[0], hosts[1])
+	wantAuthenticated("known", again, leafDER(t, leaves[1]))
+
 	for i, e := range events {
 		if r := snapshotRefusals(e); len(r) != 0 {
 			t.Fatalf("host %d refused peers: %v", i, r)
