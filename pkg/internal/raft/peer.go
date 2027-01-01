@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	gomaps "maps"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,10 @@ type Peer struct {
 	// configuration does not name yet; written only by the step worker
 	// (PublishPendingConfig). nil when nothing is pending.
 	pendingSnap atomic.Pointer[pendingConfig]
+
+	// pendingAddressNotify, when set, is told of every change of the addresses
+	// in pendingSnap. See SetPendingAddressNotify.
+	pendingAddressNotify func(map[uint64]PendingAddress)
 
 	// prevState records the hard state from the last GetUpdate call.
 	// Used by hasStateChanged to detect whether the engine needs to
@@ -435,6 +440,8 @@ type pendingConfig struct {
 	// identity, as the committed tombstones are.
 	removed           map[uint64]string
 	removedIdentities map[string]uint64
+	// addresses is the address of each pending add; never changed once stored.
+	addresses map[uint64]PendingAddress
 }
 
 // PublishPendingConfig publishes the pending configuration — the members
@@ -470,10 +477,11 @@ func (p *Peer) PublishPendingConfig() {
 		}
 		// Nothing pending, but the marks moved: publish an empty view so the
 		// next call short-circuits on them.
-		p.pendingSnap.Store(&pendingConfig{version: l.pendingVersion, configChangeID: applied, committed: l.committed})
+		p.storePendingConfig(cur, &pendingConfig{version: l.pendingVersion, configChangeID: applied, committed: l.committed})
 		return
 	}
-	snap := &pendingConfig{version: l.pendingVersion, configChangeID: applied, committed: l.committed, adds: view.adds}
+	snap := &pendingConfig{version: l.pendingVersion, configChangeID: applied, committed: l.committed, adds: view.adds,
+		addresses: view.addresses}
 	if len(view.removed) > 0 {
 		snap.removed = make(map[uint64]string, len(view.removed))
 		snap.removedIdentities = make(map[string]uint64, len(view.removed))
@@ -487,7 +495,49 @@ func (p *Peer) PublishPendingConfig() {
 			}
 		}
 	}
+	p.storePendingConfig(cur, snap)
+}
+
+// storePendingConfig publishes snap in place of cur and reports the pending
+// addresses to pendingAddressNotify if they differ.
+func (p *Peer) storePendingConfig(cur, snap *pendingConfig) {
+	var before map[uint64]PendingAddress
+	if cur != nil {
+		before = cur.addresses
+	}
 	p.pendingSnap.Store(snap)
+	if p.pendingAddressNotify != nil && !gomaps.Equal(before, snap.addresses) {
+		p.pendingAddressNotify(snap.addresses)
+	}
+}
+
+// SetPendingAddressNotify sets fn to be called with the addresses the entries
+// in this replica's log give to members, above the applied configuration,
+// each time they change: an entry was appended, truncated or replaced by a
+// snapshot, or the configuration was folded past it. A replica with no pending
+// address is not in the map, which fn must not modify. If there are addresses
+// now, fn is called before SetPendingAddressNotify returns.
+//
+// fn runs on the goroutine that owns the Peer, before the Peer hands out a
+// message (see publishBeforeSend), so it must not wait for disk or network.
+// Set it before the Peer is given to a worker.
+func (p *Peer) SetPendingAddressNotify(fn func(addrs map[uint64]PendingAddress)) {
+	p.pendingAddressNotify = fn
+	if snap := p.pendingSnap.Load(); snap != nil && len(snap.addresses) > 0 {
+		fn(snap.addresses)
+	}
+}
+
+// publishBeforeSend publishes the pending configuration before messages leave
+// the Peer. Every way a message leaves (DrainMessages, DrainFreeOrderMessages,
+// GetUpdate, GetPiggybackUpdate) calls it first, and this is what ensures that
+// the address of a member is registered before a message made on the strength
+// of the entry that adds it is sent. The engine's own publish comes after the
+// free-order sends of the same step. Without a change it only compares marks.
+func (p *Peer) publishBeforeSend() {
+	if p.pendingAddressNotify != nil {
+		p.PublishPendingConfig()
+	}
 }
 
 // PendingRemoval reports whether a COMMITTED RemoveNode entry in this
@@ -833,6 +883,7 @@ func (p *Peer) retryConfigFold() {
 //
 // The caller must hold raftMu (or otherwise ensure exclusive access).
 func (p *Peer) DrainMessages() []proto.Message {
+	p.publishBeforeSend()
 	return p.r.drainMessages()
 }
 
@@ -856,6 +907,7 @@ func (p *Peer) DrainMessages() []proto.Message {
 //
 // The caller must hold raftMu (or otherwise ensure exclusive access).
 func (p *Peer) DrainFreeOrderMessages() []proto.Message {
+	p.publishBeforeSend()
 	msgs := p.r.drainReleasable(p.heartbeatRespFreeOrder(), p.termDurable())
 	p.markStep()
 	return msgs
@@ -1834,6 +1886,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 	if p.configFault != nil {
 		return proto.Update{}, p.configFault
 	}
+	p.publishBeforeSend()
 	hs := p.r.hardState()
 
 	// Detect a state change before updating prevState; stateUnpersisted forces one.
@@ -1997,6 +2050,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if !p.r.log.hasEntriesToApply() {
 		return proto.Update{}, nil
 	}
+	p.publishBeforeSend()
 	// Durability clamp. commitTo advances committed as far as lastIndex(),
 	// which counts entries still in memory and not yet fsynced. Applying that
 	// tail here, and returning a HardState.Commit that covers it, would let

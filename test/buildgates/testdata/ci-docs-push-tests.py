@@ -6,7 +6,7 @@ everything.
   G  the CI Gate step on such a push, and without one
   I  the job and step conditions of ci.yml
   P  the push filters of signatures, codeql and toolchain-image, and the
-     pattern in release-publish.sh, against DOCS_ONLY_PATTERN
+     pattern in release-publish.sh, against DOCS_PUSH_PATTERN
 
   python3 -I test/buildgates/testdata/ci-docs-push-tests.py
 """
@@ -41,7 +41,7 @@ def step(text, name):
 
 
 CI = read("ci.yml")
-PATTERN = re.search(r"^  DOCS_ONLY_PATTERN: '(.*)'$", CI, re.M).group(1)
+PATTERN = re.search(r"^  DOCS_PUSH_PATTERN: '(.*)'$", CI, re.M).group(1)
 # LOCAL: the documents a test reads are code to this step.
 TESTED = re.search(r"^  DOCS_TESTED_PATTERN: '(.*)'$", CI, re.M).group(1)
 HEAD_ENV, DIFF = step(CI, "Is every changed file docs or markdown?")
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as root:
         p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", DIFF], cwd=repo, capture_output=True, text=True,
                            env={**env, "EVENT": event, "REF": ref, "BEFORE": before, "PUSH_SHA": sha, "READ_TOKEN": "tok",
                                 "GITHUB_SERVER_URL": "https://github.com", "GITHUB_OUTPUT": out, "BASE": "", "HEAD": "",
-                                "CI_FULL_LABEL": "false", "MERGE_QUEUE": "true", "DOCS_ONLY_PATTERN": PATTERN, "DOCS_TESTED_PATTERN": TESTED,
+                                "CI_FULL_LABEL": "false", "MERGE_QUEUE": "true", "DOCS_PUSH_PATTERN": PATTERN, "DOCS_TESTED_PATTERN": TESTED,
                                 "INTEGRATION_PATTERN": ".", "CODE_PATTERN": ".", "LINT_GATES_PATTERN": ".",
                                 "CI_COMPONENTS": "", "CI_AFFECTED_ALL_PATTERN": "", **extra})
         return p.returncode, dict(x.split("=", 1) for x in open(out).read().splitlines()), p.stdout + p.stderr
@@ -135,7 +135,11 @@ with tempfile.TemporaryDirectory() as root:
     check(everything(run(a, b, ref="refs/heads/x")), "D12 a push to another branch runs everything")
     # LOCAL: a tested document is no docs-only change.
     h = commit("docs/threat-model.md")
-    check(everything(run(g, h)), "D14 a document a test reads runs everything")
+    check(everything(run(g, h)), "D16 a document a test reads runs everything")
+    for bad in ("", "("):
+        check(everything(run(a, b, DOCS_PUSH_PATTERN=bad)), f"D14 the pattern {bad!r} runs everything")
+    i = commit("notes.txt", "logo.png")
+    check(everything(run(h, i)), "D15 .txt and image files outside docs/ are docs on a pull request only")
 for line in ("REF: ${{ github.ref }}", "BEFORE: ${{ github.event.before }}", "PUSH_SHA: ${{ github.sha }}"):
     check(line in HEAD_ENV, f"D13 the step reads {line}")
 
@@ -208,6 +212,7 @@ for name in ("signatures.yml", "codeql.yml", "toolchain-image.yml"):
     check(re.findall(r"paths-ignore: (.*)", on) == ["['**.md', 'docs/**']"], f"P2 {name} ignores the same paths, once")
     push = re.search(r"^  push:\n((?:    .*\n)+)", on, re.M).group(1)
     check("paths-ignore" in push and "branches: [main]" in push, f"P2 {name}: on its push only")
+# release-publish.sh keeps the push rule under its own name, DOCS_ONLY_PATTERN.
 check(f"\nDOCS_ONLY_PATTERN='{PATTERN}'" in read("release-publish.sh"), "P3 release-publish.sh has the same pattern")
 
 print(f"{len(failures)} failure(s)")

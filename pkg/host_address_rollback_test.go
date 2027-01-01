@@ -154,7 +154,7 @@ func TestRequestConfigChange_AddressRollback_EndsAtCommittedAddress(t *testing.T
 			recs := make([]*speculativeAddress, len(tc.addrs))
 			for i, addr := range tc.addrs {
 				recs[i], err = h.preRegisterAddress(ns, ns.peer,
-					proto.ConfigChange{Type: proto.AddNode, ReplicaID: replica, Address: addr})
+					proto.ConfigChange{Type: proto.AddNode, ReplicaID: replica, Address: addr}, nextRequestKey())
 				if err != nil {
 					t.Fatalf("preRegisterAddress(%q): %v", addr, err)
 				}

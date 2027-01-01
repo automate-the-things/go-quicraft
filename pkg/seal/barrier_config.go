@@ -81,19 +81,19 @@ type StatePersister func(*SealedRootKey) error
 // BarrierConfig configures the algorithm-agile epoch barrier.
 type BarrierConfig struct {
 	// Algorithm selects the symmetric encryption algorithm used for barrier
-	// data encryption. REQUIRED: the zero value is not an algorithm and
-	// Validate refuses it with ErrUnsupportedAlgorithm. DefaultBarrierConfig
-	// sets it from SelectOptimalAlgorithm(false).
+	// data encryption. Unset (the zero value) follows the sealed root key: a new
+	// barrier uses AES-256-GCM, and a barrier that loads a sealed root key uses
+	// the algorithm of its current epoch, so data moved to another host or
+	// restarted with default settings stays readable.
 	//
-	// PIN THIS EXPLICITLY for any deployment whose at-rest data outlives the
-	// host that wrote it. The default is derived from the local CPU, and the
-	// algorithm is part of the key derivation (an HKDFV2 domain separator) as
-	// well as the cipher Decrypt selects by epoch — a data directory restored
-	// onto a host without AES-NI, or a node added to a mixed-generation
-	// cluster, otherwise reads back as ErrDecryptionFailed. Initialize records
-	// the choice in SealedRootKey.Algorithm and SetSealedRootKey refuses a
-	// mismatch (AlgorithmMismatchError) so the failure names the algorithm that
-	// would work; see SelectOptimalAlgorithm.
+	// When it is set, SetSealedRootKey refuses a sealed root key that records
+	// another algorithm with *AlgorithmMismatchError. Set it to load a sealed
+	// root key that records none: with none configured either, that one is
+	// refused with ErrUnsupportedAlgorithm, except the marker of StrategyNone,
+	// which encrypts nothing.
+	//
+	// Barrier.Config leaves an unset value unset; Barrier.Algorithm returns the
+	// algorithm in force.
 	Algorithm SymmetricAlgorithm
 
 	// DeploymentID is bound into the HKDF info parameter to ensure that two
@@ -241,9 +241,8 @@ type BarrierConfig struct {
 	// derived: without this flag "FIPS was not requested" and "FIPS was
 	// requested but this binary was not built with the module" are
 	// indistinguishable, and the second fails OPEN — the barrier quietly wraps
-	// its root key with Argon2id and encrypts with whatever
-	// SelectOptimalAlgorithm picked, which may be ChaCha20-Poly1305. Setting
-	// this turns that silent downgrade into a refusal at construction.
+	// its root key with Argon2id and accepts ChaCha20-Poly1305. Setting this
+	// turns that silent downgrade into a refusal at construction.
 	RequireFIPS bool
 
 	// MinEpoch is a floor on the epoch a persisted SealedRootKey may name.
@@ -354,26 +353,23 @@ func (c *BarrierConfig) GetNonceTracking() bool {
 }
 
 // DefaultBarrierConfig returns a BarrierConfig with sensible defaults:
-// auto-selected algorithm, nonce tracking enabled, invocation limit at 2^32.
-//
-// The auto-selected algorithm is a property of the LOCAL CPU, so a deployment
-// whose data outlives one host must override Algorithm with an explicit,
-// cluster-wide value rather than take this default. See BarrierConfig.Algorithm
-// and SelectOptimalAlgorithm.
+// nonce tracking enabled, invocation limit at 2^32. Algorithm stays unset, so a
+// new barrier uses AES-256-GCM and a loaded one the algorithm of its sealed root
+// key. See BarrierConfig.Algorithm.
 func DefaultBarrierConfig(deploymentID uint64) BarrierConfig {
 	return BarrierConfig{
-		Algorithm:     SelectOptimalAlgorithm(false),
 		DeploymentID:  deploymentID,
 		NonceTracking: BoolPtr(true),
 	}
 }
 
 // Validate reports whether the configuration can be used to construct a
-// Barrier, returning ErrUnsupportedAlgorithm for an unknown algorithm,
-// ErrAlgorithmNotFIPSApproved when FIPS mode is active and the configured
-// cipher is not FIPS-approved, and ErrFIPSUnavailable when RequireFIPS is set
-// but the FIPS 140-3 module is not active (crypto/fips140.Enabled() is false;
-// GOFIPS140 in the environment does not satisfy RequireFIPS).
+// Barrier; an unset algorithm is valid. It returns ErrUnsupportedAlgorithm for
+// an unknown algorithm, ErrAlgorithmNotFIPSApproved when FIPS mode is active and
+// the configured cipher is not FIPS-approved, and ErrFIPSUnavailable when
+// RequireFIPS is set but the FIPS 140-3 module is not active
+// (crypto/fips140.Enabled() is false; GOFIPS140 in the environment does not
+// satisfy RequireFIPS).
 //
 // NewBarrier applies exactly these rules and returns this error, so calling
 // Validate first is an optimization, not a safety requirement. It is useful
@@ -382,7 +378,7 @@ func DefaultBarrierConfig(deploymentID uint64) BarrierConfig {
 // barrier from it. MustNewBarrier turns the same error into a panic and is
 // only for compile-time-constant configs.
 func (c *BarrierConfig) Validate() error {
-	if !c.Algorithm.Valid() {
+	if c.Algorithm != 0 && !c.Algorithm.Valid() {
 		return ErrUnsupportedAlgorithm
 	}
 	// A deployment that DEMANDS FIPS must not start on a binary that cannot
@@ -397,8 +393,13 @@ func (c *BarrierConfig) Validate() error {
 	// is not FIPS-approved and must be rejected at configuration time
 	// rather than silently encrypting a "FIPS" deployment's data with a
 	// non-approved cipher.
-	if FIPSEnabled() &&
-		(c.Algorithm == AlgChaCha20Poly1305 || c.Algorithm == AlgXChaCha20Poly1305) {
+	return checkFIPSApproved(c.Algorithm)
+}
+
+// checkFIPSApproved refuses an algorithm that is not FIPS-approved with
+// ErrAlgorithmNotFIPSApproved while FIPS mode is active.
+func checkFIPSApproved(alg SymmetricAlgorithm) error {
+	if FIPSEnabled() && (alg == AlgChaCha20Poly1305 || alg == AlgXChaCha20Poly1305) {
 		return ErrAlgorithmNotFIPSApproved
 	}
 	return nil

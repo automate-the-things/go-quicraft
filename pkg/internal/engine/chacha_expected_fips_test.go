@@ -14,11 +14,9 @@
 
 //go:build fips
 
-package seal
+package engine
 
-// softwareFallbackAlgorithm returns AES-256-GCM. A FIPS build has no
-// non-approved AEAD compiled in (see algorithm_chacha.go), so there is no
-// ChaCha20 fallback to take on a CPU without AES-NI: such a host runs the
-// software AES-GCM implementation, more slowly, rather than running an
-// algorithm this build is not permitted to execute.
-func softwareFallbackAlgorithm() SymmetricAlgorithm { return AlgAES256GCM }
+// chachaCompiledIn reports whether this build contains ChaCha20-Poly1305. It
+// comes from the build tag, not from the seal package, so a cipher missing from
+// that package's registry is a failure and not an expected refusal.
+const chachaCompiledIn = false

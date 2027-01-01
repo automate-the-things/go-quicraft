@@ -289,13 +289,34 @@ interrupted write, it refuses to open and says why:
 - `ErrRecordSequenceRegression`: bytes this log cannot have written.
 
 **First choice: replace the replica.** Make sure the rest of the cluster holds
-a quorum, stop the node, remove each of its replicas from its shard, and add
-it back as a new replica, with a new replica ID, on empty storage; see
+a quorum, stop the node, and put a new replica, with a new replica ID, on empty
+storage, in the place of each of its replicas; see
 [Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The new replica catches up from its peers and loses nothing they hold.
 
-**No peers: authorized repair.** Copy the data directory first; repair cannot
-be undone. Then, with the node stopped:
+**No peers: authorized repair, then a new replica.** `Repair` makes the directory
+open again. It does not bring back what it cuts: every replica in the cut log
+shard has lost acknowledged entries, and none of them goes on under its old
+replica ID. The replicas of the other log shards are not touched.
+
+1. Copy the data directory. Repair cannot be undone.
+2. Repair, with the node stopped, as shown below, and open the host.
+3. For each shard whose replica was in the cut log shard, restore the shard from
+   what that replica still holds. Send it no client traffic. Take a snapshot
+   (`SyncRequestSnapshot`), export it (`ExportSnapshot`), and import it under a
+   new replica ID as the only member, as the
+   [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
+   describes. Then add the other members again.
+4. Record who accepted the loss of the entries behind the damage, and why. Keep
+   the copy of step 1 until the restored data has been read back.
+
+Planned (#1463): the start of a replica in the cut log shard is refused, and a
+call for the operator, `ExportLostReplica`, replaces the start and the snapshot
+of step 3. It reads the stopped store without changing it, with or without the
+repair, makes the export up to the last entry the store proves, and records who
+admitted the loss in `data-loss-admission.json` beside the export.
+
+The repair:
 
 ```go
 var corrupt *waldb.SegmentCorruptionError
@@ -329,10 +350,10 @@ Two consequences to plan for:
 - **A compacted group may need its snapshot back.** If the cut removed the record
   of the snapshot its log was compacted to, repairing again does not help.
   `StartShard` then fails with a `*quicraft.HostInitError` that wraps
-  `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
-  index is at or above the index the log is compacted to; otherwise replace it
-  with a new replica. The error reports only a lower bound of that index (the
+  `logdb.ErrLogGapDetected`, and applies nothing. This store can give no export.
+  Restore the shard from an exported snapshot made earlier
+  ([snapshots](../snapshots/user.md)) whose index is at or above the index the
+  log is compacted to; with peers, replace the replica with a new one. The error reports only a lower bound of that index (the
   snapshot index + 1); to read the exact index, open the stopped node's WAL with
   `waldb.Open` and call `(*waldb.DB).CompactedTo(shardID, replicaID)` before you
   choose the snapshot to import. An exported snapshot below that index is imported without
@@ -414,8 +435,9 @@ each of the node's replicas under a new replica ID
 is reported instead of returning a shorter result, because a silently short read
 is a hole nobody downstream can see. `StartShard` also returns it, inside a
 `*quicraft.HostInitError`, when the log is compacted past the recorded snapshot
-or no snapshot is recorded for it, as a repair can leave it. Restore the replica
-from a backup or an exported snapshot, or replace it with a new replica.
+or no snapshot is recorded for it, as a repair can leave it. Replace the replica
+with a new one, or, with no peers, restore the shard from an exported snapshot
+made earlier ([Recover a damaged segment](#recover-a-damaged-segment)).
 
 **`ErrEntriesBelowCompactionFloor`**: a write tried to store entries the log has
 already compacted. The whole batch is refused, not trimmed.

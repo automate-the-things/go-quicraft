@@ -104,7 +104,8 @@ const defaultMaxExpirePerCheckpoint = 64
 //
 // Scaling to MaxTotalSessions/8, rounded down, bounds the drain at 8 windows,
 // or 9 when the capacity is not a multiple of 8, while keeping the amortised
-// scan small. The value is
+// scan small. The cap stops at math.MaxInt32, so a capacity whose eighth is
+// larger drains MaxInt32 sessions per window and can take more. The value is
 // derived from the REPLICATED policy, so every replica computes the same cap
 // from the same committed state and expiry stays deterministic; ExpireSessions
 // already sorts candidates before truncating to the cap, so which sessions are
@@ -1454,8 +1455,10 @@ func (s *StateMachine) RecoverFromSnapshot(ctx context.Context, r io.Reader, sto
 	return nil
 }
 
-// Close waits for the calls in flight and a streaming snapshot to return, then
-// closes the user state machine and returns its error. The session manager is
+// Close waits for the applies, reads, hashes, recoveries and snapshot saves
+// (streaming included) in flight to return, then closes the user state machine
+// and returns its error. It does not wait for Open, which takes no guard:
+// callers must not run Open and Close concurrently. The session manager is
 // left as it is.
 func (s *StateMachine) Close() error {
 	// Acquire the write lock to block until all in-flight reads and applies

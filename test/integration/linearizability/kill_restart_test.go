@@ -42,6 +42,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
+	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 	"github.com/jeremyhahn/go-quicraft/test/netport"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -78,13 +79,16 @@ const (
 	// writes it has failed, and its log is printed.
 	killChildWait = 2 * time.Minute
 
-	// killRestartElectionRTT is the cluster case's election timeout in RTTs
-	// (testRTTMillisecond each, so 6s at the default tick). These hosts fsync the WAL, and the
-	// stalls recorded at walSyncRTTMillisecond (2.5-4.6s for one fdatasync on a
-	// contended disk) must fit inside one election timeout or no candidate
-	// can persist its vote in time.
-	killRestartElectionRTT  = 120
-	killRestartHeartbeatRTT = 6
+	// killRestartElectionTimeout is the cluster case's shortest election
+	// timeout. It is a duration, not a tick count: the tick is 50ms or 500ms
+	// by harness mode, and killRestartTicks converts it. These hosts fsync
+	// the WAL in both modes, and the stalls recorded at walSyncRTTMillisecond
+	// (2.5-4.6s for one fdatasync on a contended disk) must fit inside one
+	// election timeout or no candidate can persist its vote in time.
+	killRestartElectionTimeout = 6 * time.Second
+	// killRestartHeartbeatInterval is the cluster case's heartbeat interval,
+	// rounded up to one tick where the tick is longer.
+	killRestartHeartbeatInterval = 300 * time.Millisecond
 )
 
 // killChildSpec is everything a child needs to open its host. The parent
@@ -378,18 +382,62 @@ func killHostConfig(t *testing.T, addr, walDir, nhDir string, mtls *config.MTLSC
 	return cfg
 }
 
+// killRestartTicks is the cluster case's election timeout and heartbeat
+// interval in ticks of a harness mode: 120 and 6 at 50ms, 12 and 1 at 500ms.
+func killRestartTicks(walSync bool) (election, heartbeat uint64) {
+	tick := time.Duration(harnessRTTMillisecond(walSync)) * time.Millisecond
+	return uint64(killRestartElectionTimeout / tick), uint64(max(1, killRestartHeartbeatInterval/tick))
+}
+
 // killRestartShardConfig is the cluster case's shard config: an election
-// timeout sized for real fdatasync (see killRestartElectionRTT).
-func killRestartShardConfig(replicaID uint64, ids map[uint64]string) config.Config {
+// timeout sized for real fdatasync (see killRestartElectionTimeout).
+func killRestartShardConfig(walSync bool, replicaID uint64, ids map[uint64]string) config.Config {
+	election, heartbeat := killRestartTicks(walSync)
 	c := config.Config{
 		ShardID:      killRestartShardID,
 		ReplicaID:    replicaID,
-		ElectionRTT:  killRestartElectionRTT,
-		HeartbeatRTT: killRestartHeartbeatRTT,
+		ElectionRTT:  election,
+		HeartbeatRTT: heartbeat,
 	}
 	c.SetDefaults()
 	c.MemberIdentities = ids
 	return c
+}
+
+// TestKillRestart_ElectionTimeoutFitsBothModes pins the cluster case's election
+// timeout to a duration: in either harness mode it outlasts an fdatasync stall
+// and leaves room for several elections in one killChildWait.
+func TestKillRestart_ElectionTimeoutFitsBothModes(t *testing.T) {
+	const (
+		wantShortest = 6 * time.Second
+		minElections = 5
+	)
+	for _, walSync := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walSync=%v", walSync), func(t *testing.T) {
+			rtt := harnessRTTMillisecond(walSync)
+			ids := map[uint64]string{1: "replica-1", 2: "replica-2", 3: "replica-3"}
+			cfg := killRestartShardConfig(walSync, 1, ids)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("shard config does not validate: %v", err)
+			}
+			shortest := time.Duration(cfg.ElectionRTT) * time.Duration(rtt) * time.Millisecond
+			if shortest != wantShortest {
+				t.Errorf("shortest election timeout is %v, want %v", shortest, wantShortest)
+			}
+			if shortest <= walSyncStallCeiling {
+				t.Errorf("shortest election timeout %v does not outlast the %v fdatasync stall",
+					shortest, walSyncStallCeiling)
+			}
+			if longest := electionbudget.Round(cfg.ElectionRTT, rtt); minElections*longest > killChildWait {
+				t.Errorf("%d election timeouts of up to %v do not fit into the %v wait",
+					minElections, longest, killChildWait)
+			}
+			if cfg.ElectionRTT < 10*cfg.HeartbeatRTT {
+				t.Errorf("election timeout of %d ticks is under 10 heartbeats of %d ticks",
+					cfg.ElectionRTT, cfg.HeartbeatRTT)
+			}
+		})
+	}
 }
 
 // blockingSnapshotKV is kvStateMachine whose blockAt-th SaveSnapshot writes
@@ -502,7 +550,7 @@ func TestKillRestart_Child(t *testing.T) {
 		scfg = testShardConfig(killRestartShardID, spec.ReplicaID)
 		scfg.MemberIdentities = ids
 	} else {
-		scfg = killRestartShardConfig(spec.ReplicaID, ids)
+		scfg = killRestartShardConfig(walSyncMode, spec.ReplicaID, ids)
 	}
 	if spec.SnapshotEntries > 0 {
 		scfg.SnapshotEntries = spec.SnapshotEntries
@@ -1305,7 +1353,7 @@ func TestKillRestart_3Node_Linearizable(t *testing.T) {
 	for i := range 2 {
 		createFn, tr := kvCreateFunc()
 		cluster.trackers[i] = tr
-		if err := hosts[i].StartShard(members, false, createFn, killRestartShardConfig(uint64(i+1), idents)); err != nil {
+		if err := hosts[i].StartShard(members, false, createFn, killRestartShardConfig(walSyncMode, uint64(i+1), idents)); err != nil {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
 	}

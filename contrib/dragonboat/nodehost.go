@@ -531,7 +531,9 @@ func (nh *NodeHost) Close() {
 }
 
 // NodeHostConfig returns the dragonboat-compatible configuration used to
-// create this NodeHost, with a port-0 RaftAddress resolved to the bound port.
+// create this NodeHost. A port-0 RaftAddress is resolved to the bound port when
+// the transport starts; with quicraft.WithoutTransport nothing listens and the
+// port stays 0.
 func (nh *NodeHost) NodeHostConfig() dbConfig.NodeHostConfig {
 	return nh.config
 }

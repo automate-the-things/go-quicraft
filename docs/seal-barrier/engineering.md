@@ -61,6 +61,7 @@ func (b *Barrier) ShouldRotateKey() bool
 
 ```go
 func (b *Barrier) Config() BarrierConfig
+func (b *Barrier) Algorithm() SymmetricAlgorithm
 func (b *Barrier) IsInitialized() bool
 func (b *Barrier) IsSealed() bool
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -197,6 +198,7 @@ const AlgChaCha20Poly1305 SymmetricAlgorithm = 0x04
 const AlgXChaCha20Poly1305 SymmetricAlgorithm = 0x05
 
 func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm
+func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error)
 func HasAESNI() bool
 func FIPSEnabled() bool
 
@@ -336,7 +338,11 @@ the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
 error as always nil today. The destruction is synchronous; the warning, like that
-of a refused `ByteAccess` release, is logged on another goroutine, best effort.
+of a refused `ByteAccess` release, holds the error itself under `error`. In
+`Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` it is a
+record of the call: it is written after the lock is released and keeps its place
+among the other records. In `Rotate`, `Reset`, `RootKey` and the sealing
+strategies it is logged on another goroutine, best effort.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
@@ -456,12 +462,24 @@ tell them apart; `IsPlaintextMode()` separates them.
 under HKDFV2 the algorithm is an HKDF domain separator. A deployment therefore
 uses one algorithm for the life of its data, and nothing in the WAL or a
 snapshot names it in a form a reader can act on. `Initialize` records the choice
-in `SealedRootKey.Algorithm`; `SetSealedRootKey` rejects a mismatch with
-`*AlgorithmMismatchError` naming both. A zero `Algorithm` means "unrecorded" and
-loads under whatever the barrier is configured with.
+in `SealedRootKey.Algorithm`.
 
-**Pin `BarrierConfig.Algorithm`.** The default reads the local CPU, which is a
-trap for any data directory that outlives the host that wrote it.
+**An unset `BarrierConfig.Algorithm` follows the data.** A new barrier uses
+AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
+that differs from the record is refused by `SetSealedRootKey` with
+`*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
+"unrecorded": it loads under the configured algorithm, and is refused with
+`ErrUnsupportedAlgorithm` when none is configured.
+
+The marker of the strategy `none` never records an algorithm and is the one
+exception: it loads with none configured. `SealedRootKey.Strategy` is not
+authenticated at that point, so it gives the load and nothing more. `Unseal`
+asks the strategy it is given, and a sealed root key whose field was changed to
+`none` stays sealed.
+
+`Config()` returns the configuration as given, so an unset `Algorithm` reads as
+unset. `Algorithm()` returns the AEAD in force: that of the current epoch after
+`Initialize` or a load, and before both the one a new barrier takes.
 
 ### HKDF info layout
 
@@ -574,7 +592,7 @@ The primary defence is the KDF's cost, not the backoff.
 | Type | Fields |
 |---|---|
 | `*KeyDerivationError` | `Epoch`, `Err` |
-| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err` |
+| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err`; a value the barrier returns holds its text, built once, so goroutines may share it |
 | `*SupersededError` | `Observed` (the generation of the blob just presented or, on a barrier superseded before the call, the highest one an earlier call presented), `Claimed`; unwraps to `ErrBarrierSuperseded` |
 | `*AlgorithmMismatchError` | `Sealed`, `Configured` |
 | `*AADBindingProbeError` | `Stage`, `Err`; logged, never returned by the barrier |
@@ -619,7 +637,7 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 The one path that fails open without configuration: FIPS detection is
 environmental, so `FIPSEnabled() == false` means either "not requested" or
 "requested but this binary has no module", and the second quietly wraps the
-root key with Argon2id and may encrypt with ChaCha20-Poly1305. `RequireFIPS`
+root key with Argon2id and accepts ChaCha20-Poly1305. `RequireFIPS`
 turns that into a refusal. Set it if you need FIPS.
 
 ## 4. Configuration
@@ -629,7 +647,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `Algorithm` | `SymmetricAlgorithm` | `SelectOptimalAlgorithm(false)` via `DefaultBarrierConfig`; reads the local CPU | **Pin it.** See §2. |
+| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
@@ -698,16 +716,15 @@ backup.
 needs the module itself, so setting the `GOFIPS140` variable at run time does not
 satisfy it. `FIPSEnabled()` constrains the KDF
 (`DefaultKDFVersion` selects PBKDF2-SHA256, `DeriveKey` refuses Argon2id) and
-the data-path cipher (`SelectOptimalAlgorithm` returns AES-256-GCM
-unconditionally, `Validate` rejects the ChaCha20 family with
-`ErrAlgorithmNotFIPSApproved`).
+the data-path cipher (`Validate`, and `SetSealedRootKey` for a recorded
+algorithm, reject the ChaCha20 family with `ErrAlgorithmNotFIPSApproved`).
 
 A FIPS build (`-tags fips`) is the stronger form: the non-approved algorithms
 are not compiled in at all:
 
 | Removed | File | Effect |
 |---|---|---|
-| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm`; `SelectOptimalAlgorithm` falls back to AES-256-GCM on a CPU without AES-NI |
+| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm` |
 | Argon2id (and `x/crypto/argon2`) | `pkg/seal/kdf_argon2.go` | absent from `kdfDispatchers`; `DeriveKey(…, KDFArgon2id, …)` returns `ErrKDFUnsupportedVersion`; `DefaultKDFVersion` returns `KDFPbkdf2SHA256` whatever `GOFIPS140` says |
 
 The wire identifiers `AlgChaCha20Poly1305`, `AlgXChaCha20Poly1305` and
@@ -867,9 +884,9 @@ raises its `MinEpoch` record after `Initialize`.
    records of `Rotate` are logged on another goroutine, so a log handler that
    panics or uses the barrier cannot change how `Rotate` ends. They are best
    effort: a record that finds the queue full is dropped and counted in
-   `HealthStatus.DiagnosticsDropped`. A record names an error that `Rotate` also
-   returns by its type only (`error_type`); any other error or panic value is
-   logged as itself, so its `slog.LogValuer` applies.
+   `HealthStatus.DiagnosticsDropped`. Section 7 names the field each record
+   holds an error in. The text of the hook's error is built once, after the lock
+   is released.
 2. The epoch is verified: the rotation started from an epoch that `Initialize`
    set or whose `StateMAC` was checked. On an unsealed barrier
    `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
@@ -1009,12 +1026,47 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 
 `Decrypt` failures are returned, not logged.
 
+`Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` write
+their records after the write lock is released, in order, before they return.
+`Rotate` and `Reset` write theirs on another goroutine, in order and best effort;
+so do the five calls above when embedder code panics in them. In all of them the
+handler may use the barrier, and its panic does not reach the caller.
+
+A handler may call any method of the barrier, also one that writes records of its
+own. The records of `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
+`SetSealedRootKey` reach the handler before the nested call returns. A handler
+that holds a lock of its own during `Handle` must therefore not call one of these
+methods while it holds that lock.
+
+An error passed in as a value reaches the handler unchanged, so `ReplaceAttr` can
+recognise it by type, and no method of the error is called for a level that is
+not enabled. For the records marked "one at a time" below, a barrier writes one
+such record, or builds one text of a returned error, at a time, so two calls that
+hold the same error do not run its `Error` or `LogValue` method at once. A call
+that waits longer than a second for its turn, for example because the handler
+called the barrier from inside such a record, writes the record with the type of
+the error in place of the error.
+
+How a record of these calls holds an error:
+
+| Field | Records |
+|---|---|
+| `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
+| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form and stays reachable with `errors.As`); in the five calls above, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `open_error`, the error itself, one at a time | sealed root key was claimed by another loader |
+| `error`, the error itself | the two release warnings in every other operation |
+| `panic`, the value itself, one at a time | the verified epoch hook panicked while the panic of a tracker is passed on |
+| `cause`, the text of `ErrInvocationBudgetUnknown` | AEAD invocation budget for the current epoch is unrecoverable after restart |
+
+The caller gets most of the errors named by type, with their text. The errors of
+a tracker, and of the rotation `Unseal` forced, are not returned.
+
 Worth alerting on rather than merely collecting:
 
 | Level | Event | Why |
 |---|---|---|
 | ERROR | sealed root key was claimed by another loader | two processes on one data directory; the barrier has stopped encrypting |
-| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the cause); the node is read-only until the epoch rotates |
+| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the type of the error, and `known_epochs` when the set is full); the node is read-only until the epoch rotates |
 | ERROR | the known-epoch set is approaching the load-time bound | logged by the rotation `Unseal` forces, not by `Rotate`: `PurgeEpochsBefore` is not being called, or the node is crash-looping; at the bound rotation stops and the node refuses to encrypt after its next restart |
 | ERROR | sealed root key load generation went BACKWARDS | the persisted state was rolled back; the barrier keeps running |
 | WARN | unseal backoff state was not persisted | the brute-force backoff resets on restart |

@@ -389,11 +389,30 @@ type StatePersistError struct {
 	Epoch uint64
 	// Err is the underlying persistence error.
 	Err error
+
+	// text is the finished text of an error a Barrier method returned. It is
+	// empty in a value built elsewhere.
+	text string
+	// unfinished marks a value whose text the running Barrier method still has to
+	// build (Barrier.finishPersistError). It is false in every returned value.
+	unfinished bool
 }
 
-// Error returns a human-readable description of the persistence failure.
+// Error returns a human-readable description of the persistence failure. In an
+// error returned by a Barrier method the text is fixed, so any number of
+// goroutines may read it at once, whatever the text method of Err does. In a
+// value built elsewhere each call formats Err.
 func (e *StatePersistError) Error() string {
-	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", e.Op, e.Epoch, e.Err)
+	if e.text != "" {
+		return e.text
+	}
+	return statePersistText(e.Op, e.Epoch, e.Err)
+}
+
+// statePersistText is the text of a StatePersistError; cause is its Err, or the
+// text of it.
+func statePersistText(op string, epoch uint64, cause any) string {
+	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", op, epoch, cause)
 }
 
 // Unwrap returns the underlying error.
@@ -442,10 +461,9 @@ func (e *SupersededError) Unwrap() error { return ErrBarrierSuperseded }
 // key for a different primitive, and every read fails with the deliberately
 // generic ErrDecryptionFailed — indistinguishable from tampering.
 //
-// The message names both algorithms so the operator can pin the right one
-// explicitly via BarrierConfig.Algorithm rather than guessing (the usual cause
-// is a restore onto a host whose CPU makes SelectOptimalAlgorithm choose
-// differently; see its documentation).
+// The message names both algorithms so the operator can set
+// BarrierConfig.Algorithm to the right one rather than guess. A barrier with no
+// configured algorithm follows the sealed root key and never returns it.
 type AlgorithmMismatchError struct {
 	// Sealed is the algorithm recorded in the persisted sealed root key.
 	Sealed SymmetricAlgorithm
