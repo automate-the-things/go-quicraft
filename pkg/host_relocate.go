@@ -205,8 +205,8 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // same content as the original (ErrRelocateStale if not; ErrInvalidOperation
 // if the original is gone), waits for an epoch purge in progress, flushes
 // the copy, every new directory above it and, where the new path passes
-// symbolic links, the directories that hold the links and those above their
-// targets, and then writes one durable log record that changes the recorded
+// symbolic links, the directories down to the first link, those that hold the
+// links and those above their targets, and then writes one durable log record that changes the recorded
 // DataDir and snapshot path together. A directory that cannot be flushed
 // refuses the call. A crash leaves either the old or the new directory
 // recorded, never both.
@@ -219,8 +219,8 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
-// snapshot tree under two roots, and a new tree that links to an old root,
-// into it or through it. Directories are compared by name and on disk, so a
+// snapshot tree under two roots, a new tree that links to an old root, into it
+// or through it, and a new path of more than 40 symbolic links. Directories are compared by name and on disk, so a
 // symbolic link does not hide one; a second name of the old root itself is
 // accepted, and then there is no old directory to remove.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
