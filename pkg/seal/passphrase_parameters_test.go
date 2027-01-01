@@ -443,6 +443,16 @@ func TestPassphrase_CostsOutsideTheBoundsRunNoDerivation(t *testing.T) {
 		}
 	})
 
+	t.Run("a key length below the floor", func(t *testing.T) {
+		kdfContractFloorsOn(t)
+		calls := countDerivations(t)
+		_, err := passphraseSealer(t, KDFPbkdf2SHA256, KDFParams{Iterations: 100_000, KeyLen: 8}).
+			SealRootKey(context.Background(), goldenRootKey, creds)
+		if !errors.Is(err, ErrKDFWeakParams) || *calls != 0 {
+			t.Fatalf("SealRootKey = %v after %d derivations, want ErrKDFWeakParams after none", err, *calls)
+		}
+	})
+
 	t.Run("a cost of zero without floors", func(t *testing.T) {
 		calls := countDerivations(t)
 		_, err := passphraseSealer(t, KDFPbkdf2SHA256, KDFParams{KeyLen: 32}).
