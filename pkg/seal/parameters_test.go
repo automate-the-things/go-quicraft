@@ -999,6 +999,28 @@ func TestParameters_StampOfTheEarlierForm(t *testing.T) {
 	}
 }
 
+// TestParameters_StampOfTheEarlierFormAsksTheKeptCiphers checks that the earlier
+// form is refused when one of its epochs has a kept cipher of another AEAD, also
+// after a live reload whose record covers that epoch without naming it, and when
+// the barrier has nothing for one of them.
+func TestParameters_StampOfTheEarlierFormAsksTheKeptCiphers(t *testing.T) {
+	b, s, every, _ := reloadedWithoutEpoch(t, 2)
+	blob := cloneSealedRootKey(every)
+	blob.HKDFVersion, blob.Parameters = HKDFV2, nil
+	checkStampRefused(t, b, "a kept cipher of another aead", blob)
+
+	// The kept cipher of an epoch the record does not name decides for it alone.
+	blob.Epoch, blob.KnownEpochs, blob.Algorithm = 2, []uint64{2}, AlgAES256GCM
+	if err := b.StampSealedStateMAC(context.Background(), blob); err != nil {
+		t.Errorf("StampSealedStateMAC for the epoch of the kept cipher: %v", err)
+	}
+
+	without := b.SealedRootKeyData()
+	blob = cloneSealedRootKey(every)
+	blob.HKDFVersion, blob.Parameters = HKDFV2, nil
+	checkStampRefused(t, unsealedWith(t, s, without), "an epoch the barrier does not have", blob)
+}
+
 // TestParameters_StampWithRootKeyNeedsTheRecord checks the stamp that has no
 // barrier to ask for a missing record.
 func TestParameters_StampWithRootKeyNeedsTheRecord(t *testing.T) {
