@@ -1547,17 +1547,22 @@ the old tree. Remove the old directory only once every replica whose
 records name it has been relocated, started from its new place and caught
 up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
 and each of their relocations needs its original. The log of a relocated
-replica stays in the host's `WALDir`. If the `WALDir`, the host's present
-`NodeHostDir` or a present `DataDir` of any shard is the old directory or lies
-inside it, never remove the old directory itself: the host still uses it. Then
-remove only the relocated replica's own snapshot directory. It is
+replica stays in the host's `WALDir`. Before you remove a directory, check it
+against every live path of the host: the `WALDir`, each `shard-<n>` directory in
+it and each file in these, the present `NodeHostDir`, the present `DataDir` of
+every shard, and the snapshot directory of every replica at its present place.
+Follow every symbolic link, in the live path and in the name of the directory to
+remove. The directory is in use if a live path is this directory, lies inside it
+or passes through it on the way, for example when `shard-<n>` in the `WALDir` is
+a link into it. Never remove a directory that is in use, and keep it if you
+cannot follow a link. If the old directory is in use, remove only the relocated
+replica's own snapshot directory. It is
 `shard-<shardID>/shard-<shardID>/replica-<replicaID>` in an old `DataDir`, and
 `snapshots/shard-<shardID>/shard-<shardID>/replica-<replicaID>` in an old
-`NodeHostDir`. Keep that one too if the `WALDir`, the present `NodeHostDir` or a
-present `DataDir` is this directory or lies inside it. Never remove a
-`shard-<n>` directory instead: a `shard-<n>` directory in the `WALDir` is a
-partition of the log and holds entries of many shards. It can have the same path
-as a snapshot directory `shard-<shardID>`, for example when the `WALDir` is the
+`NodeHostDir`. Make the same check for this directory, and keep it too if it is
+in use. Never remove a `shard-<n>` directory instead: a `shard-<n>` directory in
+the `WALDir` is a partition of the log and holds entries of many shards. It can
+have the same path as a snapshot directory `shard-<shardID>`, for example when the `WALDir` is the
 old `DataDir` or the `snapshots` directory of the old `NodeHostDir`.
 A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
