@@ -2958,7 +2958,12 @@ func newTestTransfer(shardID, size, chunkSize uint64) *testTransfer {
 // frame returns the frame of chunk i.
 func (x *testTransfer) frame(t *testing.T, i uint64) sentChunk {
 	t.Helper()
-	data := make([]byte, min(x.chunkSize, x.size-i*x.chunkSize))
+	return x.frameOf(t, i, make([]byte, min(x.chunkSize, x.size-i*x.chunkSize)))
+}
+
+// frameOf returns the frame of chunk i with data in it.
+func (x *testTransfer) frameOf(t *testing.T, i uint64, data []byte) sentChunk {
+	t.Helper()
 	chunk := proto.SnapshotChunk{
 		BinVer: proto.WireVersion, ShardID: x.header.ShardID, ReplicaID: x.header.ReplicaID, From: x.header.From,
 		Index: x.header.Index, Term: x.header.Term, ChunkID: i, ChunkCount: x.header.ChunkCount,
@@ -3060,6 +3065,36 @@ func TestSnapshotReceive_BelowTheLeastProgressEnds(t *testing.T) {
 			t.Fatalf("the least progress is %d B/s, want 4096", stalled.MinBytesPerSec)
 		}
 		if took := x.ended.Sub(start); took <= snapshotProgressGracePeriod || took > 2*snapshotProgressGracePeriod {
+			t.Fatalf("the transfer ended after %v, want the second minute", took)
+		}
+	})
+}
+
+// TestSnapshotReceive_FastStartThenStandstillEnds sends most of a snapshot in
+// the first moment and then one byte every 20 seconds. What came early does not
+// count for the minutes after it.
+func TestSnapshotReceive_FastStartThenStandstillEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const fast, gap = 400, 20 * time.Second
+		x := newTestTransfer(1, 500*config.MinSnapshotSendChunkSize, config.MinSnapshotSendChunkSize)
+		start := time.Now()
+		go x.receive(defaultSnapshotReceiver(t))
+		for i := range x.header.ChunkCount {
+			frame := x.frame(t, i)
+			if i >= fast {
+				time.Sleep(gap)
+				frame = x.frameOf(t, i, []byte{1})
+			}
+			if !x.link.send(frame) {
+				break
+			}
+		}
+		<-x.link.gone
+		var stalled *SnapshotProgressStalledError
+		if !errors.As(x.rejected, &stalled) {
+			t.Fatalf("the transfer ended with %v, want a SnapshotProgressStalledError", x.rejected)
+		}
+		if took := x.ended.Sub(start); took > 2*time.Minute {
 			t.Fatalf("the transfer ended after %v, want the second minute", took)
 		}
 	})

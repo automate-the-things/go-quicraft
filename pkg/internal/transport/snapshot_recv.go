@@ -122,8 +122,12 @@ const (
 	// sender disk reads) without failing a legitimate transfer.
 	snapshotProgressGracePeriod = 60 * time.Second
 
+	// snapshotProgressWindow is the time the throughput floor looks back over:
+	// what a transfer moved earlier does not make up for a standstill now.
+	snapshotProgressWindow = 60 * time.Second
+
 	// minSnapshotReceiveBytesPerSec is the average throughput a transfer must
-	// sustain past the grace period: half of what a transfer gets when it shares
+	// sustain over each snapshotProgressWindow past the grace period: half of what a transfer gets when it shares
 	// config.MinMaxSnapshotReceiveRate, the least rate a host sends at, with
 	// seven others. It evicts a peer trickling bytes to occupy a concurrency
 	// slot.
@@ -135,6 +139,38 @@ const (
 	// the declared ChunkCount to hold its slot.
 	maxConsecutiveZeroLengthFrames = 8
 )
+
+// recentBytes counts the bytes a transfer received in the last
+// snapshotProgressWindow, by the whole second. The second that is running and
+// the one the window begins in both count in full, so the sum is never less
+// than what the window holds. The size does not depend on how many chunks come.
+// Time is given as how long the transfer has run.
+type recentBytes struct {
+	perSecond [snapshotProgressWindow/time.Second + 1]int64
+	// second is the latest second seen, sum the total of perSecond.
+	second int64
+	sum    int64
+}
+
+// add counts n bytes received at elapsed.
+func (r *recentBytes) add(elapsed time.Duration, n int64) {
+	r.total(elapsed)
+	r.perSecond[r.second%int64(len(r.perSecond))] += n
+	r.sum += n
+}
+
+// total returns the bytes of the window that ends at elapsed.
+func (r *recentBytes) total(elapsed time.Duration) int64 {
+	now := int64(elapsed / time.Second)
+	// Further back than one round every second is cleared already.
+	for s := max(r.second, now-int64(len(r.perSecond))) + 1; s <= now; s++ {
+		slot := &r.perSecond[s%int64(len(r.perSecond))]
+		r.sum -= *slot
+		*slot = 0
+	}
+	r.second = max(r.second, now)
+	return r.sum
+}
 
 // chunkReader abstracts the stream operations needed for receiving snapshot
 // chunks: setting a read deadline and reading bytes. This enables testing
@@ -677,12 +713,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// nfStream is the stream identity an integration build's sender stamps
 	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
 	var nfStream uint64
-	// totalBytes counts WIRE bytes: it drives the throughput floor and the
-	// bytes-received metric. charged counts what was reserved against the
-	// memory budget, which is the wire bytes PLUS the retained struct header
-	// of every accumulated chunk. Keeping them separate stops the accounting
-	// correction from inflating the reported transfer size.
+	// totalBytes counts WIRE bytes for the bytes-received metric, and recent
+	// those of the last minute for the throughput floor. charged counts what
+	// was reserved against the memory budget, which is the wire bytes PLUS the
+	// retained struct header of every accumulated chunk. Keeping them separate
+	// stops the accounting correction from inflating the reported transfer
+	// size.
 	var totalBytes, charged int64
+	var recent recentBytes
 
 	// Restore all reserved memory on every exit.
 	defer func() {
@@ -728,12 +766,13 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				})
 			return
 		}
+		window := min(elapsed, snapshotProgressWindow)
 		if sr.minBytesPerSec > 0 && elapsed > sr.progressGracePeriod &&
-			totalBytes < int64(elapsed/time.Second)*sr.minBytesPerSec {
+			recent.total(elapsed) < int64(window/time.Second)*sr.minBytesPerSec {
 			sr.rejectSnapshot(hdr, snapshotRejectLiveness, "transfer below minimum throughput", totalBytes,
 				&SnapshotProgressStalledError{
-					Elapsed:        elapsed,
-					ReceivedBytes:  totalBytes,
+					Elapsed:        window,
+					ReceivedBytes:  recent.total(elapsed),
 					MinBytesPerSec: sr.minBytesPerSec,
 				})
 			return
@@ -847,6 +886,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 
 		chunks = append(chunks, chunk)
 		totalBytes += int64(length)
+		recent.add(time.Since(recvStart), int64(length))
 		charged += chunkCharge
 
 		// Guard against unbounded memory growth from a single snapshot
