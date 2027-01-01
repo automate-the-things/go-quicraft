@@ -3027,16 +3027,19 @@ type SnapshotChunkProducer func(emit func(proto.SnapshotChunk) error) error
 //
 // It is SendSnapshotStreamingOf for chunks with no path and no membership.
 func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce SnapshotChunkProducer) error {
-	return t.SendSnapshotStreamingOf(meta, &proto.SnapshotChunk{}, produce)
+	repeated := &proto.SnapshotChunk{}
+	return t.SendSnapshotStreamingOf(meta, repeated, t.SnapshotSendChunkSize(repeated, 0), produce)
 }
 
 // SendSnapshotStreamingOf is SendSnapshotStreaming for a snapshot whose chunks
-// all repeat what repeated, a chunk without data, holds. With
-// Config.MaxSnapshotSendRate set, no chunk may carry more data than
-// SnapshotSendChunkSize gives for the same repeated chunk, and a snapshot whose
-// frames the rate cannot pass in time is not sent: the call returns a
-// SnapshotSendRateTooLowError before it opens a stream.
-func (t *QUICTransport) SendSnapshotStreamingOf(meta SnapshotHeader, repeated *proto.SnapshotChunk, produce SnapshotChunkProducer) error {
+// all repeat what repeated, a chunk without data, holds, and carry at most
+// chunkSize bytes of data, which SnapshotSendChunkSize gives. With
+// Config.MaxSnapshotSendRate set, a chunk with more ends the transfer, and a
+// snapshot whose frames the rate cannot pass in time is not sent: the call
+// returns a SnapshotSendRateTooLowError before it opens a stream.
+func (t *QUICTransport) SendSnapshotStreamingOf(
+	meta SnapshotHeader, repeated *proto.SnapshotChunk, chunkSize int, produce SnapshotChunkProducer,
+) error {
 	// Atomically register this send operation. TryAdd returns false if
 	// Stop() has already initiated shutdown, eliminating the TOCTOU race
 	// between the old stopped.Load() check and WaitGroup.Add(1).
@@ -3046,7 +3049,7 @@ func (t *QUICTransport) SendSnapshotStreamingOf(meta SnapshotHeader, repeated *p
 	defer t.snapshotTracker.Done()
 
 	// Wait for a turn when a send rate is set; see SendSnapshot.
-	largest := snapshotRepeatedBytes(repeated) + int64(t.SnapshotSendChunkSize(repeated))
+	largest := snapshotRepeatedBytes(repeated) + int64(chunkSize)
 	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID, largest)
 	if err != nil {
 		return err

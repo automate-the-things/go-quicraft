@@ -1303,8 +1303,9 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	// runs over the bytes being streamed. For a decrypted one it was already
 	// made, and repeating it before the last chunk costs a comparison.
 	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
-	meta, producer := outboundSnapshot(source, msg, uint64(s.transport.SnapshotSendChunkSize(&repeated)), src.Verify)
-	if err := s.transport.SendSnapshotStreamingOf(meta, &repeated, producer); err != nil {
+	chunkSize := s.transport.SnapshotSendChunkSize(&repeated, msg.Snapshot.FileSize)
+	meta, producer := outboundSnapshot(source, msg, uint64(chunkSize), src.Verify)
+	if err := s.transport.SendSnapshotStreamingOf(meta, &repeated, chunkSize, producer); err != nil {
 		s.logger.Warn("snapshot send failed",
 			"shard", msg.ShardID,
 			"to", msg.To,
