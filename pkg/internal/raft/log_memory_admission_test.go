@@ -492,8 +492,8 @@ func TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting(t *testing.T) {
 }
 
 // TestQuiesce_OneByteLimitReportsEnd pins that a quiesced follower with a
-// limit so small that its release level is zero bytes stops reporting once it
-// holds nothing: the limiter admits at once then, so nothing is owed.
+// limit so small that only an empty log is below its release level stops
+// reporting once it holds nothing.
 func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 	f := newTestRaftRateLimited(2, 1)
 	f.becomeFollower(1, 1)
