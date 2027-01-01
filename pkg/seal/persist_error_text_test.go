@@ -510,22 +510,34 @@ func TestDisabledLevelCallsNoMethodOfTheError(t *testing.T) {
 
 // firstAskedHandler admits a record of level only at the first question for that
 // level, and keeps the records of the level it is given. Other levels are off.
+// Before it admits the record it makes another handler the process's one, which
+// counts the records of level that reach it in elsewhere.
 type firstAskedHandler struct {
 	level slog.Level
 
-	mu      sync.Mutex
-	asked   int
-	records []slog.Record
+	mu        sync.Mutex
+	asked     int
+	records   []slog.Record
+	elsewhere int
 }
 
 func (h *firstAskedHandler) Enabled(_ context.Context, level slog.Level) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if level != h.level {
 		return false
 	}
+	h.mu.Lock()
 	h.asked++
-	return h.asked == 1
+	first := h.asked == 1
+	h.mu.Unlock()
+	if first {
+		// callWithHandler sets the handler of before the call again.
+		slog.SetDefault(slog.New(levelHandler{Handler: slog.DiscardHandler, level: h.level, onRecord: func(slog.Record) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.elsewhere++
+		}}))
+	}
+	return first
 }
 
 func (h *firstAskedHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
@@ -538,15 +550,18 @@ func (h *firstAskedHandler) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
-// wantOne checks that h was asked once and got one record, that the record has
-// the level of h and message, and that source, a function of this package, is
-// its source position.
+// wantOne checks that h was asked once and got one record, that the handler
+// installed meanwhile got none, that the record has the level of h and message,
+// and that source, a function of this package, is its source position.
 func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
 	t.Helper()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.asked != 1 || len(h.records) != 1 {
 		t.Fatalf("the handler was asked %d time(s) and got %d record(s), want 1 and 1", h.asked, len(h.records))
+	}
+	if h.elsewhere != 0 {
+		t.Errorf("the handler installed after the question got %d record(s), want none", h.elsewhere)
 	}
 	r := h.records[0]
 	if r.Level != h.level || !strings.Contains(r.Message, message) || r.Time.IsZero() {
@@ -559,8 +574,9 @@ func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
 }
 
 // TestHandlerIsAskedOncePerRecord pins that a record that holds an error value
-// reaches a handler that admits only the first question for its level, and that
-// its source position is the function that logs.
+// reaches a handler that admits only the first question for its level, also when
+// another handler is installed meanwhile, and that its source position is the
+// function that logs.
 func TestHandlerIsAskedOncePerRecord(t *testing.T) {
 	wants := map[string]struct {
 		level  slog.Level
@@ -613,12 +629,15 @@ func (r refusingBufferWith) Destroy() error {
 // TestRootKeyReleaseWarningTakesTheTurn pins that a RootKey and a
 // PurgeEpochsBefore whose opened root key was refused its release with the same
 // error do not run the LogValue method of that error at once, whichever of them
-// logs first, and that RootKey does not wait for the log handler. Under -race
-// the write in heldValue.LogValue reports two calls that overlap.
+// logs first, and that RootKey does not wait for the log handler. When late is
+// set the first call is held until the second record is at the log handler, which
+// gets the type of the error only. Under -race the write in heldValue.LogValue
+// reports two calls that overlap.
 func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 	ctx := context.Background()
-	for _, rootKeyFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("root key first=%t", rootKeyFirst), func(t *testing.T) {
+	const message = "quicraft/seal: locked memory release was refused or ran without a wipe"
+	for _, c := range []struct{ rootKeyFirst, late bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		t.Run(fmt.Sprintf("root key first=%t/late=%t", c.rootKeyFirst, c.late), func(t *testing.T) {
 			s := testStrategy(t)
 			t.Cleanup(func() { _ = s.Close() })
 			b, _, _ := (&reloadStore{}).twoClaims(t, s)
@@ -636,7 +655,8 @@ func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 			}
 
 			var logs bytes.Buffer
-			out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+			h := announcingHandler{Handler: slog.NewTextHandler(&logs, nil), message: message, reached: make(chan slog.Value, 2)}
+			out := callWithHandler(t, h, func() (uint64, error) {
 				// A failed step must not leave the log handler held.
 				defer release()
 				wait := func(ch <-chan struct{}, what string) error {
@@ -671,7 +691,7 @@ func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 				}
 
 				steps := []func() error{rootKey, entered, purge}
-				if !rootKeyFirst {
+				if !c.rootKeyFirst {
 					steps = []func() error{purge, entered, rootKey}
 				}
 				for _, step := range steps {
@@ -679,10 +699,24 @@ func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 						return 0, err
 					}
 				}
-				select {
-				case <-value.entered:
-					return 0, errors.New("two records asked for the logged form at once")
-				case <-time.After(50 * time.Millisecond):
+				<-h.reached // the first record, whose logged form was asked for
+				if c.late {
+					select {
+					case <-value.entered:
+						return 0, errors.New("two records asked for the logged form at once")
+					case got := <-h.reached:
+						if got.Kind() != slog.KindString || got.String() != "*seal.heldValue" {
+							return 0, fmt.Errorf("the second record holds %v while the first is written, want the type of the error", got.Kind())
+						}
+					case <-time.After(5 * time.Second):
+						return 0, errors.New("the second record did not reach the log handler")
+					}
+				} else {
+					select {
+					case <-value.entered:
+						return 0, errors.New("two records asked for the logged form at once")
+					case <-time.After(50 * time.Millisecond):
+					}
 				}
 				release()
 				select {
@@ -695,12 +729,19 @@ func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
 			if out != (rotateOutcome{}) {
 				t.Fatalf("the calls ended with %+v, want a plain return", out)
 			}
-			want := `msg="quicraft/seal: locked memory release was refused or ran without a wipe" enclave="root key" error="the text for logs"`
-			if got := strings.Count(logs.String(), want); got != 2 {
-				t.Errorf("%d record(s) hold the logged form, want 2; logs:\n%s", got, logs.String())
+			forms, types := 2, 0
+			if c.late {
+				forms, types = 1, 1
 			}
-			if value.calls != 2 {
-				t.Errorf("LogValue ran %d time(s), want 2", value.calls)
+			record := fmt.Sprintf(`msg=%q enclave="root key" error=`, message)
+			if got := strings.Count(logs.String(), record+`"the text for logs"`); got != forms {
+				t.Errorf("%d record(s) hold the logged form, want %d; logs:\n%s", got, forms, logs.String())
+			}
+			if got := strings.Count(logs.String(), record+"*seal.heldValue\n"); got != types {
+				t.Errorf("%d record(s) hold the type of the error, want %d; logs:\n%s", got, types, logs.String())
+			}
+			if value.calls != forms {
+				t.Errorf("LogValue ran %d time(s), want %d", value.calls, forms)
 			}
 		})
 	}
@@ -739,6 +780,26 @@ func (e *heldValue) LogValue() slog.Value {
 	<-e.release
 	e.calls++
 	return slog.StringValue("the text for logs")
+}
+
+// announcingHandler sends the error attribute of each record with message on
+// reached before it passes the record on.
+type announcingHandler struct {
+	slog.Handler
+	message string
+	reached chan slog.Value
+}
+
+func (h announcingHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.message {
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "error" {
+				h.reached <- a.Value
+			}
+			return true
+		})
+	}
+	return h.Handler.Handle(ctx, r)
 }
 
 // TestFailedUnsealsLogOneErrorAtATime pins that two failed Unseal calls whose

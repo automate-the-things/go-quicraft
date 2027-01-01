@@ -728,9 +728,10 @@ Procedure:
    `pkg/host_rejoin_example_test.go`, which
    `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
    and start. `TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted` runs
-   it with an add that returns `ErrTimeout` and commits afterwards: the joiner
-   starts, the add's error is returned, and a proposal that needs both members
-   commits:
+   it with an add whose request expires before it is delivered: the call returns
+   `ErrTimeout`, and the add commits eventually, before or after that return. The
+   joiner starts, the add's error is returned, and a proposal that needs both
+   members commits:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
