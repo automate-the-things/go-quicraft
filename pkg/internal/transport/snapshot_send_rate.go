@@ -58,6 +58,15 @@ func snapshotFrameBytes(chunk *proto.SnapshotChunk) int64 {
 	return int64(chunk.Size()) + FrameHeaderSize
 }
 
+// largestSnapshotFrame is the length on the wire of the largest frame of chunks.
+func largestSnapshotFrame(chunks []proto.SnapshotChunk) int64 {
+	var largest int64
+	for i := range chunks {
+		largest = max(largest, snapshotFrameBytes(&chunks[i]))
+	}
+	return largest
+}
+
 // snapshotRepeatedBytes is how much of the frame that holds chunk is not data.
 func snapshotRepeatedBytes(chunk *proto.SnapshotChunk) int64 {
 	return snapshotFrameBytes(chunk) - int64(len(chunk.Data))

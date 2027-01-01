@@ -2750,10 +2750,7 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// With a send rate set, only so many transfers run at once. The wait for
 	// a turn comes before the stream is opened and before the address is
 	// resolved, so neither is stale when the transfer begins.
-	var largest int64
-	for i := range chunks {
-		largest = max(largest, snapshotFrameBytes(&chunks[i]))
-	}
+	largest := largestSnapshotFrame(chunks)
 	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID, largest)
 	if err != nil {
 		return err
