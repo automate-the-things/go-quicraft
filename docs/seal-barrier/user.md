@@ -29,30 +29,33 @@ You also need:
   systemd set `LimitMEMLOCK=` in the unit's `[Service]` section; with Docker pass
   `--ulimit memlock=BYTES:BYTES`. Restart the process afterwards: a running
   process keeps its old limit.
-- A decision about the algorithm. Read the next section before writing any
-  code; it is the mistake that is expensive to undo.
 
-## Pin the algorithm
+## Choose the algorithm
 
-`DefaultBarrierConfig` picks the algorithm from the local CPU: AES-256-GCM with
-AES-NI (or in FIPS mode), ChaCha20-Poly1305 without it. That default is only appropriate for data
-that never outlives the host that wrote it.
+`DefaultBarrierConfig` leaves `Algorithm` unset. A new barrier then uses
+AES-256-GCM on every machine, and `Initialize` records it in
+`SealedRootKey.Algorithm`. A barrier that loads a sealed root key uses the
+recorded algorithm, so a data directory stays readable on another host.
 
-`Decrypt` selects the cipher by epoch, not from the ciphertext header, and
-under HKDFV2 the algorithm is baked into key derivation. So a data directory
-restored onto a machine that picks another algorithm cannot be read there:
-`SetSealedRootKey` refuses the blob with `*AlgorithmMismatchError`, and a blob
-that records no algorithm loads and then fails every read with
-`ErrDecryptionFailed`.
+To encrypt new data with another algorithm, set it before `Initialize`:
 
 ```go
 cfg := seal.DefaultBarrierConfig(deploymentID)
-cfg.Algorithm = seal.AlgAES256GCM   // pin it
+cfg.Algorithm = seal.AlgChaCha20Poly1305
 ```
 
-`Initialize` records the choice in `SealedRootKey.Algorithm`, and
-`SetSealedRootKey` refuses a mismatch with an error naming both algorithms, so
-if you do hit this, the failure tells you which one would work.
+`seal.SymmetricAlgorithmByName("ChaCha20-Poly1305")` finds the same value from a
+name in a settings file.
+
+The algorithm is part of the key derivation, so it cannot change for existing
+data: `SetSealedRootKey` refuses a set `Algorithm` that differs from the recorded
+one with `*AlgorithmMismatchError`, which names both. A sealed root key that
+records no algorithm loads only with `Algorithm` set to the one its data was
+written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
+marker of the strategy `none` holds no key and loads either way.
+
+`barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
+is what you set, and stays unset when you set nothing.
 
 ## Minimal correct setup
 
@@ -120,7 +123,6 @@ func main() {
 	ctx := context.Background()
 
 	cfg := seal.DefaultBarrierConfig(deploymentID)
-	cfg.Algorithm = seal.AlgAES256GCM
 	cfg.StatePersister = persistSealedState
 	cfg.RequireContextAAD = true
 	// cfg.MinEpoch = protectedCurrentEpoch // see "Set MinEpoch" below
@@ -414,7 +416,7 @@ barrier until the next rotation reports a higher epoch. The hook's contract is
 in [engineering.md](engineering.md#5-persistence).
 
 A barrier that is unsealed takes no blob its loaded root key does not verify,
-nor one that changes the epoch, salt or HKDF version: `SetSealedRootKey` returns
+nor one that changes the epoch, salt, HKDF version or algorithm: `SetSealedRootKey` returns
 `ErrLiveReloadKeyChange` and changes nothing. To load another blob, quiesce the
 shards the barrier serves, `Seal` it, then
 `SetSealedRootKey` and `Unseal`, and resume the shards
@@ -647,7 +649,7 @@ GOFIPS140=latest go build -tags fips ./...
 
 Set `cfg.RequireFIPS = true` as well. Without it, "FIPS was not requested" and
 "FIPS was requested but this binary has no module" are indistinguishable, and
-the second fails open onto Argon2id and possibly ChaCha20-Poly1305.
+the second fails open onto Argon2id and accepts ChaCha20-Poly1305.
 `RequireFIPS` turns that silent downgrade into a refusal at `NewBarrier`.
 
 Know the boundary: **`-tags fips` makes go-quicraft FIPS at rest and on the
@@ -769,7 +771,7 @@ above.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that
-changes the epoch, salt or HKDF version. Nothing changed. `Seal` the barrier,
+changes the epoch, salt, HKDF version or algorithm. Nothing changed. `Seal` the barrier,
 load the blob, then `Unseal`. If the blob is not genuine, that `Unseal` fails
 and the barrier stays sealed, so check where the blob came from first.
 

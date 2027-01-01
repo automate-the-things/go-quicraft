@@ -265,11 +265,12 @@ trailer is refused; export it again with a current build.
 ### Sealed root key
 
 `seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion` and
-`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. On a host
-whose CPU would auto-select a different one, `SetSealedRootKey` refuses the blob
-with `*AlgorithmMismatchError`; set `BarrierConfig.Algorithm` to the recorded
-value. A zero `Algorithm` means the field was not written, and the blob loads
-under the barrier's configured algorithm. `SetSealedRootKey` rejects a blob whose
+`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. A barrier
+with no configured algorithm uses the recorded one; `SetSealedRootKey` refuses
+the blob with `*AlgorithmMismatchError` when a different one is configured. A zero
+`Algorithm` means the field was not written: the blob loads under the barrier's
+configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
+configured, except the marker of the strategy `none`. `SetSealedRootKey` rejects a blob whose
 `HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
 1 is retired and 0 is refused). The built-in software strategy neither sets nor
 reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`
