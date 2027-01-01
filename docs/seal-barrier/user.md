@@ -54,6 +54,20 @@ records no algorithm loads only with `Algorithm` set to the one its data was
 written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
 marker of the strategy `none` holds no key and loads either way.
 
+The key derivation and the MAC over the sealed root key have a setting too. Leave
+them unset unless a policy asks for SHA-384 or SHA-512:
+
+```go
+cfg.KDF = "HKDF-SHA-512" // or "HKDF-SHA-384", "HKDF-SHA-256"
+cfg.MAC = "HMAC-SHA-512" // or "HMAC-SHA-384", "HMAC-SHA-256"
+```
+
+Unlike `Algorithm`, both can change on existing data. `KDF` holds from the next
+epoch on, `MAC` from the next time the barrier writes its sealed root key, which
+with a `StatePersister` is the next unseal. Older epochs keep their derivation and
+stay readable. A barrier with both unset keeps using what the sealed root key
+names. Another name is refused by `NewBarrier` with `*UnsupportedParameterError`.
+
 The sealed root key also names the algorithms of every epoch and of the MAC over
 it, in `SealedRootKey.Parameters`. The barrier writes that record itself, and a
 name the build does not have is refused with `*UnsupportedParameterError` before
