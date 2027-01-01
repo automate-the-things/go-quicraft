@@ -333,7 +333,9 @@ With a rate set:
 - **The snapshot goes out in frames of what the rate passes in one second**, at
   least 64 KiB and at most 2 MiB. Each frame repeats the file path and the
   membership of the shard, and a frame is at least twice as long as these, so at
-  least half of what is sent is your data.
+  least half of what is sent is your data. A receiver takes about a million
+  chunks, so a very large snapshot, at the least rate one above 32 GiB, goes out
+  in longer frames.
 - **The transfers that run share the rate evenly**, and at most eight run at once.
   Each frame gets through in 15 seconds, so with a membership large enough to
   need larger frames fewer run at once, down to one. A further transfer waits,
@@ -341,7 +343,7 @@ With a rate set:
 - **A snapshot the rate is too low for is not sent.** Even with no other transfer,
   one of its frames would take longer than 15 seconds. At the least rate that
   is a frame of more than 960 KiB, for a path and membership of more than
-  480 KiB. The log then has a `SnapshotSendRateTooLowError` that names
+  480 KiB, or for a snapshot above 960 GiB. The log then has a `SnapshotSendRateTooLowError` that names
   the rate to set, and the dropped-messages metric counts it with the reason
   `snapshot_send_rate`. Nothing is lost: the follower gets its snapshot once the
   rate is high enough.
@@ -374,12 +376,16 @@ the default. The refusal is logged naming `MaxSnapshotReceiveMemory` and counted
 in the rejected-transfers metric with the reason `memory_budget`. The size of the
 chunks does not matter for this.
 
-On top of the setting a host uses an allowance for what it notes about each
-chunk, one sixty-fourth of the setting, and a buffer of up to 512 KiB for each
-transfer it receives at once. The memory to have ready for received snapshots is
-the sum: at the defaults 1 GiB + 16 MiB + 4 × 512 KiB = 1042 MiB. A membership
-that needs a buffer larger than 512 KiB takes the rest from the setting until the
-transfer ends.
+The setting counts the data, and once the encoded length of the membership and of
+each file's path and record. On top of it a host uses:
+
+- an allowance for what it notes about each chunk, one sixty-fourth of the
+  setting. Once that is full, the notes count against the setting;
+- a reserve of 4.64 MiB for each transfer it may receive at once. It is the same
+  for every transfer, and no other can use it up.
+
+The memory to have ready for received snapshots is the sum: at the defaults
+1 GiB + 16 MiB + 4 × 4.64 MiB, about 1059 MiB.
 
 ## Watch the right things
 
