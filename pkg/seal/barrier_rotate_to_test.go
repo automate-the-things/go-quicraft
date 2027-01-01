@@ -689,6 +689,45 @@ func TestRotateTo_UnrecordedAlgorithmIsRefused(t *testing.T) {
 	readAll(restartBudgetRestore(ctx, t, testBarrierConfig(1), persisted, s))
 }
 
+// Every rotation hands the persister the state the barrier then works by, also
+// the one that gives an HKDFV2 sealed root key the current form and keeps the
+// AEAD.
+func TestRotateTo_PersistsTheOwnState(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	for name, earlier := range map[string]bool{"HKDFV3": false, "HKDFV2": true} {
+		t.Run(name, func(t *testing.T) {
+			b, p, _ := rotateToBarrier(t, AlgAES128GCM, true, nil)
+			if earlier {
+				// Without a persister the unseal leaves the form to the rotation.
+				b = unsealedWith(t, s, earlierForm(t, s, 1, sealed))
+				checkEarlierForm(t, "after Unseal", b.SealedRootKeyData(), AlgAES128GCM)
+				b.config.StatePersister = p.persist
+			} else {
+				checkOwnState(t, b, p, "after the rotation of Unseal")
+			}
+			want := defaultRecord(defaultEpoch(sealed.Epoch, AlgAES128GCM))
+			rotate := func(when string) {
+				t.Helper()
+				if _, err := b.Rotate(ctx); err != nil {
+					t.Fatalf("Rotate: %v", err)
+				}
+				checkOwnState(t, b, p, when)
+				checkRecord(t, when, b.SealedRootKeyData(), want)
+			}
+			rotate("after Rotate")
+			since := mustRotateTo(t, b, AlgAES256GCM)
+			want.Epochs = append(want.Epochs, defaultEpoch(since, AlgAES256GCM))
+			checkOwnState(t, b, p, "after RotateTo")
+			checkRecord(t, "after RotateTo", b.SealedRootKeyData(), want)
+			mustRotateTo(t, b, AlgAES256GCM)
+			checkOwnState(t, b, p, "after RotateTo with the current name")
+			checkRecord(t, "after RotateTo with the current name", b.SealedRootKeyData(), want)
+			rotate("after the last Rotate")
+		})
+	}
+}
+
 // TestRotateTo_HookErrorKeepsTheNewEpoch checks that the error of the verified
 // epoch hook comes with the new epoch, which stands with its AEAD.
 func TestRotateTo_HookErrorKeepsTheNewEpoch(t *testing.T) {
