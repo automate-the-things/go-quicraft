@@ -606,6 +606,18 @@ func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 	}
 }
 
+// TestProbeRecordKeepsTheMembersBesideAPanic pins that a LogValue method that
+// panics is named in place of its own member only.
+func TestProbeRecordKeepsTheMembersBesideAPanic(t *testing.T) {
+	panics := &formError{last: 1, form: func(*formError) slog.Value { panic("no form") }}
+	records := probeRecords(t, &formError{last: 1, form: func(*formError) slog.Value {
+		return slog.GroupValue(slog.Any("bad", panics), slog.Any("cause", &redactedError{}))
+	}})
+	if len(records) != 3 || !strings.Contains(records[0], "[bad=LogValue panicked") || !strings.Contains(records[0], " cause=the text for logs]") {
+		t.Fatalf("%d records, want 3, the first with both members:\n%s", len(records), records[0])
+	}
+}
+
 // TestReplaceAttrRecognisesTheProbeError pins that the log handler gets the
 // error of a failed probe with its type and finds the encryptor's error in it by
 // type, also when that one has a logged form of its own. No method of the
