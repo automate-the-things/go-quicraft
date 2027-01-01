@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -762,6 +763,152 @@ func TestParameters_StampFillsTheBarriersRecord(t *testing.T) {
 			t.Errorf("%s: the refused stamp changed the sealed root key", name)
 		}
 	}
+}
+
+// unsealedWith returns a barrier that holds the key of sealed and stays in the
+// epoch sealed names.
+func unsealedWith(t *testing.T, s SealingStrategy, sealed *SealedRootKey) *Barrier {
+	t.Helper()
+	cfg := DefaultBarrierConfig(1)
+	cfg.InvocationLimit = -1 // an uncounted epoch encrypts without a rotation
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(sealed); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	return b
+}
+
+// reloadedWithoutEpoch returns an unsealed barrier that holds the ciphers of
+// epoch 1 under AES-128-GCM, 2 under AES-256-GCM and 3 under AES-128-GCM, after
+// a live reload that left out the epoch dropped. It also returns the strategy,
+// the sealed root key from before the reload, and a frame of every epoch, whose
+// plaintext is frameText of it.
+func reloadedWithoutEpoch(t *testing.T, dropped uint64) (*Barrier, *SoftwareStrategy, *SealedRootKey, map[uint64][]byte) {
+	t.Helper()
+	sealed, s, first := sealedUnder(t, AlgAES128GCM, frameText(1))
+	frames := map[uint64][]byte{1: first}
+	var b *Barrier
+	for _, next := range []EpochParameters{defaultEpoch(2, AlgAES256GCM), defaultEpoch(3, AlgAES128GCM)} {
+		alg, err := SymmetricAlgorithmByName(next.AEAD)
+		if err != nil {
+			t.Fatalf("SymmetricAlgorithmByName: %v", err)
+		}
+		sealed.Epoch, sealed.Algorithm = next.From, alg
+		sealed.KnownEpochs = append(sealed.KnownEpochs, next.From)
+		sealed.Parameters.Epochs = append(sealed.Parameters.Epochs, next)
+		restamp(t, s, 1, sealed)
+		b = unsealedWith(t, s, sealed)
+		frames[next.From], _ = mustRoundTrip(t, b, frameText(next.From))
+	}
+
+	// The entry of epoch 1 reaches over the gap an epoch 2 leaves, and an entry
+	// from epoch 1 on over the gap an epoch 1 leaves.
+	fewer := cloneSealedRootKey(sealed)
+	fewer.KnownEpochs = slices.DeleteFunc(fewer.KnownEpochs, func(epoch uint64) bool { return epoch == dropped })
+	switch dropped {
+	case 1:
+		fewer.Parameters = defaultRecord(defaultEpoch(1, AlgAES256GCM), defaultEpoch(3, AlgAES128GCM))
+	case 2:
+		fewer.Parameters = defaultRecord(defaultEpoch(1, AlgAES128GCM))
+	}
+	restamp(t, s, 1, fewer)
+	if err := b.SetSealedRootKey(fewer); err != nil {
+		t.Fatalf("SetSealedRootKey without epoch %d: %v", dropped, err)
+	}
+	return b, s, sealed, frames
+}
+
+// frameText is the plaintext of the frame reloadedWithoutEpoch writes in epoch.
+func frameText(epoch uint64) []byte {
+	return fmt.Appendf(nil, "written in epoch %d", epoch)
+}
+
+// checkStampRefused checks that b refuses to stamp sealed and leaves it as it is.
+func checkStampRefused(t *testing.T, b *Barrier, what string, sealed *SealedRootKey) {
+	t.Helper()
+	before := cloneSealedRootKey(sealed)
+	if err := b.StampSealedStateMAC(context.Background(), sealed); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Errorf("%s: StampSealedStateMAC = %v, want ErrInvalidSealedParameters", what, err)
+	}
+	if !reflect.DeepEqual(sealed, before) {
+		t.Errorf("%s: the refused stamp changed the sealed root key", what)
+	}
+}
+
+// TestParameters_StampDescribesTheKeptCiphers checks that a stamp describes an
+// epoch the loaded record no longer names by the cipher the barrier keeps for
+// it, so every frame opens after the stamped blob is loaded elsewhere.
+func TestParameters_StampDescribesTheKeptCiphers(t *testing.T) {
+	for _, dropped := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("without epoch %d", dropped), func(t *testing.T) {
+			b, s, every, frames := reloadedWithoutEpoch(t, dropped)
+
+			blob := cloneSealedRootKey(every)
+			blob.Parameters, blob.StateMAC = nil, nil
+			if err := b.StampSealedStateMAC(context.Background(), blob); err != nil {
+				t.Fatalf("StampSealedStateMAC without a record: %v", err)
+			}
+			checkRecord(t, "after the stamp", blob, every.Parameters)
+			fresh := unsealedWith(t, s, blob)
+			for epoch, frame := range frames {
+				mustDecrypt(t, fresh, frame, frameText(epoch))
+			}
+
+			given := cloneSealedRootKey(every)
+			given.StateMAC = nil
+			if err := b.StampSealedStateMAC(context.Background(), given); err != nil {
+				t.Fatalf("StampSealedStateMAC with the record of the kept ciphers: %v", err)
+			}
+
+			// What the barrier itself holds is stamped as it is.
+			own := b.SealedRootKeyData()
+			own.StateMAC = nil
+			if err := b.StampSealedStateMAC(context.Background(), own); err != nil {
+				t.Fatalf("StampSealedStateMAC of the loaded blob: %v", err)
+			}
+			checkRecord(t, "of the loaded blob", own, b.SealedRootKeyData().Parameters)
+		})
+	}
+}
+
+// TestParameters_StampRefusesAnotherAEADForAKeptCipher checks that the loaded
+// record, whose entries cover the epoch it no longer names, is refused for a
+// blob that names this epoch: the barrier keeps a cipher of another AEAD for it.
+func TestParameters_StampRefusesAnotherAEADForAKeptCipher(t *testing.T) {
+	for _, dropped := range []uint64{1, 2} {
+		b, _, every, _ := reloadedWithoutEpoch(t, dropped)
+		blob := cloneSealedRootKey(every)
+		blob.Parameters = b.SealedRootKeyData().Parameters
+		checkStampRefused(t, b, fmt.Sprintf("epoch %d", dropped), blob)
+	}
+}
+
+// TestParameters_StampGuessesNoEpoch checks that an epoch the barrier neither
+// keeps a cipher for nor finds in the loaded blob is refused, although an entry
+// of the record reaches over it. An epoch above the current one is described as
+// a rotation would describe it.
+func TestParameters_StampGuessesNoEpoch(t *testing.T) {
+	ctx := context.Background()
+	_, s, every, _ := reloadedWithoutEpoch(t, 2)
+	gap := cloneSealedRootKey(every)
+	gap.KnownEpochs, gap.Parameters = []uint64{1, 3}, defaultRecord(defaultEpoch(1, AlgAES128GCM))
+	restamp(t, s, 1, gap)
+	b := unsealedWith(t, s, gap)
+
+	blob := cloneSealedRootKey(gap)
+	blob.KnownEpochs = []uint64{1, 2, 3}
+	checkStampRefused(t, b, "with a record", blob)
+	blob.Parameters = nil
+	checkStampRefused(t, b, "without a record", blob)
+
+	blob.Epoch, blob.KnownEpochs = 5, []uint64{1, 3, 5}
+	if err := b.StampSealedStateMAC(ctx, blob); err != nil {
+		t.Fatalf("StampSealedStateMAC for a later epoch: %v", err)
+	}
+	checkRecord(t, "for a later epoch", blob, gap.Parameters)
 }
 
 // TestParameters_StampRefusesWhatALoadRefuses checks that both stamps judge an
