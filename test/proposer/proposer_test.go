@@ -300,8 +300,8 @@ func TestDriveRead_RetriesNothingElse(t *testing.T) {
 }
 
 // TestReadRefusal is the home of the read predicate's edges: the not-leader
-// rejection in every form, bare or wrapped, and ErrReadIndexNotReady in;
-// everything else — including the errors a reader might mistake for a
+// rejection in every form, bare or wrapped, ErrReadIndexNotReady and
+// ErrTransferInProgress in; everything else — including the errors a reader might mistake for a
 // transient refusal — out.
 func TestReadRefusal(t *testing.T) {
 	for _, tc := range []struct {
@@ -318,6 +318,8 @@ func TestReadRefusal(t *testing.T) {
 		{"wrapped post-delivery", fmt.Errorf("read: %w", postDeliveryNotLeader()), true},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, true},
 		{"wrapped read index not ready", fmt.Errorf("read: %w", quicraft.ErrReadIndexNotReady), true},
+		{"transfer in progress", quicraft.ErrTransferInProgress, true},
+		{"wrapped transfer in progress", fmt.Errorf("read: %w", quicraft.ErrTransferInProgress), true},
 		{"busy", quicraft.ErrBusy, false},
 		// The Host surfaces the raft layer's ErrReadIndexOverloaded as
 		// ErrSystemBusy, so this row is the overloaded read index too.
@@ -334,5 +336,106 @@ func TestReadRefusal(t *testing.T) {
 		if got := readRefusal(tc.err); got != tc.want {
 			t.Errorf("readRefusal(%s) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestProposalRefusal is the home of the edges of the rule of Try: the
+// not-leader rejection and ErrTransferInProgress in, everything else out.
+// ErrReadIndexNotReady is out because no proposal is refused with it.
+func TestProposalRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"not leader", quicraft.ErrNotLeader, true},
+		{"pre-flight", preflightNotLeader(), true},
+		{"post-delivery", postDeliveryNotLeader(), true},
+		{"transfer in progress", quicraft.ErrTransferInProgress, true},
+		{"wrapped transfer in progress", fmt.Errorf("propose: %w", quicraft.ErrTransferInProgress), true},
+		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
+		{"timeout", quicraft.ErrTimeout, false},
+		{"system busy", quicraft.ErrSystemBusy, false},
+		{"rejected", quicraft.ErrRejected, false},
+		{"dropped", quicraft.ErrDropped, false},
+		{"closed", quicraft.ErrClosed, false},
+		{"barrier sealed", quicraft.ErrBarrierSealed, false},
+	} {
+		if got := proposalRefusal(tc.err); got != tc.want {
+			t.Errorf("proposalRefusal(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// transferLoops are the two re-resolving loops, which share the rule for a
+// leadership transfer.
+var transferLoops = []struct {
+	name string
+	run  func(Resolver, uint64, time.Duration, func(*quicraft.Host, time.Duration) (string, error)) (string, error)
+}{
+	{"read", driveRead[string]},
+	{"proposal", driveProposal[string]},
+}
+
+// TestTransferRefusal_ResolvesTheLeaderAgain: an old leader can report itself
+// as leader for a moment after the transfer is complete on the new one, and it
+// refuses with ErrTransferInProgress. The loop must ask for the leader again,
+// and the attempt that succeeds must go to the new leader.
+func TestTransferRefusal_ResolvesTheLeaderAgain(t *testing.T) {
+	for _, loop := range transferLoops {
+		t.Run(loop.name, func(t *testing.T) {
+			oldLeader, newLeader := &quicraft.Host{}, &quicraft.Host{}
+			var resolves int
+			resolve := func(uint64) *quicraft.Host {
+				resolves++
+				if resolves <= 2 {
+					return oldLeader
+				}
+				return newLeader
+			}
+			var asked []*quicraft.Host
+			got, err := loop.run(resolve, 1, time.Second,
+				func(h *quicraft.Host, _ time.Duration) (string, error) {
+					asked = append(asked, h)
+					if h == oldLeader {
+						return "", quicraft.ErrTransferInProgress
+					}
+					return "value", nil
+				})
+			if err != nil {
+				t.Fatalf("the loop returned %v, want success from the new leader", err)
+			}
+			if got != "value" {
+				t.Fatalf("the loop returned %q, want %q", got, "value")
+			}
+			if len(asked) != 3 || asked[2] != newLeader {
+				t.Fatalf("%d attempt(s), want 3 with the last one to the new leader", len(asked))
+			}
+			if resolves != len(asked) {
+				t.Fatalf("resolver asked %d time(s) for %d attempt(s)", resolves, len(asked))
+			}
+		})
+	}
+}
+
+// TestTransferRefusal_EndsAtTheBudget: a leader that refuses for the whole
+// budget is a real fault, and the loop reports the refusal as the cause.
+func TestTransferRefusal_EndsAtTheBudget(t *testing.T) {
+	for _, loop := range transferLoops {
+		t.Run(loop.name, func(t *testing.T) {
+			var attempts int
+			_, err := loop.run(Pinned(host), 1, 2*minAttempt,
+				func(*quicraft.Host, time.Duration) (string, error) {
+					attempts++
+					return "", quicraft.ErrTransferInProgress
+				})
+			if !errors.Is(err, quicraft.ErrTransferInProgress) {
+				t.Fatalf("the loop returned %v, want ErrTransferInProgress", err)
+			}
+			if attempts < 2 {
+				t.Fatalf("attempts = %d, want the refusal retried at least once", attempts)
+			}
+		})
 	}
 }
