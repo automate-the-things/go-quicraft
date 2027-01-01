@@ -124,7 +124,8 @@ def main():
             (work / "prompt.md").write_text("PROMPT\n")
             (work / "job-start").write_text(str(int(__import__("time").time()) - 4500 + left + 470))
             harness = f"""set -euo pipefail
-WORK=$1; JOB_BUDGET=4500; limit={limit}; mark=m4rk
+WORK=$1; JOB_BUDGET=4500; limit={limit}; mark=m4rk; base=b4se; scoped=''; EVENT_SHA=h3ad
+as_codex() {{ :; }}  # v5.26.3: the differences a continuation prompt carries (code-review-v5211-tests.py tests them)
 files=$'{files.replace(chr(10), "\\n")}'
 die() {{ echo "DIE: $*"; exit 7; }}
 codex_pass() {{ echo "$1 $2 $3" >> "$WORK/calls"; cp "$WORK/second.json" "$3"; }}
