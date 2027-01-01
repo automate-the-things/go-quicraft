@@ -23,14 +23,19 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// SnapshotSendChunkSize returns how many data bytes one chunk of a snapshot
-// carries on a host that sends snapshots at bytesPerSec: what the rate passes
-// in one second, between config.MinSnapshotSendChunkSize and
-// config.MaxSnapshotSendChunkSize. With no rate (0) it is the largest.
+// SnapshotSendChunkSize returns how many data bytes each chunk but the last of
+// a snapshot this host sends carries: what Config.MaxSnapshotSendRate passes in
+// one second, between config.MinSnapshotSendChunkSize and
+// config.MaxSnapshotSendChunkSize. With no rate it is the largest.
 //
 // A sender takes the size once for each transfer, because the header declares
 // the number of chunks before the first is sent.
-func SnapshotSendChunkSize(bytesPerSec int64) int {
+func (t *QUICTransport) SnapshotSendChunkSize() int {
+	return snapshotSendChunkSize(t.cfg.MaxSnapshotSendRate)
+}
+
+// snapshotSendChunkSize is SnapshotSendChunkSize for the rate bytesPerSec.
+func snapshotSendChunkSize(bytesPerSec int64) int {
 	if bytesPerSec <= 0 || bytesPerSec >= int64(config.MaxSnapshotSendChunkSize) {
 		return config.MaxSnapshotSendChunkSize
 	}
@@ -90,7 +95,7 @@ func newSnapshotSendBudget(bytesPerSec int64, clock snapshotSendClock) *snapshot
 	}
 	return &snapshotSendBudget{
 		bytesPerSec: bytesPerSec,
-		quantum:     int64(SnapshotSendChunkSize(bytesPerSec)),
+		quantum:     int64(snapshotSendChunkSize(bytesPerSec)),
 		clock:       clock,
 		turns:       make(chan struct{}, config.MaxConcurrentSnapshotSends),
 	}
