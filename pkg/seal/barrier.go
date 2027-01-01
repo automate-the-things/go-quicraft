@@ -3931,7 +3931,8 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // to the current one for which the barrier has neither a record nor a cipher.
 // An HKDFV3 blob whose Strategy is StrategyNone, or whose Algorithm is not the one
 // its record names for the current epoch, is refused as a load refuses it.
-// A refused blob is unchanged.
+// A blob of either version that names an epoch 0 is refused too. A refused blob is
+// unchanged.
 //
 // The barrier must be unsealed, because the root key is the MAC key. A
 // StrategyNone deployment keeps no root key and expects no MAC; calling this
@@ -4001,15 +4002,12 @@ func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
 }
 
 // recordForEpochsLocked returns the record of a blob that names the known
-// epochs, or nil when the barrier has no algorithms for one of them. It leaves
-// out an epoch 0, which no record describes. Caller must hold b.mu.
+// epochs, or nil when the barrier has no algorithms for one of them, as for an
+// epoch 0. Caller must hold b.mu.
 func (b *Barrier) recordForEpochsLocked(known []uint64) *Parameters {
 	p := &Parameters{StateMAC: b.params.stateMAC}
 	var previous uint64
 	for _, epoch := range slices.Sorted(slices.Values(known)) {
-		if epoch == 0 {
-			continue
-		}
 		a, ok := b.epochParametersLocked(epoch)
 		if !ok {
 			return nil
@@ -4045,14 +4043,15 @@ func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
 }
 
 // checkStampedParameters refuses, before a key is used, to stamp a blob whose
-// version and Parameters do not belong together. An HKDFV3 blob is judged as a
-// load judges it, by recordedParameters. SetSealedRootKey judges everything else,
-// an epoch 0 in KnownEpochs included: no record describes that epoch.
+// version and Parameters do not belong together, or that names an epoch 0, which
+// no data has and every load refuses. An HKDFV3 blob is judged as a load judges
+// it, by recordedParameters. SetSealedRootKey judges everything else.
 func checkStampedParameters(s *SealedRootKey) error {
+	if slices.Contains(s.KnownEpochs, 0) {
+		return ErrInvalidSealedParameters
+	}
 	if s.HKDFVersion == HKDFV3 {
-		judged := *s
-		judged.KnownEpochs = slices.DeleteFunc(slices.Clone(s.KnownEpochs), func(epoch uint64) bool { return epoch == 0 })
-		_, err := recordedParameters(&judged)
+		_, err := recordedParameters(s)
 		return err
 	}
 	if s.Parameters != nil {
@@ -4078,8 +4077,9 @@ func checkStampedParameters(s *SealedRootKey) error {
 // cluster.
 //
 // There is no barrier to ask for the algorithms: an HKDFV3 blob without
-// Parameters is refused with ErrInvalidSealedParameters, and so is one whose
-// Parameters a load would refuse.
+// Parameters is refused with ErrInvalidSealedParameters, and so are one whose
+// Parameters a load would refuse and a blob of either version that names an
+// epoch 0.
 //
 // The same ordering rule applies: stamp only once every covered field has its
 // final value. See StampSealedStateMAC for the full list.
