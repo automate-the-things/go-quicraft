@@ -438,6 +438,40 @@ func TestCaughtUpLeader_TermChangeStartsANewAttempt(t *testing.T) {
 	}
 }
 
+// TestCaughtUpLeader_NothingIsAcceptedAfterTheDeadline checks both places
+// where caughtUpLeader compares its deadline with the clock: no attempt starts
+// once the wait is over, and an attempt whose read used up the wait fails,
+// although the replicas agree when it is compared.
+func TestCaughtUpLeader_NothingIsAcceptedAfterTheDeadline(t *testing.T) {
+	infos, reads := 0, 0
+	info := func(i int) (*ShardInfo, error) {
+		infos++
+		return &ShardInfo{IsLeader: i == 0, Term: 3, LastApplied: 10}, nil
+	}
+	t.Run("the wait is over before the first attempt", func(t *testing.T) {
+		infos, reads = 0, 0
+		lead, _, err := caughtUpLeader(-time.Second, info, func(context.Context, int) error {
+			reads++
+			return nil
+		})
+		if err == nil || lead != -1 {
+			t.Errorf("caughtUpLeader = replica %d, error %v; want replica -1 and an error", lead, err)
+		}
+		if infos != 0 || reads != 0 {
+			t.Errorf("an attempt started after the deadline: %d calls of info and %d of read, want none", infos, reads)
+		}
+	})
+	t.Run("the read ends at the deadline", func(t *testing.T) {
+		lead, _, err := caughtUpLeader(time.Second, info, func(ctx context.Context, _ int) error {
+			<-ctx.Done()
+			return nil
+		})
+		if err == nil {
+			t.Fatalf("caughtUpLeader accepted replica %d after the deadline, want an error", lead)
+		}
+	})
+}
+
 // TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice checks that engineView
 // reports the leader and the term the raft peer has, while the host's own view
 // still shows the term before the election. It also checks what that is for: an
