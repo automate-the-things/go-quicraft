@@ -236,16 +236,16 @@ const peerFrameScratch = 1024
 // a length makes this end allocate nothing for it.
 //
 // A frame refused for what it holds is a *peerFramingError, and so is one the
-// peer ended its stream inside (io.ErrUnexpectedEOF). One that did not arrive
-// whole for another reason, the end of the connection for one, is not. Nor is a
-// stream that ended before the first byte of the frame (io.EOF): no frame was
-// begun, and a host without a hook that is stopping ends the stream so.
+// peer ended its stream inside. One that did not arrive whole for another
+// reason, the end of the connection for one, is not. Nor is a stream that ended
+// before the first byte of the frame: no frame was begun, and a host without a
+// hook that is stopping ends the stream so.
 func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
 	// scratch takes the header and then each piece of the payload.
 	var scratch [peerFrameScratch]byte
 	header := scratch[:FrameHeaderSize]
 	if _, err := io.ReadFull(r, header); err != nil {
-		return nil, peerFrameCut("header", err)
+		return nil, peerFrameReadError("header", err, errors.Is(err, io.ErrUnexpectedEOF))
 	}
 	if header[0] != MagicByte0 || header[1] != MagicByte1 {
 		return nil, peerFramingErrorf("read peer proof frame: %w", ErrInvalidMagic)
@@ -270,11 +270,11 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 	for size := int(length); len(payload) < size; {
 		piece := scratch[:min(len(scratch), size-len(payload))]
 		if _, err := io.ReadFull(r, piece); err != nil {
-			if errors.Is(err, io.EOF) {
-				// The stream ended between two pieces, still inside the frame.
+			if len(payload) > 0 && errors.Is(err, io.EOF) {
 				err = io.ErrUnexpectedEOF
 			}
-			return nil, peerFrameCut("payload", err)
+			// The header has arrived, so any end of the stream is inside the frame.
+			return nil, peerFrameReadError("payload", err, errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
 		}
 		if need := len(payload) + len(piece); need > cap(payload) {
 			grown := make([]byte, len(payload), min(max(need, 2*cap(payload)), size))
@@ -293,12 +293,13 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 	return payload[1:], nil
 }
 
-// peerFrameCut returns the error of readPeerFrame for a frame whose part, its
-// header or its payload, did not arrive whole because its read failed with err:
-// a *peerFramingError when the peer ended its stream inside the frame.
-func peerFrameCut(part string, err error) error {
+// peerFrameReadError returns the error of readPeerFrame for a frame whose part,
+// its header or its payload, did not arrive whole because its read failed with
+// err: a *peerFramingError when cut, that is when the peer ended its stream
+// inside the frame.
+func peerFrameReadError(part string, err error, cut bool) error {
 	err = fmt.Errorf("%w: read peer proof frame %s: %w", errPeerProofMissing, part, err)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if cut {
 		return &peerFramingError{err: err}
 	}
 	return err
