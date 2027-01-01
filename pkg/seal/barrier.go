@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"math"
@@ -165,7 +166,7 @@ const (
 // where N is the algorithm's nonce size (12 for GCM/ChaCha20, 24 for XChaCha20).
 //
 // The barrier holds a root key, derives data encryption keys (DEKs) via
-// HKDF-SHA256, and manages key rotation epochs. It enforces AEAD usage limits
+// HKDF (see BarrierConfig.KDF), and manages key rotation epochs. It enforces AEAD usage limits
 // through InvocationCounter (NIST SP 800-38D invocation limits) and NonceTracker
 // (nonce reuse detection). The barrier must be initialized once and unsealed before use.
 //
@@ -641,7 +642,7 @@ func (b *Barrier) Algorithm() SymmetricAlgorithm {
 }
 
 // Initialize generates a 32-byte root key, derives the initial DEK via
-// HKDF-SHA256, seals the root key using the provided strategy, and
+// HKDF (see BarrierConfig.KDF), seals the root key using the provided strategy, and
 // transitions the barrier to the unsealed state.
 //
 // If the strategy provides a BarrierEncryptor (hardware mode), the barrier
@@ -739,7 +740,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// Record the algorithms. They are not recoverable from the data, and a
 	// barrier with no configured algorithm follows this record. StrategyNone
 	// uses none, so its marker keeps the earlier form.
-	params := defaultParameters(b.algorithm, initialEpoch)
+	params := defaultParameters(b.algorithm, initialEpoch).withKDF(b.config.KDF, initialEpoch).withMAC(b.config.MAC)
 	if strategy.ID() == StrategyNone {
 		sealed.HKDFVersion = currentHKDFVersion
 		sealed.Algorithm = b.algorithm
@@ -1500,8 +1501,10 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 	// believe it holds a generation the next loader will hand out again.
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.LoadGeneration = claim
-	// The earlier form takes the current one in the same write as the claim.
-	writeParameters(candidate, b.params)
+	// The earlier form takes the current one in the same write as the claim, and
+	// a configured MAC the place of the recorded one.
+	params := b.params.withMAC(b.config.MAC)
+	writeParameters(candidate, params)
 	// The backoff state in force, a clock re-anchored by this Unseal included.
 	candidate.FailedAttempts, candidate.LastFailedUnixNano = b.backoffStateLocked()
 	if macErr := b.restampStateMACLocked(rootKey, candidate); macErr != nil {
@@ -1520,7 +1523,7 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 		return &StatePersistError{Op: "claim", Epoch: b.epoch, Err: perr, unfinished: true}
 	}
 
-	b.sealed, b.hkdfVersion = candidate, candidate.HKDFVersion
+	b.sealed, b.params, b.hkdfVersion = candidate, params, candidate.HKDFVersion
 	b.loadGeneration = claim
 	b.claimedState = cloneSealedRootKey(candidate)
 	return nil
@@ -2793,13 +2796,16 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// The root key is borrowed twice, each borrow scoped to the one call that
 	// reads it: the derivation here and the state MAC re-stamp in step 2. Neither
 	// borrow spans the sealing in step 1b, which may block on a provider.
+	//
+	// A configured KDF holds from the new epoch on; the epochs before keep theirs.
+	params := b.params.withKDF(b.config.KDF, newEpoch).withMAC(b.config.MAC)
 	var (
 		dek  []byte
 		aead cipher.AEAD
 	)
 	err = rootBuf.WithBytes(func(root []byte) error {
 		var derr error
-		dek, aead, derr = b.deriveEpochCipher(b.params, root, b.salt, newEpoch)
+		dek, aead, derr = b.deriveEpochCipher(params, root, b.salt, newEpoch)
 		return derr
 	})
 	if err != nil {
@@ -2835,8 +2841,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.Epoch = newEpoch
 	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
-	// The last entry of the record holds for the new epoch too.
-	writeParameters(candidate, b.params)
+	writeParameters(candidate, params)
 	// Re-authenticate the metadata: Epoch and KnownEpochs both changed, and a
 	// blob whose MAC still covered the OLD values would be rejected by the next
 	// Unseal (correctly — it would be indistinguishable from an edited one).
@@ -2874,7 +2879,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 
 	// Adopt the state that was just persisted, so SealedRootKeyData() and the
 	// durable blob agree exactly.
-	b.sealed, b.hkdfVersion = candidate, candidate.HKDFVersion
+	b.sealed, b.params, b.hkdfVersion = candidate, params, candidate.HKDFVersion
 
 	// The new DEK has performed zero invocations and this process knows it, so
 	// the counter reset below is a TRUE count again — including for an epoch
@@ -3007,7 +3012,7 @@ func (b *Barrier) purgeEpochsBeforeLocked(ctx context.Context, minEpoch uint64) 
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.KnownEpochs = sortedEpochsWithout(b.knownEpochs, retire)
 	// Nothing in the record names an algorithm only the purged epochs used.
-	params := b.params.forEpochs(candidate.KnownEpochs)
+	params := b.params.forEpochs(candidate.KnownEpochs).withMAC(b.config.MAC)
 	writeParameters(candidate, params)
 	// KnownEpochs is covered by the metadata MAC, so a purge must re-stamp it
 	// for the same reason Rotate does: otherwise the reduced blob fails its own
@@ -3432,28 +3437,39 @@ func sealedStateMAC(rootKey []byte, deploymentID uint64, s *SealedRootKey) ([]by
 	return sealedStateMACAt(version, rootKey, deploymentID, s)
 }
 
+// stateMACKey returns the hash of the state MAC and the key it is used with, for
+// the MAC version given and, from version 3 on, the names in p. The names are
+// looked up in the build's closed lists before the root key is used. The caller
+// wipes the key.
+func stateMACKey(version byte, rootKey []byte, p *SealParameters) (macHash func() hash.Hash, key []byte, err error) {
+	macHash, kdfHash, info := sha256.New, sha256.New, sealedStateMACInfo
+	if version >= sealedStateMACVersion {
+		if p == nil {
+			return nil, nil, ErrInvalidSealedParameters
+		}
+		if macHash, kdfHash, err = p.StateMAC.hashes(); err != nil {
+			return nil, nil, err
+		}
+		info = sealedStateMACInfoV3 + p.StateMAC.MAC
+	}
+	// As long as the output of the MAC's hash (RFC 2104 section 3).
+	key = make([]byte, macHash().Size())
+	if _, err := io.ReadFull(hkdf.New(kdfHash, rootKey, nil, []byte(info)), key); err != nil {
+		return nil, nil, fmt.Errorf("quicraft/seal: derive the key of the state MAC: %w", err)
+	}
+	return macHash, key, nil
+}
+
 // sealedStateMACAt computes the tag with the given version byte as its first
 // input. Version 3 covers every field of version 2 in the same order and then
 // the record. Its names select the MAC and the derivation of its key from the
 // build's closed lists before the root key is used, and they are in the MAC's
 // input, so a changed name never verifies.
 func sealedStateMACAt(version byte, rootKey []byte, deploymentID uint64, s *SealedRootKey) ([]byte, error) {
-	macHash, kdfHash, info := sha256.New, sha256.New, sealedStateMACInfo
 	recorded := version >= sealedStateMACVersion
-	if recorded {
-		if s.Parameters == nil {
-			return nil, ErrInvalidSealedParameters
-		}
-		var err error
-		if macHash, kdfHash, err = s.Parameters.StateMAC.hashes(); err != nil {
-			return nil, err
-		}
-		info = sealedStateMACInfoV3 + s.Parameters.StateMAC.MAC
-	}
-	// As long as the output of the MAC's hash (RFC 2104 section 3).
-	macKey := make([]byte, macHash().Size())
-	if _, err := io.ReadFull(hkdf.New(kdfHash, rootKey, nil, []byte(info)), macKey); err != nil {
-		return nil, fmt.Errorf("quicraft/seal: derive the key of the state MAC: %w", err)
+	macHash, macKey, err := stateMACKey(version, rootKey, s.Parameters)
+	if err != nil {
+		return nil, err
 	}
 	defer enclave.Wipe(macKey)
 
@@ -4061,7 +4077,7 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	// claim is carried into the retained copy and made durable before the copy
 	// is adopted, so every loader of the persisted state claims above it.
 	if verified && sealed.LoadGeneration < b.loadGeneration {
-		if err := b.carryClaimLocked(sealed, params); err != nil {
+		if params, err = b.carryClaimLocked(sealed, params); err != nil {
 			return err
 		}
 		b.claimedState = cloneSealedRootKey(sealed)
@@ -4191,28 +4207,30 @@ func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, er
 
 // carryClaimLocked raises sealed, a private copy of a verified blob below this
 // barrier's claim, to the claimed load generation, re-stamps it and hands it to
-// the StatePersister when one is configured. Only the current holder of the
-// sealed state writes its claim: a superseded barrier is refused with
-// *SupersededError. On an error the barrier is unchanged and sealed must not be
-// adopted. The caller must hold b.mu (write lock).
-func (b *Barrier) carryClaimLocked(sealed *SealedRootKey, params *sealAlgorithms) error {
+// the StatePersister when one is configured. It returns the algorithms sealed then
+// names: params, with the configured MAC when sealed was written. Only the
+// current holder of the sealed state writes its claim: a superseded barrier is
+// refused with *SupersededError. On an error the barrier is unchanged and sealed
+// must not be adopted. The caller must hold b.mu (write lock).
+func (b *Barrier) carryClaimLocked(sealed *SealedRootKey, params *sealAlgorithms) (*sealAlgorithms, error) {
 	if b.superseded.Load() {
-		return &SupersededError{Observed: b.supersededBy, Claimed: b.loadGeneration}
+		return nil, &SupersededError{Observed: b.supersededBy, Claimed: b.loadGeneration}
 	}
 	sealed.LoadGeneration = b.loadGeneration
 	// What is persisted has the current form, so the blob this barrier wrote with
 	// its claim is never replaced by the earlier one.
 	if b.config.StatePersister != nil {
+		params = params.withMAC(b.config.MAC)
 		writeParameters(sealed, params)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
 	defer cancel()
 	if err := b.restampStateMACFromEnclaveLocked(ctx, sealed); err != nil {
-		return err
+		return nil, err
 	}
 	persist := b.config.StatePersister
 	if persist == nil {
-		return nil
+		return params, nil
 	}
 	if err := persist(cloneSealedRootKey(sealed)); err != nil {
 		epoch, claim, errorType := sealed.Epoch, sealed.LoadGeneration, fmt.Sprintf("%T", err)
@@ -4223,9 +4241,9 @@ func (b *Barrier) carryClaimLocked(sealed *SealedRootKey, params *sealAlgorithms
 				"error_type", errorType,
 			)
 		})
-		return &StatePersistError{Op: "claim", Epoch: sealed.Epoch, Err: err, unfinished: true}
+		return nil, &StatePersistError{Op: "claim", Epoch: sealed.Epoch, Err: err, unfinished: true}
 	}
-	return nil
+	return params, nil
 }
 
 // holdsActiveKeyLocked reports whether the barrier is unsealed with a root key.
@@ -4363,6 +4381,12 @@ func (b *Barrier) backoffDelay() time.Duration {
 // v2 adds algorithm/key-length domain separation; see HKDFV2. v3 changes the
 // form of the sealed root key and not the derivation; see HKDFV3.
 func deriveDEK(rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAlgorithm, version HKDFVersion) ([]byte, error) {
+	return deriveEpochKey(sha256.New, rootKey, salt, deploymentID, epoch, alg, version)
+}
+
+// deriveEpochKey is deriveDEK with HKDF on the hash h. The info layout is the
+// same for every hash: two hashes give unrelated keys without naming them in it.
+func deriveEpochKey(h func() hash.Hash, rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAlgorithm, version HKDFVersion) ([]byte, error) {
 	keySize := alg.KeySize()
 	if keySize == 0 {
 		return nil, &KeyDerivationError{Epoch: epoch, Err: ErrUnsupportedAlgorithm}
@@ -4380,7 +4404,7 @@ func deriveDEK(rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAl
 	info[36] = byte(alg)
 	info[37] = byte(keySize)
 
-	hkdfReader := hkdf.New(sha256.New, rootKey, salt, info[:])
+	hkdfReader := hkdf.New(h, rootKey, salt, info[:])
 	dek := make([]byte, keySize)
 	if _, err := io.ReadFull(hkdfReader, dek); err != nil {
 		return nil, &KeyDerivationError{Epoch: epoch, Err: err}

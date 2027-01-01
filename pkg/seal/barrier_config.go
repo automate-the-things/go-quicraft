@@ -96,6 +96,26 @@ type BarrierConfig struct {
 	// algorithm in force.
 	Algorithm SymmetricAlgorithm
 
+	// KDF names the derivation of an epoch's key from the root key:
+	// "HKDF-SHA-256", "HKDF-SHA-384" or "HKDF-SHA-512". Unset follows the sealed
+	// root key, and is "HKDF-SHA-256" for a new barrier.
+	//
+	// A set name is used from the next epoch on: by Initialize, and otherwise by
+	// the next rotation, the one Unseal makes after a restart included. The same
+	// write derives the key of the state MAC with it. An epoch that exists keeps
+	// the derivation SealedRootKey.Parameters names for it, so a sealed root key
+	// that records another name loads and its data stays readable.
+	KDF string
+
+	// MAC names the MAC of SealedRootKey.StateMAC: "HMAC-SHA-256",
+	// "HMAC-SHA-384" or "HMAC-SHA-512". Unset follows the sealed root key, and is
+	// "HMAC-SHA-256" for a new barrier.
+	//
+	// A set name is used from the next time the barrier writes the sealed root
+	// key. With a StatePersister that is the next Unseal. A sealed root key that
+	// records another name loads and is verified with that one.
+	MAC string
+
 	// DeploymentID is bound into the HKDF info parameter to ensure that two
 	// clusters sharing the same root key produce independent DEKs.
 	DeploymentID uint64
@@ -353,9 +373,9 @@ func (c *BarrierConfig) GetNonceTracking() bool {
 }
 
 // DefaultBarrierConfig returns a BarrierConfig with sensible defaults:
-// nonce tracking enabled, invocation limit at 2^32. Algorithm stays unset, so a
-// new barrier uses AES-256-GCM and a loaded one the algorithm of its sealed root
-// key. See BarrierConfig.Algorithm.
+// nonce tracking enabled, invocation limit at 2^32. Algorithm, KDF and MAC stay
+// unset, so a new barrier uses AES-256-GCM, HKDF-SHA-256 and HMAC-SHA-256 and a
+// loaded one the algorithms of its sealed root key.
 func DefaultBarrierConfig(deploymentID uint64) BarrierConfig {
 	return BarrierConfig{
 		DeploymentID:  deploymentID,
@@ -365,7 +385,8 @@ func DefaultBarrierConfig(deploymentID uint64) BarrierConfig {
 
 // Validate reports whether the configuration can be used to construct a
 // Barrier; an unset algorithm is valid. It returns ErrUnsupportedAlgorithm for
-// an unknown algorithm, ErrAlgorithmNotFIPSApproved when FIPS mode is active and
+// an unknown algorithm, an *UnsupportedParameterError, which matches it, for an
+// unknown KDF or MAC, ErrAlgorithmNotFIPSApproved when FIPS mode is active and
 // the configured cipher is not FIPS-approved, and ErrFIPSUnavailable when
 // RequireFIPS is set but the FIPS 140-3 module is not active
 // (crypto/fips140.Enabled() is false; GOFIPS140 in the environment does not
@@ -380,6 +401,9 @@ func DefaultBarrierConfig(deploymentID uint64) BarrierConfig {
 func (c *BarrierConfig) Validate() error {
 	if c.Algorithm != 0 && !c.Algorithm.Valid() {
 		return ErrUnsupportedAlgorithm
+	}
+	if err := checkParameterNames(c.KDF, c.MAC); err != nil {
+		return err
 	}
 	// A deployment that DEMANDS FIPS must not start on a binary that cannot
 	// provide it. Checked before the cipher rule below so the operator is told
