@@ -142,8 +142,8 @@ format. Every other text links here instead of restating it.
   reports an in-place change and passes, since those directories are wiped.
 
 The persisted version numbers today are 1 for every format except the exported
-artifact header, the sealed-state MAC and the sealed root key's `HKDFVersion`,
-which are 2. Every decoder refuses a number it does not read.
+artifact header, which is 2, and the sealed-state MAC and the sealed root key's
+`HKDFVersion`, which are 3. Every decoder refuses a number it does not read.
 
 - Up to and including v1.0.0-rc.1 a disk layout change was made in place: the
   number did not move and the old layout was not read. From v1.0.0-rc.2 a
