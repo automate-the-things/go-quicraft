@@ -420,6 +420,67 @@ func TestAppendedConfigChange_SharesTheRecordOfItsProposal(t *testing.T) {
 	}
 }
 
+// TestAppendedConfigChange_PromotionSharesTheRecordOfItsCall promotes an
+// observer while the other voter does not run, so that the entry of the
+// promotion stays in the log uncommitted. The entry must have the key of the
+// call, and with it find the address record the call made.
+func TestAppendedConfigChange_PromotionSharesTheRecordOfItsCall(t *testing.T) {
+	h := startSingleVoterShard(t)
+	ns := testLoadNode(h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	if err := h.SyncRequestAddObserver(ctx, 1, 2, earlierAddr, 0); err != nil {
+		t.Fatalf("SyncRequestAddObserver: %v", err)
+	}
+	addAbsentVoter(ctx, t, h, 1, 3, "127.0.0.1:6404")
+	standInReplica(t, h, 1, 2)
+
+	var call *RequestState
+	var entry raft.PendingAddress
+	err := untilCaughtUp(ctx, func() error {
+		rs, err := h.RequestAddNode(ctx, 1, 2, appendedAddr, 0)
+		if err != nil {
+			return err
+		}
+		t.Cleanup(rs.Release)
+		call = rs
+		var ended error
+		if !waitUntil(addVoterWait, func() bool {
+			select {
+			case res := <-rs.ResultC():
+				ended = res.Err
+				return true
+			default:
+			}
+			ns.lifecycleMu.Lock()
+			defer ns.lifecycleMu.Unlock()
+			entry = ns.pendingAddrs[2]
+			return entry.Index != 0
+		}) {
+			t.Fatal("the entry of the promotion was never followed")
+		}
+		return ended
+	})
+	if err != nil {
+		t.Fatalf("the promotion: %v", err)
+	}
+	if entry.Index == 0 {
+		t.Fatal("fixture: the promotion ended, want its entry in the log uncommitted")
+	}
+
+	requireAddress(t, h, 2, appendedAddr, "with the promotion in the log")
+	if entry.Key != call.key {
+		t.Errorf("the entry of the promotion has key %d, want %d of its call", entry.Key, call.key)
+	}
+	requireSpeculativeRecords(t, ns, 1)
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if logged := ns.loggedAddrs[2]; logged == nil || logged != ns.speculativeAddrs[2] || logged.key != entry.Key {
+		t.Errorf("the entry holds the record %+v and the call %+v, want one record with key %d",
+			logged, ns.speculativeAddrs[2], entry.Key)
+	}
+}
+
 // TestAppendedConfigChange_OutlivesItsProposal lets a request of this host fail
 // with its entry in the log. The entry can still commit, so the address stays
 // until the entry is replaced, and for good when it commits.
