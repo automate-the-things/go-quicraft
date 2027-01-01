@@ -15,14 +15,12 @@
 package transport
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,7 +62,7 @@ var (
 	// minSnapshotChunkResidentBytes is the least memory one admitted chunk can
 	// occupy: the smallest frame a valid chunk can arrive in, plus its
 	// retained struct header. It is the record of a chunk, which the allowance
-	// for records is charged (see snapshotRecordShare), and converts a memory
+	// beside the budget is charged (see reserveAllowance), and converts a memory
 	// budget into a chunk-count ceiling at admission time.
 	minSnapshotChunkResidentBytes = snapshotChunkFixedWireBytes + snapshotChunkStructBytes
 
@@ -79,11 +77,18 @@ var (
 		int64(maxSnapshotChunkDataLen) + int64(maxSnapshotFilepathLen)
 )
 
-// snapshotRecordShare is the part of the receive memory budget, and of a
-// peer's share of it, that is allowed on top for the records of the chunks.
-// Without it a host that paces its snapshots, and sends the same bytes in up to
-// 32 times the chunks, would use up a budget that admits them in large ones.
-const snapshotRecordShare = 64
+const (
+	// snapshotRecordShare is the part of the receive memory budget, and of a
+	// peer's share of it, that is allowed on top for the records of the chunks.
+	// Without it a host that paces its snapshots, and sends the same bytes in up
+	// to 32 times the chunks, would use up a budget that admits them in large
+	// ones.
+	snapshotRecordShare = 64
+
+	// snapshotFrameBufferBytes is the longest chunk frame that is read into the
+	// buffer of its transfer (see chunkFile). A longer one is kept as it came.
+	snapshotFrameBufferBytes = 512 << 10
+)
 
 // maxRateLimitChunkSleep caps the per-chunk rate-limit sleep. A pathologically
 // small MaxSnapshotReceiveRate (combined with a large chunk) could otherwise
@@ -106,9 +111,9 @@ const (
 
 	// snapshotChunkAllowance is how long a transfer may take for each chunk it
 	// declares, whatever transferBudget says. A host that paces what it sends
-	// (Config.MaxSnapshotSendRate) writes a chunk a second, and one of
-	// config.MaxConcurrentSnapshotSends transfers gets every eighth; this is
-	// twice that. A peer gains no more from it than from declaring the work:
+	// (Config.MaxSnapshotSendRate) has each chunk through in at most eight
+	// seconds, config.MaxConcurrentSnapshotSends, however large its frame and
+	// however many transfers share the rate; this is twice that. A peer gains no more from it than from declaring the work:
 	// the count is bounded by maxAdmissibleChunkCount, and the throughput
 	// floor holds for as long as the transfer runs.
 	snapshotChunkAllowance = 2 * config.MaxConcurrentSnapshotSends * time.Second
@@ -256,9 +261,10 @@ type snapshotReceiver struct {
 	// operations provide lock-free updates.
 	memoryBudget atomic.Int64
 
-	// recordMemory is what the records of all chunks hold, at most
-	// maxMemory/snapshotRecordShare.
-	recordMemory atomic.Int64
+	// recordsUsed and buffersUsed are what the records of all chunks and the
+	// frame buffers of all transfers hold (see reserveAllowance).
+	recordsUsed atomic.Int64
+	buffersUsed atomic.Int64
 
 	// maxMemory is the total memory budget configured at construction.
 	maxMemory int64
@@ -349,16 +355,18 @@ type peerSnapshotUse struct {
 	slots    int
 	reserved int64
 	records  int64
+	buffers  int64
 }
 
 // idle reports whether the peer holds nothing, so that its entry can go.
 func (u *peerSnapshotUse) idle() bool {
-	return u.slots == 0 && u.reserved == 0 && u.records == 0
+	return u.slots == 0 && u.reserved == 0 && u.records == 0 && u.buffers == 0
 }
 
 // The two amounts of memory an entry counts.
 func peerReserved(u *peerSnapshotUse) *int64 { return &u.reserved }
 func peerRecords(u *peerSnapshotUse) *int64  { return &u.records }
+func peerBuffers(u *peerSnapshotUse) *int64  { return &u.buffers }
 
 // perPeerSnapshotMemory derives the per-peer receive-memory ceiling from the
 // host-global budget, in the same proportion the per-peer slot limit bears to
@@ -529,51 +537,80 @@ func (sr *snapshotReceiver) releaseChunkMemory(peerKey string, n int64) {
 	sr.releasePeerMemory(peerKey, n)
 }
 
-// reserveChunkRecord charges the record of one chunk to the allowance for
-// records, the host's and the sending peer's. It does not touch the budget
-// reserveChunkMemory charges, and like it leaves nothing charged on refusal.
-// Paired with releaseChunkRecords.
-func (sr *snapshotReceiver) reserveChunkRecord(peerKey string) *chunkMemoryRejection {
-	const advice = ": raise TransportConfig.MaxSnapshotReceiveMemory, or send larger chunks"
-	limit := sr.maxMemory / snapshotRecordShare
-	if sr.recordMemory.Add(minSnapshotChunkResidentBytes) > limit {
-		sr.recordMemory.Add(-minSnapshotChunkResidentBytes)
-		return &chunkMemoryRejection{
-			detail: "receive memory allowance for chunk records exhausted" + advice,
-			budget: limit,
-		}
+// allowanceUse is what one transfer holds of the allowance beside the budget:
+// the records of its chunks, and its frame buffer.
+type allowanceUse struct{ records, buffer int64 }
+
+// reserveAllowance charges the allowance beside the budget for the next chunk
+// of a transfer: its record, and growth, the bytes its frame buffer gets
+// longer by. The records have snapshotRecordShare of the budget, and the
+// buffers snapshotFrameBufferBytes for each transfer that may run at once. Each
+// keeps to its own part, so a flood of records takes no buffer away. A peer has
+// the same of its share of the budget and of its transfers.
+//
+// What was charged is added to held, also where the other charge is refused,
+// and returned by releaseAllowance. accumulated is what the refused part would
+// have held for this transfer.
+func (sr *snapshotReceiver) reserveAllowance(peerKey string, held *allowanceUse, growth int64) (rejection *chunkMemoryRejection, accumulated int64) {
+	record := minSnapshotChunkResidentBytes
+	rejection = sr.reservePart(peerKey, "chunk records", &sr.recordsUsed, peerRecords, record,
+		sr.maxMemory/snapshotRecordShare, sr.maxPerPeerMemory/snapshotRecordShare)
+	if rejection != nil {
+		return rejection, held.records + record
 	}
-	limit = sr.maxPerPeerMemory / snapshotRecordShare
-	if !sr.reservePeer(peerKey, minSnapshotChunkResidentBytes, limit, peerRecords) {
-		sr.recordMemory.Add(-minSnapshotChunkResidentBytes)
-		return &chunkMemoryRejection{
-			detail: "per-peer receive memory allowance for chunk records exhausted" + advice,
-			budget: limit,
-		}
+	held.records += record
+
+	rejection = sr.reservePart(peerKey, "frame buffers", &sr.buffersUsed, peerBuffers, growth,
+		int64(cap(sr.sem))*snapshotFrameBufferBytes, int64(sr.maxPerPeer)*snapshotFrameBufferBytes)
+	if rejection != nil {
+		return rejection, held.buffer + growth
+	}
+	held.buffer += growth
+	return nil, 0
+}
+
+// reservePart charges n bytes to one part of the allowance, the host's and the
+// sending peer's, and leaves nothing charged on refusal.
+func (sr *snapshotReceiver) reservePart(peerKey, name string, used *atomic.Int64, of func(*peerSnapshotUse) *int64, n, limit, peerLimit int64) *chunkMemoryRejection {
+	const advice = " exhausted: raise TransportConfig.MaxSnapshotReceiveMemory, or send larger chunks"
+	if used.Add(n) > limit {
+		used.Add(-n)
+		return &chunkMemoryRejection{detail: "receive memory allowance for " + name + advice, budget: limit}
+	}
+	if !sr.reservePeer(peerKey, n, peerLimit, of) {
+		used.Add(-n)
+		return &chunkMemoryRejection{detail: "per-peer receive memory allowance for " + name + advice, budget: peerLimit}
 	}
 	return nil
 }
 
-// releaseChunkRecords returns n bytes to the allowance for records.
-func (sr *snapshotReceiver) releaseChunkRecords(peerKey string, n int64) {
-	sr.recordMemory.Add(-n)
-	sr.releasePeer(peerKey, n, peerRecords)
+// releaseAllowance returns what a transfer held of the allowance.
+func (sr *snapshotReceiver) releaseAllowance(peerKey string, held allowanceUse) {
+	sr.recordsUsed.Add(-held.records)
+	sr.buffersUsed.Add(-held.buffer)
+	if held.records > 0 {
+		sr.releasePeer(peerKey, held.records, peerRecords)
+	}
+	if held.buffer > 0 {
+		sr.releasePeer(peerKey, held.buffer, peerBuffers)
+	}
 }
 
 // chunkFile reads the chunks of one transfer and keeps what the chunks of a
 // snapshot file repeat, the path and the membership, once for all of them. The
 // zero value is ready for the first chunk.
 type chunkFile struct {
-	// head is the encoding, up to the data, of the chunk that brought the path
-	// and the membership; path and members are those decoded. It is empty
-	// until a chunk has come that others can share with. Its memory is the
-	// frame of that chunk.
-	head    []byte
-	path    string
-	members proto.Membership
-	// next is where the head of the chunk being read goes. It is no longer
-	// than head and used again for every chunk.
-	next []byte
+	// buf is the buffer every frame of up to snapshotFrameBufferBytes is read
+	// into. No chunk refers to it once read has returned. It is as long as the
+	// longest of these frames so far.
+	buf []byte
+	// shared reports that a chunk has come that others can share with. path and
+	// members are those it brought, and repeated is the digest of their
+	// encoding: with it the next chunks are compared without a second copy.
+	shared   bool
+	repeated [sha256.Size]byte
+	path     string
+	members  proto.Membership
 }
 
 // The places of fields in an encoded chunk (see proto.SnapshotChunk.MarshalTo):
@@ -582,69 +619,90 @@ type chunkFile struct {
 const (
 	chunkPathOffset  = 9 * 8
 	chunkFileIDBytes = 2 * 8
-	chunkTailBytes   = 4*8 + chunkDataPrefix
-	chunkDataPrefix  = 4
+	chunkTailBytes   = 4*8 + 4
 )
 
-// repeats reports whether next has the path and the membership of head: the
-// same bytes in the same place, and, as head has none, no file record.
-func (f *chunkFile) repeats() bool {
-	id := chunkPathOffset + 4 + len(f.path)
-	members := id + chunkFileIDBytes
-	tail := len(f.head) - chunkTailBytes
-	return bytes.Equal(f.head[chunkPathOffset:id], f.next[chunkPathOffset:id]) &&
-		bytes.Equal(f.head[members:tail], f.next[members:tail])
+// repeatedDigest returns the digest of the path and the membership in encoded,
+// the encoding of chunk, which has no file record. The path is preceded by its
+// length, so no other pair has the same bytes.
+func repeatedDigest(encoded []byte, chunk *proto.SnapshotChunk) (digest [sha256.Size]byte) {
+	id := chunkPathOffset + 4 + len(chunk.Filepath)
+	h := sha256.New()
+	h.Write(encoded[chunkPathOffset:id])
+	h.Write(encoded[id+chunkFileIDBytes : len(encoded)-len(chunk.Data)-chunkTailBytes])
+	h.Sum(digest[:0])
+	return digest
+}
+
+// growth is how much longer buf gets for a frame of length bytes.
+func (f *chunkFile) growth(length uint32) int64 {
+	if length > snapshotFrameBufferBytes {
+		return 0
+	}
+	return max(int64(length)-int64(len(f.buf)), 0)
+}
+
+// frame returns the memory a frame of length bytes is read into.
+func (f *chunkFile) frame(length uint32) []byte {
+	if length > snapshotFrameBufferBytes {
+		return make([]byte, length)
+	}
+	if f.growth(length) > 0 {
+		// The old one goes first: growth is all that is charged.
+		f.buf = nil
+		f.buf = make([]byte, length)
+	}
+	return f.buf[:length]
+}
+
+// ownBytes returns a copy of b in memory of its own length.
+func ownBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	own := make([]byte, len(b))
+	copy(own, b)
+	return own
 }
 
 // read reads and decodes a chunk frame of length bytes. kept is what stays in
 // memory of the frame besides the record of the chunk, and trailer the bytes
-// of the frame that follow the chunk. An error of the stream is a
-// chunkReadError, every other one is the decoder's.
+// of the frame that follow the chunk, which are good until the next read. An
+// error of the stream is a chunkReadError, every other one is the decoder's.
+//
+// The decoder copies every string and returns the data of the chunk and the
+// metadata of its file record as parts of the frame. These two are all that
+// must be copied out of the buffer.
 func (f *chunkFile) read(stream io.Reader, length uint32, w proto.WireWindow) (chunk proto.SnapshotChunk, kept int64, trailer []byte, err error) {
-	var head []byte
-	if len(f.head) > 0 && int64(length) >= int64(len(f.head)) {
-		head = f.next
-		if _, err := io.ReadFull(stream, head); err != nil {
-			return chunk, 0, nil, &chunkReadError{err}
-		}
-		prefix := head[len(head)-chunkDataPrefix:]
-		size, rest := binary.LittleEndian.Uint32(prefix), length-uint32(len(head))
-		if size <= rest && size <= proto.MaxSnapshotChunkDataLen && f.repeats() {
-			buf := make([]byte, rest)
-			if _, err := io.ReadFull(stream, buf); err != nil {
-				return chunk, 0, nil, &chunkReadError{err}
-			}
-			// The data is not behind the head, so the head is decoded as a
-			// chunk without data, and the size it states is compared here.
-			clear(prefix)
-			if _, err := chunk.UnmarshalFromWindow(head, w); err != nil && !errors.Is(err, proto.ErrChunkSizeMismatch) {
-				return chunk, 0, nil, err
-			}
-			if chunk.ChunkSize != 0 && chunk.ChunkSize != uint64(size) {
-				return chunk, 0, nil, proto.ErrChunkSizeMismatch
-			}
-			chunk.Filepath, chunk.Membership = f.path, f.members
-			if size > 0 {
-				chunk.Data = buf[:size]
-			}
-			return chunk, int64(rest), buf[size:], nil
-		}
-	}
-
-	buf := make([]byte, length)
-	if _, err := io.ReadFull(stream, buf[copy(buf, head):]); err != nil {
+	frame := f.frame(length)
+	if _, err := io.ReadFull(stream, frame); err != nil {
 		return chunk, 0, nil, &chunkReadError{err}
 	}
-	used, err := chunk.UnmarshalFromWindow(buf, w)
+	used, err := chunk.UnmarshalFromWindow(frame, w)
 	if err != nil {
 		return chunk, 0, nil, err
 	}
-	if !chunk.HasFileInfo {
-		f.head = buf[:used-len(chunk.Data)]
-		f.path, f.members = chunk.Filepath, chunk.Membership
-		f.next = slices.Grow(f.next[:0], len(f.head))[:len(f.head)]
+
+	buffered := length <= snapshotFrameBufferBytes
+	kept = int64(length) - snapshotChunkFixedWireBytes
+	if buffered {
+		kept = int64(used) - snapshotChunkFixedWireBytes
+		chunk.Data = ownBytes(chunk.Data)
+		chunk.FileInfo.Metadata = ownBytes(chunk.FileInfo.Metadata)
 	}
-	return chunk, int64(length) - snapshotChunkFixedWireBytes, buf[used:], nil
+	if !chunk.HasFileInfo {
+		digest := repeatedDigest(frame[:used], &chunk)
+		if f.shared && digest == f.repeated {
+			chunk.Filepath, chunk.Membership = f.path, f.members
+			if buffered {
+				kept = int64(len(chunk.Data))
+			}
+		} else {
+			f.shared, f.repeated = true, digest
+			f.path, f.members = chunk.Filepath, chunk.Membership
+		}
+	}
+	return chunk, kept, frame[used:], nil
 }
 
 // chunkReadError is a failure to read a chunk from its stream.
@@ -875,9 +933,10 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// totalBytes counts WIRE bytes for the bytes-received metric, and recent
 	// those of the last minute for the throughput floor. charged counts what
 	// is reserved against the memory budget, the data of every accumulated
-	// chunk and the path and membership of every file, and records what is
-	// reserved against the allowance for their records.
-	var totalBytes, charged, records int64
+	// chunk and the path and membership of every file, and beside what is
+	// reserved against the allowance for their records and the frame buffer.
+	var totalBytes, charged int64
+	var beside allowanceUse
 	var recent recentBytes
 	var file chunkFile
 
@@ -886,9 +945,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		if charged > 0 {
 			sr.releaseChunkMemory(peerKey, charged)
 		}
-		if records > 0 {
-			sr.releaseChunkRecords(peerKey, records)
-		}
+		sr.releaseAllowance(peerKey, beside)
 	}()
 
 	// Pre-allocate a stopped timer for rate limiting to avoid per-chunk
@@ -996,18 +1053,18 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		zeroFrames = 0
 
 		// The record of the chunk, which is retained in chunks until the
-		// transfer completes, has an allowance of its own. Leaving it out lets
-		// a flood of minimum-size chunks hold multiples of the accounted
-		// memory. It is released with the others when the transfer ends.
-		if rejection := sr.reserveChunkRecord(peerKey); rejection != nil {
+		// transfer completes, and the buffer its frame is read into have an
+		// allowance of their own. Leaving the record out lets a flood of
+		// minimum-size chunks hold multiples of the accounted memory. Both
+		// are released when the transfer ends.
+		if rejection, accumulated := sr.reserveAllowance(peerKey, &beside, file.growth(length)); rejection != nil {
 			sr.rejectSnapshot(hdr, snapshotRejectMemory, rejection.detail, totalBytes+int64(length),
 				&SnapshotMemoryBudgetExceededError{
-					Accumulated: records + minSnapshotChunkResidentBytes,
+					Accumulated: accumulated,
 					Budget:      rejection.budget,
 				})
 			return
 		}
-		records += minSnapshotChunkResidentBytes
 
 		// Check memory budget before allocating. The charge covers all a chunk
 		// of this length can take; what it does not keep is returned below.
