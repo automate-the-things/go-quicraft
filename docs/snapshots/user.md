@@ -311,6 +311,7 @@ key purge could then orphan the snapshot's key.
 ## Tune snapshot transfer
 
 ```go
+tc.MaxSnapshotSendRate = 32 << 20          // bytes per second, for the whole host
 tc.MaxSnapshotReceiveRate = 256 << 20      // bytes per second, for each transfer
 tc.MaxConcurrentSnapshotReceives = 4
 tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
@@ -319,6 +320,26 @@ tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
 A recovering follower uses whatever bandwidth you allow. Snapshot transfers run
 outside the stream pool, so they do not block ordinary replication, but they do
 compete for the link.
+
+`MaxSnapshotSendRate` limits what one host sends in snapshots, over all its
+transfers together. The default, 0, is no limit; the least value is 64 KB/s, and
+`Validate` refuses a lower one. The transfers that run share the rate evenly, and
+at most eight run at once: a ninth waits for its turn, and starts when one of the
+eight ends. Votes, heartbeats and log entries are not counted and not delayed. A
+low rate means a follower waits longer for its snapshot, so choose one that moves
+your largest snapshot in a time you accept, also when eight are sent at once.
+
+A receiver ends a transfer that does not move on, whatever the sender's setting:
+when a chunk takes longer than 30 seconds, when the transfer is below 4 KB/s on
+average after its first minute, or when it passes its limit. The limit is the
+time the declared chunks take at the receiver's own `MaxSnapshotReceiveRate`
+times 16, between 5 minutes and an hour, or 16 seconds for each declared chunk
+when that is longer. A host at the least rate keeps within all three.
+
+Older releases do not have the limit of 16 seconds for each chunk and end a slow
+transfer too early. So first upgrade every host that receives snapshots, and only
+then give a host that sends to them a rate. After that the hosts can take the
+setting one after another, in any order.
 
 A whole snapshot transfer is held in memory while it is received. With
 n = `MaxConcurrentSnapshotReceives`, one sending host may use ceil(n/2) of the
