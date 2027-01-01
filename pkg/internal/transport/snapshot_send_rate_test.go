@@ -693,7 +693,9 @@ func TestSnapshotSendDataSize(t *testing.T) {
 		{100_003, 200, 100_000 - 200},
 		{2 << 20, 200, 2<<20 - 200},
 		{1 << 62, 200, 2<<20 - 200},
-		{1 << 62, 3 << 20, 2 << 20},
+		{leastRate, 3 << 20, 3 << 20},
+		{1 << 62, 3 << 20, 3 << 20},
+		{1 << 62, 9 << 20, 8 << 20},
 	} {
 		if got := snapshotSendDataSize(tt.rate, tt.repeated); got != tt.want {
 			t.Errorf("snapshotSendDataSize(%d, %d) = %d, want %d", tt.rate, tt.repeated, got, tt.want)

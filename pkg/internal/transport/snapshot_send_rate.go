@@ -81,13 +81,13 @@ func snapshotSendFrameBase(bytesPerSec int64) int64 {
 
 // snapshotSendDataSize is SnapshotSendChunkSize for the rate bytesPerSec and
 // frames that repeat that many bytes. No chunk carries more data than
-// config.MaxSnapshotSendChunkSize, the most a receiver takes.
+// maxSnapshotChunkDataLen, the most a receiver takes.
 func snapshotSendDataSize(bytesPerSec, repeated int64) int {
 	if bytesPerSec <= 0 {
 		return config.MaxSnapshotSendChunkSize
 	}
 	frame := max(snapshotSendFrameBase(bytesPerSec), 2*repeated)
-	return int(min(frame-repeated, config.MaxSnapshotSendChunkSize))
+	return int(min(frame-repeated, int64(maxSnapshotChunkDataLen)))
 }
 
 // snapshotSendClock is the time a snapshotSendBudget paces by.
