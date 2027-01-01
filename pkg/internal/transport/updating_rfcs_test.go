@@ -610,8 +610,9 @@ func serverKeyShare(t *testing.T, hello []byte) (tls.CurveID, []byte) {
 // Initial packets from RFC 9001 §5.2 and reads the ServerHello from them. The
 // client half of the first rule is TestClientKeySharesFresh_QUIC.
 //
-// No handshake with a reused share completes here. The listener is followed up
-// to its ServerHello. The client is crypto/tls with the production configuration,
+// No handshake with a reused share completes here; those of
+// TestUpdatingRFCs_ReusedShareHandshakes do. The listener is followed up to its
+// ServerHello. The client is crypto/tls with the production configuration,
 // without quic-go, and is followed until it has handshake keys.
 func TestUpdatingRFCs_KeyShareReuse(t *testing.T) {
 	ca := newReloadCA(t, "updating-rfcs-ca")
