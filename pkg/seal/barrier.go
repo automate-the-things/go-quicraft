@@ -3957,9 +3957,8 @@ func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
 	if alg == 0 {
 		alg = b.algorithm
 	}
-	implied := defaultParameters(alg, 0)
 	for _, epoch := range sealed.KnownEpochs {
-		if !implied.sameAt(epoch, b.params) {
+		if p, ok := b.epochParametersLocked(epoch); !ok || p.alg != alg || p.KDF != kdfNameHKDFSHA256 {
 			return false
 		}
 	}
