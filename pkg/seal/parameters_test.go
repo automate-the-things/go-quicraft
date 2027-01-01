@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"testing"
 )
@@ -208,6 +209,91 @@ func TestParameters_PurgeKeepsWhatAnEpochUses(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestParameters_LiveReloadComparesEveryRetainedEpoch checks that an unsealed
+// barrier refuses an authenticated sealed root key that names other algorithms
+// for an earlier epoch whose cipher it holds, and is unchanged by it.
+func TestParameters_LiveReloadComparesEveryRetainedEpoch(t *testing.T) {
+	old := []byte("written in epoch 1")
+	b, p, s, ct := mixedBarrier(t, nil, old)
+	own := b.SealedRootKeyData()
+	params, ciphers := b.params, maps.Clone(b.ciphers)
+	stored, writes := p.snapshot()
+
+	another := cloneSealedRootKey(own)
+	another.Parameters.Epochs[0].AEAD = AlgAES192GCM.String()
+	single := cloneSealedRootKey(own)
+	single.Parameters = defaultRecord(defaultEpoch(1, AlgAES256GCM))
+	for name, changed := range map[string]*SealedRootKey{
+		"another aead":     another,
+		"the current aead": single,
+		"the earlier form": earlierForm(t, s, 1, own),
+	} {
+		// Below the claim, a reload that is adopted writes the stored state too.
+		changed.LoadGeneration--
+		restamp(t, s, 1, changed)
+		if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
+			t.Errorf("%s: SetSealedRootKey = %v, want ErrLiveReloadKeyChange", name, err)
+		}
+		if b.params != params || !maps.Equal(b.ciphers, ciphers) || !reflect.DeepEqual(b.SealedRootKeyData(), own) {
+			t.Errorf("%s: the refused reload changed the barrier", name)
+		}
+		if now, n := p.snapshot(); n != writes || !reflect.DeepEqual(now, stored) {
+			t.Errorf("%s: the refused reload wrote the stored state", name)
+		}
+	}
+	mustDecrypt(t, b, ct, old)
+}
+
+// TestParameters_LiveReloadOfTheSameAlgorithms checks the reloads that change no
+// key: fewer epochs, those epochs again, and the other version.
+func TestParameters_LiveReloadOfTheSameAlgorithms(t *testing.T) {
+	b, _, s, ct := mixedBarrier(t, nil, []byte("written in epoch 1"))
+	second, _ := mustRoundTrip(t, b, []byte("written in epoch 2"))
+	both := b.SealedRootKeyData()
+	fewer := cloneSealedRootKey(both)
+	fewer.KnownEpochs, fewer.Parameters = []uint64{2, 3}, defaultRecord(defaultEpoch(2, AlgAES256GCM))
+	restamp(t, s, 1, fewer)
+	reload := func(what string, k *SealedRootKey) {
+		t.Helper()
+		if err := b.SetSealedRootKey(k); err != nil {
+			t.Fatalf("SetSealedRootKey of %s: %v", what, err)
+		}
+		if got := b.SealedRootKeyData(); !reflect.DeepEqual(got.Parameters, k.Parameters) || got.HKDFVersion != k.HKDFVersion {
+			t.Fatalf("after the reload of %s: version %d with record %+v", what, got.HKDFVersion, got.Parameters)
+		}
+		mustDecrypt(t, b, second, []byte("written in epoch 2"))
+	}
+	reload("fewer epochs", fewer)
+
+	// The barrier still holds the cipher of epoch 1, so the epoch is compared
+	// with what that cipher was made from although no record names it now.
+	changed := cloneSealedRootKey(both)
+	changed.Parameters = defaultRecord(defaultEpoch(1, AlgAES256GCM))
+	restamp(t, s, 1, changed)
+	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
+		t.Fatalf("SetSealedRootKey of epoch 1 with another AEAD = %v, want ErrLiveReloadKeyChange", err)
+	}
+	reload("both epochs", both)
+	mustDecrypt(t, b, ct, []byte("written in epoch 1"))
+
+	current, s, ct := sealedUnder(t, AlgAES128GCM, []byte("one AEAD"))
+	current.Epoch, current.KnownEpochs = 2, []uint64{1, 2}
+	restamp(t, s, 1, current)
+	cfg := DefaultBarrierConfig(1)
+	cfg.InvocationLimit = -1 // without a persister only an uncounted epoch encrypts
+	b = MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(current); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	second, _ = mustRoundTrip(t, b, []byte("written in epoch 2"))
+	reload("the earlier form", earlierForm(t, s, 1, current))
+	reload("the current form", current)
+	mustDecrypt(t, b, ct, []byte("one AEAD"))
 }
 
 // TestParameters_ChangedNameIsRefused changes every field of the record of a
