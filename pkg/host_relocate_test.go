@@ -1610,7 +1610,12 @@ func TestRelocate_OldPathThroughNewDirectory(t *testing.T) {
 		{
 			name: "OldBelowSecondNameOfNew", dirs: []string{"new", "disk/old"},
 			links: [][2]string{{"new/out", "disk"}, {"second", "new"}},
-			old:   "second/out/old", new: "new",
+			old:   "second/out/old", new: "new", accepted: true,
+		},
+		{
+			name: "OldBelowSecondNameLeadsIntoNew", dirs: []string{"new/real/old"},
+			links: [][2]string{{"second", "new"}},
+			old:   "second/real/old", new: "new",
 		},
 		{
 			name: "NewLeadsIntoOld", dirs: []string{"disk/old/inner"},
@@ -1769,6 +1774,70 @@ func TestRelocate_TooManyLinksRefused(t *testing.T) {
 					dataDir := filepath.Join(root, "new")
 					if level.name == "Snapshots" {
 						dataDir = ""
+					}
+					assertRelocateRefused(t, h, dataDir)
+				})
+			}
+		}
+	}
+}
+
+// TestRelocate_RecordedPathWithTooManyLinksRefused: a call with the DataDir that
+// is already recorded does not answer "Unchanged" once a link cycle, or more
+// links than the system follows, stands on the path the replica would start
+// from. The same records answer "Unchanged" before.
+func TestRelocate_RecordedPathWithTooManyLinksRefused(t *testing.T) {
+	for _, records := range []string{"snapshot", "no snapshot", "unknown layout"} {
+		for _, level := range []string{"DataDir", "ReplicaDir", "SnapshotFile"} {
+			if level == "SnapshotFile" && records == "no snapshot" {
+				continue
+			}
+			for _, cycle := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/cycle=%t", records, level, cycle), func(t *testing.T) {
+					root, d := newRelocateDirs(t)
+					dataDir := filepath.Join(root, "data")
+					seedRelocateReplica(t, d, dataDir, records != "no snapshot")
+					replicaDir := engine.ReplicaSnapshotDir(
+						shardSnapshotBaseDir(d.node, dataDir, relocateShard), relocateShard, relocateReplica)
+					if records == "unknown layout" {
+						holder := filepath.Join(shardSnapshotBaseDir(d.node, dataDir, relocateShard), "elsewhere")
+						recordUnknownLayout(t, d, dataDir, holder)
+						replicaDir = holder
+					}
+					if err := os.MkdirAll(replicaDir, 0o750); err != nil {
+						t.Fatal(err)
+					}
+					h := newRelocateHost(t, d)
+					defer mustCloseHost(t, h)
+					if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || res.Changed {
+						t.Fatalf("RelocateReplica to the recorded DataDir = %+v, %v; want unchanged", res, err)
+					}
+
+					link := dataDir
+					switch level {
+					case "ReplicaDir":
+						link = replicaDir
+					case "SnapshotFile":
+						_, snapshot := relocateRecords(t, h)
+						link = filepath.Join(snapshot, "snapshot.dat")
+					}
+					target := filepath.Join(root, "apart")
+					if err := os.Rename(link, target); err != nil {
+						t.Fatal(err)
+					}
+					if cycle {
+						target = link
+					} else {
+						for i := range maxRelocateLinks {
+							name := filepath.Join(root, fmt.Sprintf("link-%d", i+1))
+							if err := os.Symlink(target, name); err != nil {
+								t.Fatal(err)
+							}
+							target = name
+						}
+					}
+					if err := os.Symlink(target, link); err != nil {
+						t.Fatal(err)
 					}
 					assertRelocateRefused(t, h, dataDir)
 				})
