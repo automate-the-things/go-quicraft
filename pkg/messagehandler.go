@@ -55,6 +55,9 @@ type hostMessageHandler struct {
 	engine engineDeliverer
 	host   *Host
 
+	// admitEntry is MemberAdmission.Entry; nil admits every forwarded entry.
+	admitEntry func(ForwardedEntry) error
+
 	// dropLogStamp and dropsSinceLog rate-limit the per-message
 	// authorization warnings (see warnDrop).
 	dropLogStamp  atomic.Int64
@@ -670,6 +673,12 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 	// learnSourceAddress can tell a no-op from a genuine replacement. It is NOT
 	// an authorization input — see the gate above.
 	h.learnFromSource(node, msg, h.registeredAddress(msg.ShardID, msg.From), sourceAddress, peer)
+
+	// The embedder's check comes last: it is told who the sender is, so the
+	// binding above must have proved it.
+	if h.admitEntry != nil && msg.Type == proto.Propose {
+		h.admitForwardedEntries(node, msg, peer.Certificate)
+	}
 	return true
 }
 
@@ -848,6 +857,10 @@ const (
 	dropUnknownMember    = "unknown_member"
 	dropIdentityMismatch = "identity_mismatch"
 	dropMissingIdentity  = "missing_identity"
+	// dropRefusedEntry counts one entry, not one message: the embedder's check
+	// (WithMemberAdmission) refused it, or a check is set and the entry is of
+	// a type no member may forward. The sender is an authenticated member.
+	dropRefusedEntry = "refused_entry"
 )
 
 // unauthorizedDropDescriptions gives each reason the sentence an operator reads
@@ -860,6 +873,7 @@ var unauthorizedDropDescriptions = map[string]string{
 	dropUnknownMember:    "no configuration this replica holds names the sender (not committed, not pending in its own log, not in Config.MemberIdentities); if this persists for a leader, this replica missed the config change that added it — restart it with a Config.MemberIdentities that names the leader",
 	dropIdentityMismatch: "the connection's authenticated node identity is not the one committed membership assigns this replica",
 	dropMissingIdentity:  "committed membership records no node identity for this replica; a member is authorized by its identity and by nothing else",
+	dropRefusedEntry:     "this host's member admission check does not let the sender forward it",
 }
 
 // dropLogInterval bounds how often a per-message authorization drop is

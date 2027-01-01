@@ -14,7 +14,11 @@
 
 package transport
 
-import "github.com/jeremyhahn/go-quicraft/pkg/proto"
+import (
+	"crypto/x509"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
 
 // PeerAuth is everything the handler may use to bind a message's IN-BAND
 // claims — msg.From, the batch SourceAddress, a snapshot chunk's From — to the
@@ -54,6 +58,11 @@ type PeerAuth struct {
 	// "unit-test path with no connection" in practice; a handler must treat it
 	// as "cannot be identified", never as a wildcard.
 	Identity string
+
+	// Certificate is the verified leaf Identity was derived from, or nil when
+	// the connection presents none. It is the TLS connection's own copy: read
+	// it only.
+	Certificate *x509.Certificate
 
 	// AuthorizesAddress reports whether the verified TLS certificate of the
 	// connection this call arrived on covers the given network address. A nil
