@@ -1439,8 +1439,8 @@ func TestPeerExchange_DialerVerifyAfterTheAcceptorIsDone(t *testing.T) {
 }
 
 // TestPeerExchange_RefusedAfterTheLastFrame: a dialer that refuses the
-// acceptor's last frame does so while the acceptor waits for the end of the
-// stream. The acceptor accepted the dialer and reports no refusal of its own. A
+// acceptor's last frame can close the connection while the acceptor still waits
+// for the end of the stream. The acceptor accepted the dialer and reports no refusal of its own. A
 // dialer refused at the same point was not admitted, and reports that.
 func TestPeerExchange_RefusedAfterTheLastFrame(t *testing.T) {
 	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {

@@ -394,22 +394,35 @@ func (x *peerExchange) sent(err error) error {
 	return x.fail(reason, err)
 }
 
-// finish closes this end's side of the stream and then reads the peer's side
-// to its end: QUIC counts a stream against its opener's limit until both
-// sides are done, so one that is only closed would hold a place for as long as
-// the connection lives. Both ends close before they read, so neither waits for
-// the other's read, and a peer that closes without reading passes. The read
-// side is not cancelled instead: a peer told to stop sending before it has
-// closed gets an error from its own close. An exchange that is late here has
-// not passed.
+// finish ends the exchange once this end has written its last frame: it closes
+// this end's side of the stream, runs rest, the steps this end has left, and
+// reads the peer's side to its end. rest is nil on an end that has none.
 //
-// The dialer judges the acceptor's last frame after the acceptor has sent it,
-// so the acceptor can wait here for a dialer that refuses it. That refusal is
-// the dialer's to report: this end accepted the dialer, and the connection is
-// closed already.
-func (x *peerExchange) finish() error {
+// QUIC counts a stream against its opener's limit until both sides are done, so
+// one that is only closed would hold a place for as long as the connection
+// lives. The read side is not cancelled instead: a peer told to stop sending
+// before it has closed gets an error from its own close.
+//
+// Each end closes right after its last frame, before any hook call it has left.
+// The dialer's last frame comes before its last Verify, which is its rest; the
+// acceptor's comes after all its hook calls. So the end of the stream follows
+// the last frame at once in both directions: neither end waits here for a hook
+// of the other under its own time limit, nor for the other's read, and a peer
+// that closes without reading passes. An exchange that is late here has not
+// passed.
+//
+// The dialer judges the acceptor's last frame after the acceptor has sent it. A
+// dialer that refuses it closes the connection, which can overtake the end of
+// its stream while the acceptor waits here. That refusal is the dialer's to
+// report: this end accepted the dialer, and the connection is closed already.
+func (x *peerExchange) finish(rest func() error) error {
 	if err := x.stream.Close(); err != nil {
 		return x.fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	if rest != nil {
+		if err := rest(); err != nil {
+			return err
+		}
 	}
 	if err := readPeerStreamEnd(x.stream); err != nil {
 		err = x.fail(PeerVerificationNoProof, err)
@@ -427,8 +440,9 @@ func (x *peerExchange) finish() error {
 
 // verifyPeerOutbound runs the dialer's side of the peer-verification
 // exchange on conn, whose handshake is complete: it proves over the dialer
-// value, opens the connection's first stream, writes its proof frame, reads
-// the acceptor's and has v check it with the acceptor value. ctx bounds
+// value, opens the connection's first stream, writes its proof frame and closes
+// its side, reads the acceptor's frame and has v check it with the acceptor
+// value, and reads the acceptor's side to its end (finish). ctx bounds
 // every wait, hook calls included. A non-nil error is a
 // *PeerVerificationError, or errPeerProofConnLost when the connection itself
 // ended during the exchange (peerProofConnLost); either way the caller hands
@@ -452,14 +466,13 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 	if err := x.sent(writePeerProofFrame(x.stream, w, proof)); err != nil {
 		return err
 	}
-	got, err := readPeerProofFrame(x.stream, w)
-	if err != nil {
-		return x.fail(PeerVerificationNoProof, err)
-	}
-	if err := x.hook("verify", PeerVerificationHookRefused, func() error { return v.Verify(ctx, chain, peer, got) }); err != nil {
-		return err
-	}
-	return x.finish()
+	return x.finish(func() error {
+		got, err := readPeerProofFrame(x.stream, w)
+		if err != nil {
+			return x.fail(PeerVerificationNoProof, err)
+		}
+		return x.hook("verify", PeerVerificationHookRefused, func() error { return v.Verify(ctx, chain, peer, got) })
+	})
 }
 
 // verifyPeerInbound runs the acceptor's side of the peer-verification
@@ -499,7 +512,7 @@ func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w W
 	if err := x.sent(writePeerProofFrame(x.stream, w, proof)); err != nil {
 		return err
 	}
-	return x.finish()
+	return x.finish(nil)
 }
 
 // peerProofInputs reads the two exporter values and the peer's verified
