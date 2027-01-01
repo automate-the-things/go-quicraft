@@ -9,9 +9,8 @@
   of it is data. Heartbeats, votes and log entries are not delayed. 0, the
   default, is no limit; a rate below 64 KB/s is refused. Upgrade every host that
   receives snapshots before you give a host that sends to it a rate.
-- `SnapshotSendRateTooLowError` (`ErrSnapshotSendRateTooLow`): a snapshot is not
-  sent when the rate cannot pass one of its frames in eight seconds. The error
-  names the rate that is needed. It is logged, and counted in
+- `SnapshotSendRateTooLowError`: a snapshot is not sent when the rate cannot pass
+  one of its frames in eight seconds. The error names the rate that is needed. It is logged, and counted in
   `IncMessagesDropped` with the new reason `snapshot_send_rate` (#2420).
 
 ### Changed
