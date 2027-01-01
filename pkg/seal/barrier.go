@@ -3850,10 +3850,16 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 //
 // An HKDFV3 blob without Parameters gets the barrier's own, for the epochs in
 // its KnownEpochs, so an embedder that copies the fields it knows loses nothing.
+// An HKDFV2 blob with an Algorithm of 0 gets the barrier's current one. An
+// epoch's algorithms are those of the cipher the barrier keeps for it, also when
+// a live reload left the epoch out of its record. An epoch above the current one
+// has those of the record's last entry, as a rotation gives it.
+//
 // Parameters that differ from the barrier's, and Parameters in a blob of another
 // version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
 // whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
-// barrier's for one of them; an Algorithm of 0 means the barrier's current one.
+// barrier's for one of them, and a blob of either version that names an epoch up
+// to the current one for which the barrier has neither a record nor a cipher.
 // An HKDFV3 blob whose Strategy is StrategyNone, or whose Algorithm is not the one
 // its record names for the current epoch, is refused as a load refuses it.
 // A refused blob is unchanged.
@@ -3888,18 +3894,22 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 			stamped.Parameters = own
 		}
 	}
+	if sealed.HKDFVersion == HKDFV2 && sealed.Algorithm == 0 {
+		stamped.Algorithm = b.algorithm
+	}
 	if err := checkStampedParameters(&stamped); err != nil {
 		return err
 	}
 	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(own) {
 		return ErrInvalidSealedParameters
 	}
-	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(sealed) {
+	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(&stamped) {
 		return ErrInvalidSealedParameters
 	}
 	if err := b.restampStateMACFromEnclaveLocked(ctx, &stamped); err != nil {
 		return err
 	}
+	sealed.Algorithm = stamped.Algorithm
 	sealed.Parameters, sealed.StateMAC = stamped.Parameters, stamped.StateMAC
 	return nil
 }
@@ -3950,15 +3960,11 @@ func (b *Barrier) recordForEpochsLocked(known []uint64) *Parameters {
 }
 
 // hasEarlierFormParametersLocked reports whether the barrier has, for every
-// epoch sealed names, the algorithms an HKDFV2 blob means: its Algorithm, or the
-// barrier's when it names none, with the default names. Caller must hold b.mu.
+// epoch sealed names, the algorithms an HKDFV2 blob means: its Algorithm, with
+// the default names. Caller must hold b.mu.
 func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
-	alg := sealed.Algorithm
-	if alg == 0 {
-		alg = b.algorithm
-	}
 	for _, epoch := range sealed.KnownEpochs {
-		if p, ok := b.epochParametersLocked(epoch); !ok || p.alg != alg || p.KDF != kdfNameHKDFSHA256 {
+		if p, ok := b.epochParametersLocked(epoch); !ok || p.alg != sealed.Algorithm || p.KDF != kdfNameHKDFSHA256 {
 			return false
 		}
 	}
