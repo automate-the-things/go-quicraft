@@ -1709,6 +1709,73 @@ func TestLookupDirectories_LinkLimit(t *testing.T) {
 	}
 }
 
+// TestRelocate_TooManyLinksRefused: a new path with more links than the system
+// follows, or with a link to itself, is refused with ErrInvalidOperation and
+// not with the lookup error of the system, wherever on the path the links
+// stand.
+func TestRelocate_TooManyLinksRefused(t *testing.T) {
+	levels := []struct{ name, link, rest string }{
+		{"DataDir", "new", ""},
+		{"Snapshots", "node/snapshots", ""},
+		{"ShardDir", "new/shard-1", "shard-1"},
+		{"ReplicaDir", "new/shard-1/shard-1/replica-1", "shard-1/shard-1/replica-1"},
+	}
+	// chain makes links in dir that lead to target one after the other and
+	// returns the last one.
+	chain := func(t *testing.T, dir, target string, links int) string {
+		t.Helper()
+		for i := range links {
+			name := filepath.Join(dir, fmt.Sprintf("link-%d", i+1))
+			if err := os.Symlink(target, name); err != nil {
+				t.Fatal(err)
+			}
+			target = name
+		}
+		return target
+	}
+	for _, records := range []string{"snapshot", "no snapshot", "none"} {
+		for _, level := range levels {
+			for _, cycle := range []bool{false, true} {
+				if records == "none" && level.name == "Snapshots" {
+					continue // DataDir "" is where such a replica starts
+				}
+				t.Run(fmt.Sprintf("%s/%s/cycle=%t", records, level.name, cycle), func(t *testing.T) {
+					root, d := newRelocateDirs(t)
+					old, apart, links := filepath.Join(root, "old"), filepath.Join(root, "apart"), filepath.Join(root, "links")
+					if records != "none" {
+						seedRelocateReplica(t, d, old, records == "snapshot")
+					}
+					for _, dir := range []string{links, engine.ReplicaSnapshotDir(
+						shardSnapshotBaseDir(d.node, old, relocateShard), relocateShard, relocateReplica)} {
+						if err := os.MkdirAll(dir, 0o750); err != nil {
+							t.Fatal(err)
+						}
+					}
+					copyTree(t, old, apart)
+					link := filepath.Join(root, filepath.FromSlash(level.link))
+					if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+						t.Fatal(err)
+					}
+					target := link
+					if !cycle {
+						target = chain(t, links, filepath.Join(apart, filepath.FromSlash(level.rest)), maxRelocateLinks)
+					}
+					if err := os.Symlink(target, link); err != nil {
+						t.Fatal(err)
+					}
+					h := newRelocateHost(t, d)
+					defer mustCloseHost(t, h)
+					dataDir := filepath.Join(root, "new")
+					if level.name == "Snapshots" {
+						dataDir = ""
+					}
+					assertRelocateRefused(t, h, dataDir)
+				})
+			}
+		}
+	}
+}
+
 func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
