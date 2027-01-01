@@ -179,8 +179,10 @@ commit. Two cases differ:
 - The draft was deleted. The next run gates and builds the tagged commit again
   under its existing tags. The new commit gets no version in that run; the next
   release contains it.
-- A higher version tag was pushed in between. The workflow looks only at the
-  highest tag, so a maintainer publishes the older draft by hand.
+- A higher alpha or stable version tag was pushed in between. The workflow
+  looks only at the highest tag that is not a release candidate, so a
+  maintainer publishes the older draft by hand. A higher candidate tag
+  (`-rc.N`) needs no such step: the next run still finishes the draft.
 
 ### What `release.yml` does with the tag
 

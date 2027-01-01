@@ -19,6 +19,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -123,9 +125,9 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 //     listener's unknown_ca alert, the result of its chain verification.
 //   - wrong-alpn offers another protocol. The client observes the listener's
 //     no_application_protocol alert.
-//   - tls12-only allows no version from TLS 1.3 on. The client observes its own
-//     TLS library's version error, made before it sends anything, so this case
-//     does not test the listener.
+//   - tls12-only allows TLS 1.2 and no other version. The client observes its
+//     own TLS library's version error, as QUIC needs TLS 1.3. The error is made
+//     before the client sends anything, so this case does not test the listener.
 //
 // Under TLS 1.3 the CLIENT finishes its handshake before the server has
 // verified the client certificate, so a successful dial does NOT mean
@@ -158,8 +160,16 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	wrongALPN := good.client.Clone()
 	wrongALPN.NextProtos = []string{"h3"}
 
+	// Both bounds: with the inherited minimum of TLS 1.3 the range would be
+	// empty, and any TLS stack refuses that, whether or not it speaks QUIC.
 	tls12 := good.client.Clone()
+	tls12.MinVersion = tls.VersionTLS12
 	tls12.MaxVersion = tls.VersionTLS12
+	// The library's error is the same for an empty range, so this tells the two
+	// apart: outside QUIC the configuration does offer a version.
+	if got := offeredTLSVersions(t, tls12); !slices.Equal(got, []uint16{tls.VersionTLS12}) {
+		t.Fatalf("the tls12-only client offers versions %#x outside QUIC, want only TLS 1.2", got)
+	}
 
 	// CONTROL FIRST: a correctly-configured peer IS admitted, so the negative
 	// cases below are verdicts rather than a blanket inability to connect.
@@ -241,13 +251,48 @@ func refusedByListener(alert quic.TransportErrorCode) func(error) error {
 // refusedByOwnTLSVersion checks that err is the local error of a client whose
 // configuration allows no TLS version that QUIC can use. crypto/tls has no
 // error value for it, and the alert code is the generic internal_error, so the
-// text decides.
+// text decides. A range that is empty even without QUIC gives the same text.
 func refusedByOwnTLSVersion(err error) error {
 	var te *quic.TransportError
 	if !errors.As(err, &te) || te.Remote || !strings.Contains(te.Error(), "no supported versions") {
 		return fmt.Errorf("got %v, want the client's own TLS version error", err)
 	}
 	return nil
+}
+
+// offeredTLSVersions returns the versions a client with cfg offers in the
+// ClientHello of a TLS connection without QUIC, or none when it sends no
+// ClientHello.
+func offeredTLSVersions(t *testing.T, cfg *tls.Config) []uint16 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testDialTimeout)
+	defer cancel()
+
+	cfg = cfg.Clone()
+	cfg.ServerName = "localhost" // quic-go takes it from the address it dials
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = serverConn.Close() }()
+	clientDone := make(chan error, 1)
+	go func() {
+		err := tls.Client(clientConn, cfg).HandshakeContext(ctx)
+		_ = clientConn.Close() // ends the server's read when no ClientHello was sent
+		clientDone <- err
+	}()
+
+	var offered []uint16
+	errSeen := errors.New("ClientHello seen")
+	serverErr := tls.Server(serverConn, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offered = slices.Clone(hello.SupportedVersions)
+			return nil, errSeen
+		},
+	}).HandshakeContext(ctx)
+	clientErr := <-clientDone
+	if !errors.Is(serverErr, errSeen) {
+		t.Logf("no ClientHello: client error %v, server error %v", clientErr, serverErr)
+	}
+	return offered
 }
 
 // dialAndWriteFrame dials target with cfg and writes one well-formed message

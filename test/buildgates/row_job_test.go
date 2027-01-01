@@ -20,7 +20,7 @@ import (
 )
 
 // rowJobTests is the Row job's own test, from the CI template plus the LOCAL
-// cases (R11 and R13 to R16) and F1: it reads the "Row check" step's python out of ci.yml and runs it
+// cases (R11 and R13 to R16; C1 to C7 are the template's R13 to R19) and F1: it reads the "Row check" step's python out of ci.yml and runs it
 // against a temporary git repository and a local labels API.
 const rowJobTests = "testdata/row-job-tests.py"
 

@@ -225,8 +225,27 @@ func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
 
 // TestSuiteTempDirNamesAnUnresolvableParent pins that a relative parent is
 // named, with the cause, when the working directory it depends on is gone. It
-// changes the working directory, so it is not parallel.
+// runs with the inherited TMPDIR and with a relative one, for which the test
+// must make its own directory's path absolute. It changes the working
+// directory, so it is not parallel.
 func TestSuiteTempDirNamesAnUnresolvableParent(t *testing.T) {
+	// Made here, as a subtest's t.TempDir would fix the parent of its later ones.
+	work, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("inherited TMPDIR", testUnresolvableParent)
+	t.Run("relative TMPDIR", func(t *testing.T) {
+		t.Chdir(work)
+		t.Setenv("TMPDIR", ".")
+		testUnresolvableParent(t)
+	})
+}
+
+// testUnresolvableParent is one case of
+// TestSuiteTempDirNamesAnUnresolvableParent.
+func testUnresolvableParent(t *testing.T) {
+	t.Helper()
 	// Absolute, as a relative TMPDIR makes t.TempDir relative too.
 	cwd, err := filepath.Abs(filepath.Join(t.TempDir(), "removed"))
 	if err != nil {
@@ -371,6 +390,8 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
 		{"testdata/ci-v186-tests.py", ci},
+		{"testdata/ci-v1920-tests.py", ci},
+		{"testdata/ci-third-party-tests.py", ci},
 		{"testdata/ci-download-timeout-tests.py"},
 		{"testdata/ci-docs-push-tests.py"},
 		{"testdata/spec-roadmap-check-tests.py"},
@@ -438,11 +459,11 @@ func workflowJSON(t *testing.T, path string) string {
 }
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
-// ci-template v1.78's job on a hosted ubuntu-latest runner, or on the light
-// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running the
-// wrappers that skip without python3 through
-// TEMPLATE_HARNESS_TEST, so the scripts never pass CI on a skip; CI Gate needs
-// it and checks it as code.
+// ci-template v1.78's job with CI_REQUIRE_PYTHON3=1, running the wrappers that
+// skip without python3 through TEMPLATE_HARNESS_TEST, so the scripts never pass
+// CI on a skip; CI Gate needs it and checks it as code. It never takes the light
+// pool (ci-template v1.95.0): it runs on the hosted ubuntu-latest runner on
+// github.com, and on `batch` anywhere else.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -454,7 +475,7 @@ func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 		t.Fatalf("%s has no template-harness job (ci-template v1.78)", ciWorkflowPath)
 	}
 	for _, want := range []string{
-		"\n    runs-on: ${{ " + lightRunsOn + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+		"\n    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 		"\n      CI_REQUIRE_PYTHON3: '1'\n",
 		`eval "go test -count=1 -v ${TEMPLATE_HARNESS_TEST}"`,
 	} {

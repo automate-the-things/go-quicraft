@@ -598,9 +598,11 @@ type raft struct {
 	// Followers send their in-memory log size to the leader every
 	// election timeout.
 	rateLimitTick int
-	// rateLimitReportedFull is true when the last report this follower
-	// sent while quiesced named more bytes than its limit, so it owes the
-	// leader one more report once it is below (tickQuiescedRateLimit).
+	// rateLimitReportedFull is true from a report, quiesced or not, that
+	// named more bytes than this follower's limit until one that named less
+	// than the release level (server.InMemRateLimiter.BelowRelease). While
+	// it is true a quiesced follower keeps reporting
+	// (tickQuiescedRateLimit). sendRateLimitMessage sets it.
 	rateLimitReportedFull bool
 
 	// PRNG for election jitter, seeded from crypto/rand.
@@ -4679,13 +4681,22 @@ func (r *raft) tickRateLimit() {
 }
 
 // tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
-// follower below its limit sends no report while quiesced, as before. One
-// above it keeps reporting at the same interval: the leader ticks its
-// limiter while quiesced too and drops a report after two intervals, so
-// without this a quiesced leader would admit proposals while this follower
-// is still full. Once below, the follower sends one more report, so the
-// leader need not wait for the full one to expire. A report is not activity:
-// the leader records it without leaving quiesce (handleLeaderRateLimit).
+// follower that has not been above its limit sends no report while quiesced.
+// One that has keeps reporting at the same interval until it holds less than
+// the release level (70 percent of the limit), and then reports once more.
+// The leader ticks its limiter while quiesced too and drops a report after
+// two intervals, so without the reports above the limit it would admit
+// proposals while this follower is still full; and it releases only below
+// the release level, so a report between the two is not the last one it
+// needs. A report is not activity: the leader records it without leaving
+// quiesce (handleLeaderRateLimit).
+//
+// The last report is sent within one election timeout of the follower
+// falling below the release level. The leader admits on its next tick after
+// that report, but not before it has refused for more than
+// server.ChangeTickThreshold ticks: with an election timeout shorter than
+// that, the limiter's own minimum decides. Only when every size it counts is
+// zero does it admit without that minimum.
 func (r *raft) tickQuiescedRateLimit() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return
@@ -4698,20 +4709,28 @@ func (r *raft) tickQuiescedRateLimit() {
 	if r.rateLimitTick >= r.electionTimeout {
 		r.rateLimitTick = 0
 		r.sendRateLimitMessage()
-		r.rateLimitReportedFull = full
 	}
 }
 
 // sendRateLimitMessage sends the local in-memory log size to the leader
-// via a RateLimit message. The Hint field carries the size.
+// via a RateLimit message. The Hint field carries the size, and
+// rateLimitReportedFull follows that same size: set over the limit, cleared
+// below the release level, and kept in between.
 func (r *raft) sendRateLimitMessage() {
 	if r.leaderID == noLeader {
 		return
 	}
+	held := r.rl.HeldBytes()
+	switch {
+	case held > r.rl.MaxSize():
+		r.rateLimitReportedFull = true
+	case r.rl.BelowRelease(held):
+		r.rateLimitReportedFull = false
+	}
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.HeldBytes(),
+		Hint: held,
 	})
 }
 
