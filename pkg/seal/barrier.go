@@ -3881,13 +3881,17 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 	}
 	// Stamp a copy, so a refusal leaves the caller's blob as it was.
 	stamped := *sealed
-	if sealed.HKDFVersion == HKDFV3 && sealed.Parameters == nil {
-		stamped.Parameters = b.params.forEpochs(sealed.KnownEpochs).record()
+	var own *Parameters
+	if sealed.HKDFVersion == HKDFV3 {
+		own = b.recordForEpochsLocked(sealed.KnownEpochs)
+		if sealed.Parameters == nil {
+			stamped.Parameters = own
+		}
 	}
 	if err := checkStampedParameters(&stamped); err != nil {
 		return err
 	}
-	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(b.params.forEpochs(sealed.KnownEpochs).record()) {
+	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(own) {
 		return ErrInvalidSealedParameters
 	}
 	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(sealed) {
@@ -3898,6 +3902,51 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 	}
 	sealed.Parameters, sealed.StateMAC = stamped.Parameters, stamped.StateMAC
 	return nil
+}
+
+// epochParametersLocked returns the algorithms the barrier has for epoch. For an
+// epoch the loaded blob names they are those of its record, which for a kept
+// cipher are the ones it was derived with: a live reload that changes them is
+// refused. For an epoch it does not name they are those of the cipher the barrier
+// keeps. An epoch above the current one continues the last entry, as a rotation
+// does. It reports false for any other epoch, also when an entry of the record
+// reaches over it. Caller must hold b.mu.
+func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
+	if _, named := b.knownEpochs[epoch]; named || epoch > b.epoch {
+		return b.params.at(epoch)
+	}
+	if _, kept := b.ciphers[epoch]; kept {
+		return b.cipherParams.at(epoch)
+	}
+	return epochAlgorithms{}, false
+}
+
+// recordForEpochsLocked returns the record of a blob that names the known
+// epochs, or nil when the barrier has no algorithms for one of them. It leaves
+// out an epoch 0, which no record describes. Caller must hold b.mu.
+func (b *Barrier) recordForEpochsLocked(known []uint64) *Parameters {
+	p := &Parameters{StateMAC: b.params.stateMAC}
+	var previous uint64
+	for _, epoch := range slices.Sorted(slices.Values(known)) {
+		if epoch == 0 {
+			continue
+		}
+		a, ok := b.epochParametersLocked(epoch)
+		if !ok {
+			return nil
+		}
+		e, n := a.EpochParameters, len(p.Epochs)
+		if n == 0 || p.Epochs[n-1].AEAD != e.AEAD || p.Epochs[n-1].KDF != e.KDF {
+			// The entries come from two records, so this one can start at or
+			// below an epoch that has other algorithms.
+			if n > 0 && e.From <= previous {
+				e.From = epoch
+			}
+			p.Epochs = append(p.Epochs, e)
+		}
+		previous = epoch
+	}
+	return p
 }
 
 // hasEarlierFormParametersLocked reports whether the barrier has, for every
