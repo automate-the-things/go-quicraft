@@ -1259,6 +1259,33 @@ are not reached. As a complementary guard at the config boundary,
 `MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0 selects the default. The 5 s
 ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
+**Transfer liveness:** three bounds end a transfer that does not move on. Each
+chunk frame must arrive within 30 s (`config.SnapshotChunkReadTimeout`). After
+the first minute a transfer must have moved at least 4 KB/s on average
+(`minSnapshotReceiveBytesPerSec`). And the whole transfer has a limit
+(`transferLimit`), the longer of two: what the declared work takes at
+`MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour
+(`transferBudget`), and 16 s for each declared chunk, which can pass the hour.
+The second is there for a host that paces what it sends: a chunk carries what
+its rate passes in one second, and one of eight transfers gets every eighth, so
+16 s is twice what an honest chunk takes. The declared count is bounded by
+`maxAdmissibleChunkCount`, so the limit is too.
+
+**Send rate:** `MaxSnapshotSendRate` puts everything a host sends in snapshots
+under one `snapshotSendBudget`, `SendSnapshotStreaming` and `SendSnapshot`
+alike. A transfer first takes one of eight turns; a ninth waits before it opens
+its stream, until a turn is free or the transport closes. Before each chunk the
+transfer waits until the rate has passed that frame. The transfers take the rate
+in pieces of about one second each, one behind the other, so they share it
+evenly, and when one ends the others get its part. The wait holds no lock, and
+the write deadline of a chunk starts after it. Snapshots have streams of their
+own, so heartbeats, votes and log entries never wait for the budget. A snapshot
+producer asks `SnapshotSendChunkSize` once for each transfer: the header
+declares the number of chunks before the first one is sent. With the setting at
+0 there is no budget, no turn and no wait.
+
+Source: `pkg/internal/transport/snapshot_send_rate.go`
+
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
 `charged` to the memory budgets on all exit paths, including early returns
 on error. Without this, early returns after processing N>0 chunks would
@@ -1801,6 +1828,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `MaxStreamsPerConnection`       | int           | 256            | Concurrent inbound data-stream goroutines per connection |
 | `StreamReadIdleTimeout`         | time.Duration | 30 s           | Idle re-check interval at a clean frame boundary; not a stream lifetime |
 | `MaxSnapshotReceiveRate`        | int64         | 256 MB/s       | Inbound bandwidth of each snapshot transfer, not of the host; non-zero values below 64 KB/s are rejected |
+| `MaxSnapshotSendRate`           | int64         | 0 (no limit)   | Outbound snapshot bandwidth of the whole host, shared evenly by at most 8 transfers at once; non-zero values below 64 KB/s are rejected |
 | `MaxConcurrentSnapshotReceives` | int           | 4              | Parallel inbound snapshot transfers  |
 | `MaxSnapshotReceiveMemory`      | int64         | 1 GB           | Total in-flight snapshot chunk budget |
 | `MaxMessageReceiveMemory`       | int64         | 512 MB (derived) | Aggregate in-flight message-frame heap budget (each frame charged at 8x its wire length plus decompression delta); zero derives `MessageReceiveBudgetFrames` x 128 MB; below 128 MB is rejected; also derives the QUIC per-connection receive window |
