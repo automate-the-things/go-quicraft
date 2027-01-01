@@ -1248,6 +1248,77 @@ func TestEarlierForm_StaysWithoutAPersister(t *testing.T) {
 	}
 }
 
+// checkEarlierForm reports a sealed root key that is not an HKDFV2 one which
+// records alg and has no record of algorithms.
+func checkEarlierForm(t *testing.T, what string, k *SealedRootKey, alg SymmetricAlgorithm) {
+	t.Helper()
+	if k.HKDFVersion != HKDFV2 || k.Parameters != nil || k.Algorithm != alg {
+		t.Errorf("%s: version %d, algorithm %d and record %+v, want version %d, algorithm %d and no record",
+			what, k.HKDFVersion, k.Algorithm, k.Parameters, HKDFV2, alg)
+	}
+}
+
+// TestEarlierForm_WithoutAnAlgorithmKeepsItsForm checks that a cipher nothing
+// has proven is never written down: the right setting opens the data after an
+// unseal with the wrong one.
+func TestEarlierForm_WithoutAnAlgorithmKeepsItsForm(t *testing.T) {
+	ctx := context.Background()
+	plaintext := []byte("written under AES-128-GCM")
+	current, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	current.Algorithm = 0
+	unrecorded := earlierForm(t, s, 1, current)
+
+	var writes []*SealedRootKey
+	load := func(alg SymmetricAlgorithm, k *SealedRootKey) *Barrier {
+		cfg := DefaultBarrierConfig(1)
+		cfg.Algorithm = alg
+		cfg.StatePersister = func(k *SealedRootKey) error {
+			writes = append(writes, cloneSealedRootKey(k))
+			return nil
+		}
+		b := MustNewBarrier(cfg)
+		if err := b.SetSealedRootKey(k); err != nil {
+			t.Fatalf("SetSealedRootKey with %s configured: %v", alg, err)
+		}
+		if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+			t.Fatalf("Unseal with %s configured: %v", alg, err)
+		}
+		return b
+	}
+
+	wrong := load(AlgAES256GCM, unrecorded) // claims, then rotates
+	claimed := wrong.SealedRootKeyData()
+	lower := cloneSealedRootKey(claimed)
+	lower.LoadGeneration--
+	restampUnchecked(t, s, 1, lower)
+	if err := wrong.SetSealedRootKey(lower); err != nil {
+		t.Fatalf("SetSealedRootKey below the claim: %v", err)
+	}
+	stamped := cloneSealedRootKey(claimed)
+	stamped.StateMAC = nil
+	if err := wrong.StampSealedStateMAC(ctx, stamped); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	checkEarlierForm(t, "the stamped blob", stamped, 0)
+	if len(writes) != 3 {
+		t.Fatalf("%d writes, want the claim, the rotation and the carried claim", len(writes))
+	}
+
+	right := load(AlgAES128GCM, writes[len(writes)-1])
+	mustDecrypt(t, right, ct, plaintext)
+	if n, err := right.PurgeEpochsBefore(ctx, right.CurrentEpoch()); err != nil || n == 0 {
+		t.Fatalf("PurgeEpochsBefore = %d, %v, want epochs purged", n, err)
+	}
+	for i, k := range writes {
+		checkEarlierForm(t, fmt.Sprintf("write %d", i), k, 0)
+	}
+	for _, b := range []*Barrier{wrong, right} {
+		if b.hkdfVersion != b.sealed.HKDFVersion {
+			t.Errorf("the barrier derives with version %d and holds a version %d key", b.hkdfVersion, b.sealed.HKDFVersion)
+		}
+	}
+}
+
 // TestParameters_JSON checks the stored names of the fields, and that a sealed
 // root key without a record stores no field for it.
 func TestParameters_JSON(t *testing.T) {
