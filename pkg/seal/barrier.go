@@ -2379,14 +2379,15 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 	return b.decryptLocked(dst, ciphertext, aead, alg, contextAAD)
 }
 
-// epochCipherLocked returns the cipher of a known epoch and the AEAD its
-// parameters name. Caller must hold at least b.mu.RLock().
+// epochCipherLocked returns the cipher the barrier holds for epoch and the AEAD
+// that cipher was derived for. The loaded record may no longer name the epoch.
+// Caller must hold at least b.mu.RLock().
 func (b *Barrier) epochCipherLocked(epoch uint64) (cipher.AEAD, SymmetricAlgorithm, bool) {
 	aead, ok := b.ciphers[epoch]
 	if !ok {
 		return nil, 0, false
 	}
-	p, ok := b.params.at(epoch)
+	p, ok := b.cipherParams.at(epoch)
 	return aead, p.alg, ok
 }
 
