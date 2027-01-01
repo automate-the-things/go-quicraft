@@ -496,6 +496,10 @@ type QUICTransport struct {
 	// outstanding calls, or nil without a hook.
 	peerVerifier PeerVerifier
 
+	// peerAuthenticator is Config.PeerAuthenticator bounded likewise, or nil.
+	// At most one of the two hooks is set (Config.Validate).
+	peerAuthenticator PeerAuthenticator
+
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
 	// rate by one authenticated peer, and slog's default handler writes
@@ -754,6 +758,7 @@ func NewQUICTransport(
 	t.snapshotRecv.metrics = cfg.Metrics
 	t.revocationChecker = checker
 	t.peerVerifier = boundPeerVerifier(cfg.PeerVerifier, maxPeerHookCalls)
+	t.peerAuthenticator = boundPeerAuthenticator(cfg.PeerAuthenticator, maxPeerHookCalls)
 
 	return t, nil
 }

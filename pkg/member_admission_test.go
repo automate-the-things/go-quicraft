@@ -6,71 +6,25 @@ package quicraft
 import (
 	"bytes"
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
-	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
-	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
-const (
-	// memberCheckLeader is the voter that leads every shard of these tests: no
-	// voter campaigns by timeout, and this one is told to.
-	memberCheckLeader uint64 = 1
-	// memberCheckWait bounds each wait for something that must happen.
-	memberCheckWait = 30 * time.Second
-)
+// memberCheckLeader is the voter that leads every shard of these tests: no voter
+// campaigns by timeout, and this one is told to.
+const memberCheckLeader uint64 = 1
 
 // errAdmissionRefused is what a check of these tests refuses with.
 var errAdmissionRefused = errors.New("refused by the test's check")
-
-// admissionRecorder is a MemberAdmission check that keeps what it was asked.
-type admissionRecorder struct {
-	// decide answers the check; nil admits every entry.
-	decide func(ForwardedEntry) error
-
-	mu    sync.Mutex
-	asked []ForwardedEntry
-}
-
-func (r *admissionRecorder) check(e ForwardedEntry) error {
-	e.Command = bytes.Clone(e.Command)
-	r.mu.Lock()
-	r.asked = append(r.asked, e)
-	r.mu.Unlock()
-	if r.decide == nil {
-		return nil
-	}
-	return r.decide(e)
-}
-
-// matching returns the entries asked about that match reports true for.
-func (r *admissionRecorder) matching(match func(ForwardedEntry) bool) []ForwardedEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []ForwardedEntry
-	for _, e := range r.asked {
-		if match(e) {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-// about returns the entries asked about that carry cmd.
-func (r *admissionRecorder) about(cmd []byte) []ForwardedEntry {
-	return r.matching(func(e ForwardedEntry) bool { return bytes.Equal(e.Command, cmd) })
-}
 
 // refuseCommands refuses the entries that carry one of cmds.
 func refuseCommands(cmds ...[]byte) func(ForwardedEntry) error {
@@ -242,15 +196,6 @@ func (c *memberCheckCluster) fromObserver(to uint64, groups ...[]proto.Entry) {
 	h.transport.Send(msgs)
 }
 
-// commandEntries is one EntryNormal for each command.
-func commandEntries(cmds ...[]byte) []proto.Entry {
-	entries := make([]proto.Entry, 0, len(cmds))
-	for _, cmd := range cmds {
-		entries = append(entries, proto.Entry{Type: proto.EntryNormal, Key: nextRequestKey(), Cmd: cmd})
-	}
-	return entries
-}
-
 // requireAsked requires check to have been asked about cmd exactly once, for an
 // entry of kind that replica from, with role, sent.
 func requireAsked(t *testing.T, r *admissionRecorder, cmd []byte, from uint64, role ReplicaRole, kind EntryKind) {
@@ -416,67 +361,6 @@ func TestMemberAdmission_OwnProposalIsNotAsked(t *testing.T) {
 	requireAsked(t, c.checks[memberCheckLeader], followerCmd, follower, ReplicaRoleVoter, EntryKindCommand)
 }
 
-// admissionRig is identityRig with replica 1 a voter, replica 4 an observer,
-// and check set on the handler. The returned function hands the handler one
-// Propose message of replica 4 and returns what reached the engine.
-func admissionRig(t *testing.T, check func(ForwardedEntry) error) (func(entries []proto.Entry) []proto.Message, *dropReasonMetrics) {
-	t.Helper()
-	const addr = "10.0.0.4:5000"
-	eng, h, metrics := identityRig(t, proto.Membership{
-		Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
-		Observers:  map[uint64]string{observerID: addr},
-		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
-	})
-	h.admitEntry = check
-	return func(entries []proto.Entry) []proto.Message {
-		t.Helper()
-		if err := h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{{
-			Type: proto.Propose, ShardID: 1, From: observerID, To: 1, Entries: entries,
-		}}}, certCoveringAs("spki:four", addr)); err != nil {
-			t.Fatalf("HandleMessage: %v", err)
-		}
-		return eng.delivered
-	}, metrics
-}
-
-// A check that panics refuses the entry it was asked about and no other. A
-// message with no entry left still reaches the leader, which it wakes.
-func TestMemberAdmission_PanicRefuses(t *testing.T) {
-	check := func(e ForwardedEntry) error {
-		if string(e.Command) == "panic" {
-			panic("a check with a defect")
-		}
-		return nil
-	}
-
-	t.Run("one entry of three", func(t *testing.T) {
-		deliver, metrics := admissionRig(t, check)
-		sent := commandEntries([]byte("first"), []byte("panic"), []byte("last"))
-		got := deliver(sent)
-		if len(got) != 1 || len(got[0].Entries) != 2 ||
-			string(got[0].Entries[0].Cmd) != "first" || string(got[0].Entries[1].Cmd) != "last" {
-			t.Fatalf("delivered %+v, want one message with the first and the last entry", got)
-		}
-		if string(sent[1].Cmd) != "panic" {
-			t.Error("the entries of the received message were changed in place")
-		}
-		if reason := metrics.lastReason(); reason != "refused_entry" {
-			t.Errorf("drop reason %q, want refused_entry", reason)
-		}
-	})
-
-	t.Run("the only entry", func(t *testing.T) {
-		deliver, metrics := admissionRig(t, check)
-		got := deliver(commandEntries([]byte("panic")))
-		if len(got) != 1 || len(got[0].Entries) != 0 {
-			t.Fatalf("delivered %+v, want one message without an entry", got)
-		}
-		if reason := metrics.lastReason(); reason != "refused_entry" {
-			t.Errorf("drop reason %q, want refused_entry", reason)
-		}
-	})
-}
-
 // The check sees the command as it was proposed on a shard that compresses its
 // entries, because the leader compresses one only after it accepted it.
 func TestMemberAdmission_CommandIsTheOriginalWithEntryCompressionOn(t *testing.T) {
@@ -510,206 +394,30 @@ func TestMemberAdmission_CommandIsTheOriginalWithEntryCompressionOn(t *testing.T
 	}
 }
 
-// An entry whose type no member may forward is taken out before the check, and
-// is not decompressed for it.
-func TestMemberAdmission_CompressedForwardedEntryRefusedUnasked(t *testing.T) {
-	for name, entryType := range map[string]uint64{
-		"compressed command":           proto.EntryNormal | proto.EntryCompressFlag,
-		"compressed membership change": proto.EntryConfigChange | proto.EntryCompressFlag,
-		"reserved bit":                 proto.EntryNormal | 1<<63,
-		"initial membership":           proto.EntryInitialMembership,
-		"witness metadata":             proto.EntryMetadata,
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := &admissionRecorder{}
-			deliver, metrics := admissionRig(t, r.check)
-			entries := commandEntries([]byte("first"), []byte("marked"), []byte("last"))
-			entries[1].Type = entryType
-			got := deliver(entries)
-			if len(got) != 1 || len(got[0].Entries) != 2 ||
-				string(got[0].Entries[0].Cmd) != "first" || string(got[0].Entries[1].Cmd) != "last" {
-				t.Fatalf("delivered %+v, want one message with the first and the last entry", got)
-			}
-			if asked := r.matching(func(ForwardedEntry) bool { return true }); len(asked) != 2 {
-				t.Errorf("the check was asked %d times, want 2", len(asked))
-			}
-			if n := len(r.about([]byte("marked"))); n != 0 {
-				t.Errorf("the check was asked %d times about the marked entry", n)
-			}
-			if reason := metrics.lastReason(); reason != "refused_entry" {
-				t.Errorf("drop reason %q, want refused_entry", reason)
-			}
-		})
+// The check of a host gets the verified certificate of the member that sent the
+// entry.
+func TestMemberAdmission_HostCheckSeesTheSendersCertificate(t *testing.T) {
+	c := newCheckedCluster(t, config.NoCompression, nil)
+	cmd := admissionPut(t, "who-sent-it", "1")
+	c.fromObserver(memberCheckLeader, commandEntries(cmd))
+	c.waitInEveryLog(cmd)
+
+	requireAsked(t, c.checks[memberCheckLeader], cmd, observerID, ReplicaRoleObserver, EntryKindCommand)
+	peer := c.checks[memberCheckLeader].about(cmd)[0].Peer
+	if got := NodeIdentityFromCertificate(peer); got != c.ids[observerID] {
+		t.Errorf("the check was given the certificate of %q, want the observer's %q", got, c.ids[observerID])
 	}
 }
 
-// peerRecorder is a transport handler that keeps the certificate each call
-// came with.
-type peerRecorder struct {
-	messages, headers, snapshots chan *x509.Certificate
-}
-
-func (p *peerRecorder) HandleMessage(_ proto.MessageBatch, peer transport.PeerAuth) error {
-	p.messages <- peer.Certificate
-	return nil
-}
-
-func (p *peerRecorder) HandleSnapshot(_ []proto.SnapshotChunk, peer transport.PeerAuth) error {
-	p.snapshots <- peer.Certificate
-	return nil
-}
-
-func (p *peerRecorder) AuthorizeSnapshot(_, _, _, _ uint64, peer transport.PeerAuth) error {
-	p.headers <- peer.Certificate
-	return nil
-}
-
-// The certificate a check is given is the verified leaf of the connection the
-// message came on; the transport gives a snapshot stream's the same way.
-func TestMemberAdmission_CheckSeesTheConnectionsCertificate(t *testing.T) {
-	t.Run("message", func(t *testing.T) {
-		c := newCheckedCluster(t, config.NoCompression, nil)
-		cmd := admissionPut(t, "who-sent-it", "1")
-		c.fromObserver(memberCheckLeader, commandEntries(cmd))
-		c.waitInEveryLog(cmd)
-
-		requireAsked(t, c.checks[memberCheckLeader], cmd, observerID, ReplicaRoleObserver, EntryKindCommand)
-		peer := c.checks[memberCheckLeader].about(cmd)[0].Peer
-		if got := NodeIdentityFromCertificate(peer); got != c.ids[observerID] {
-			t.Errorf("the check was given the certificate of %q, want the observer's %q", got, c.ids[observerID])
-		}
-	})
-
-	t.Run("transport", func(t *testing.T) {
-		leaves := testpki.NewCA(t).Leaves(t, 2)
-		rec := &peerRecorder{
-			messages:  make(chan *x509.Certificate, 16),
-			headers:   make(chan *x509.Certificate, 16),
-			snapshots: make(chan *x509.Certificate, 16),
-		}
-		var transports [2]*transport.QUICTransport
-		var registries [2]*registry.Registry
-		for i := range transports {
-			mtls := transport.MTLSConfig(*leaves[i])
-			registries[i] = registry.NewRegistry()
-			tr, err := transport.NewQUICTransport(transport.Config{
-				ListenAddress: "127.0.0.1:0",
-				DeploymentID:  1,
-				MTLSConfig:    &mtls,
-				DialTimeout:   memberCheckWait,
-			}, rec, registries[i])
-			if err != nil {
-				t.Fatalf("NewQUICTransport[%d]: %v", i, err)
-			}
-			t.Cleanup(func() { _ = tr.Stop() })
-			if err := tr.Start(); err != nil {
-				t.Fatalf("Start[%d]: %v", i, err)
-			}
-			transports[i] = tr
-		}
-		sender, receiver := transports[0], transports[1]
-		registries[0].Register(1, 2, receiver.Addr().String())
-		registries[1].Register(1, 1, sender.Addr().String())
-
-		sender.Send([]proto.Message{{
-			Type: proto.Propose, ShardID: 1, ReplicaID: 1, From: 1, To: 2,
-			Entries: commandEntries([]byte("command")),
-		}})
-		if err := sender.SendSnapshotStreaming(transport.SnapshotHeader{
-			ShardID: 1, ReplicaID: 2, From: 1, Index: 200, Term: 10, ChunkCount: 1,
-		}, func(emit func(proto.SnapshotChunk) error) error {
-			return emit(proto.SnapshotChunk{
-				BinVer: proto.WireVersion, ShardID: 1, ReplicaID: 2, From: 1,
-				Index: 200, Term: 10, ChunkCount: 1, Data: []byte("chunk"),
-			})
-		}); err != nil {
-			t.Fatalf("SendSnapshotStreaming: %v", err)
-		}
-
-		want := sender.LocalNodeIdentity()
-		for name, calls := range map[string]chan *x509.Certificate{
-			"HandleMessage": rec.messages, "AuthorizeSnapshot": rec.headers, "HandleSnapshot": rec.snapshots,
-		} {
-			select {
-			case peer := <-calls:
-				if got := NodeIdentityFromCertificate(peer); got != want {
-					t.Errorf("%s was given the certificate of %q, want the sender's %q", name, got, want)
-				}
-			case <-time.After(memberCheckWait):
-				t.Errorf("%s was never called", name)
-			}
-		}
-	})
-}
-
-// Without a check the gate hands a Propose message on as it came, with the
-// entries Raft itself refuses, and an observer's proposal commits.
-func TestMemberAdmission_NoCheckChangesNothing(t *testing.T) {
-	t.Run("message", func(t *testing.T) {
-		deliver, metrics := admissionRig(t, nil)
-		sent := commandEntries([]byte("first"), []byte("marked"), []byte("last"))
-		sent[1].Type |= proto.EntryCompressFlag
-		got := deliver(sent)
-		if len(got) != 1 || len(got[0].Entries) != len(sent) || &got[0].Entries[0] != &sent[0] {
-			t.Fatalf("delivered %+v, want the message with the entries it came with", got)
-		}
-		if reason := metrics.lastReason(); reason != "" {
-			t.Errorf("drop reason %q, want none", reason)
-		}
-	})
-
-	t.Run("cluster", func(t *testing.T) {
-		c := newMemberCheckCluster(t, config.NoCompression, func(uint64) MemberAdmission { return MemberAdmission{} })
-		cmd := admissionPut(t, "unchecked", "1")
-		ctx, cancel := context.WithTimeout(t.Context(), memberCheckWait)
-		defer cancel()
-		if _, err := c.host(observerID).SyncPropose(ctx, observerShard, cmd); err != nil {
-			t.Fatalf("SyncPropose on the observer: %v", err)
-		}
-		c.waitInEveryLog(cmd)
-	})
-}
-
-func TestForwardedEntryKind(t *testing.T) {
-	const client = 7
-	for _, tc := range []struct {
-		name  string
-		entry proto.Entry
-		want  EntryKind
-	}{
-		{"command", proto.Entry{Type: proto.EntryNormal, Cmd: []byte("x")}, EntryKindCommand},
-		{"empty command", proto.Entry{Type: proto.EntryNormal}, EntryKindCommand},
-		{"encoded command", proto.Entry{Type: proto.EntryEncodedEntry, Cmd: []byte("x")}, EntryKindCommand},
-		{"command of a session", proto.Entry{
-			Type: proto.EntryNormal, ClientID: client, SeriesID: 1, Cmd: []byte("x"),
-		}, EntryKindCommand},
-		{"session registered", proto.Entry{
-			Type: proto.EntryNormal, ClientID: client, SeriesID: proto.SessionSeriesIDForRegister,
-		}, EntryKindSession},
-		{"session closed", proto.Entry{
-			Type: proto.EntryNormal, ClientID: client, SeriesID: proto.SessionSeriesIDForUnregister,
-		}, EntryKindSession},
-		{"membership change", proto.Entry{Type: proto.EntryConfigChange, Cmd: []byte("x")}, EntryKindMembershipChange},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, ok := forwardedEntryKind(&tc.entry); !ok || got != tc.want {
-				t.Errorf("forwardedEntryKind = %q, %v; want %q, true", got, ok, tc.want)
-			}
-		})
+// A MemberAdmission with no check set is the same as no option: what an observer
+// proposes commits on every member.
+func TestMemberAdmission_EmptyAdmissionChangesNothing(t *testing.T) {
+	c := newMemberCheckCluster(t, config.NoCompression, func(uint64) MemberAdmission { return MemberAdmission{} })
+	cmd := admissionPut(t, "unchecked", "1")
+	ctx, cancel := context.WithTimeout(t.Context(), memberCheckWait)
+	defer cancel()
+	if _, err := c.host(observerID).SyncPropose(ctx, observerShard, cmd); err != nil {
+		t.Fatalf("SyncPropose on the observer: %v", err)
 	}
-}
-
-func TestForwarderRole(t *testing.T) {
-	ms := proto.Membership{
-		Addresses: map[uint64]string{1: "a"},
-		Observers: map[uint64]string{2: "b"},
-		Witnesses: map[uint64]string{3: "c"},
-	}
-	for id, want := range map[uint64]ReplicaRole{
-		1: ReplicaRoleVoter, 2: ReplicaRoleObserver, 3: ReplicaRoleWitness, 4: ReplicaRoleUnknown,
-	} {
-		if got := forwarderRole(ms, id); got != want {
-			t.Errorf("replica %d has role %q, want %q", id, got, want)
-		}
-	}
+	c.waitInEveryLog(cmd)
 }

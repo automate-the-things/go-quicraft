@@ -22,18 +22,32 @@ type dropTypeDeliverer struct {
 	// dropType is the proto message type to discard; notDropping passes all.
 	dropType atomic.Uint64
 	dropped  atomic.Uint64
+	// readRejects counts the ReadIndexResp with Reject set that arrived: the
+	// refusals of reads this host forwarded.
+	readRejects atomic.Uint64
 }
 
 // notDropping is no proto message type.
 const notDropping = ^uint64(0)
 
 func (d *dropTypeDeliverer) DeliverMessage(shardID uint64, msg proto.Message) bool {
+	if msg.Type == proto.ReadIndexResp && msg.Reject {
+		d.readRejects.Add(1)
+	}
 	if msg.Type == d.dropType.Load() {
 		d.dropped.Add(1)
 		return true
 	}
 	return d.engineDeliverer.DeliverMessage(shardID, msg)
 }
+
+// filteredElectionTimeout is the election timeout steadyElections sets, in
+// wall-clock time.
+const filteredElectionTimeout = closeHandoffElectionRTT * transferRTTMillis * time.Millisecond
+
+// steadyElections sets an election timeout of one second, long enough that a
+// loaded machine does not start an election in the middle of a check.
+func steadyElections(cfg *config.Config) { cfg.ElectionRTT = closeHandoffElectionRTT }
 
 // newDropTypeCluster is a filteredCluster with a dropTypeDeliverer in front of
 // every host's engine, armed with dropType before any shard starts. The shard's
@@ -47,7 +61,7 @@ func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dro
 		drops[i] = &dropTypeDeliverer{engineDeliverer: eng}
 		drops[i].dropType.Store(dropType)
 		return drops[i]
-	}, func(scfg *config.Config) { scfg.ElectionRTT = closeHandoffElectionRTT })
+	}, steadyElections)
 	return c, drops
 }
 
@@ -184,10 +198,12 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 	}
 }
 
-// A leader that has committed no entry of its term refuses a linearizable
-// read at once with the retryable ErrReadIndexNotReady, on the leader and,
-// for a forwarded read, on a follower. With replication running again the
-// same reads are served.
+// Before an entry of the term commits, a linearizable read is refused at once
+// with the retryable ErrReadIndexNotReady: by the leader for its own read, and
+// by a follower itself, which forwards nothing. With replication running
+// again the same reads are served, and a read the follower then forwards to a
+// leader in the middle of a transfer is refused by that leader, which the
+// follower's caller sees as the same error.
 func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 	c, drops := newDropTypeCluster(t, proto.Replicate)
 	readers := map[string]func(leaderID uint64) *Host{
@@ -208,12 +224,61 @@ func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 			t.Errorf("SyncRead on the %s took %v to be refused, want well before its %v deadline", name, took, readTTL)
 		}
 	}
-	for _, d := range drops {
+	for i, d := range drops {
+		if n := d.readRejects.Load(); n != 0 {
+			t.Errorf("host %d received %d refusals of forwarded reads before a commit in the term, want none forwarded", i+1, n)
+		}
 		d.dropType.Store(notDropping)
 	}
 	leaderID, _ := c.agreedLeader(transferWait)
 	for name, reader := range readers {
 		awaitSyncReadServed(t, reader(leaderID), name+" after replication resumed")
+	}
+
+	assertForwardedReadRefused(t, c, drops)
+}
+
+// assertForwardedReadRefused has a leader refuse a read another replica
+// forwarded: the leader is held in a transfer whose TimeoutNow is dropped, and
+// the replica that is neither leader nor target reads. A transfer that ends
+// before the read reaches the leader leaves the read served, so the pair is
+// repeated until a read is refused.
+func assertForwardedReadRefused(t *testing.T, c *transferCluster, drops []*dropTypeDeliverer) {
+	t.Helper()
+	for _, d := range drops {
+		d.dropType.Store(proto.TimeoutNow)
+	}
+	defer func() {
+		for _, d := range drops {
+			d.dropType.Store(notDropping)
+		}
+	}()
+	var err error
+	if !waitUntil(transferWait, func() bool {
+		leaderID, _ := c.agreedLeader(transferWait)
+		target, reader := leaderID%3+1, (leaderID+1)%3+1
+		h, rejects := c.hosts[reader-1], &drops[reader-1].readRejects
+		// The reader has seen a commit of the term, so it forwards.
+		awaitSyncReadServed(t, h, "reader before the transfer")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		lost := drops[target-1].dropped.Load()
+		if err = c.hosts[leaderID-1].RequestLeaderTransfer(ctx, transferShard, target); err != nil {
+			return false
+		}
+		if !waitUntil(filteredElectionTimeout, func() bool { return drops[target-1].dropped.Load() != lost }) {
+			err = errors.New("no TimeoutNow reached the transfer target")
+			return false
+		}
+		before := rejects.Load()
+		_, err = h.SyncRead(ctx, transferShard, []byte("absent"))
+		return errors.Is(err, ErrReadIndexNotReady) && rejects.Load() != before
+	}) {
+		t.Fatalf("no forwarded read was refused by a leader in a transfer with ErrReadIndexNotReady, last result: %v", err)
+	}
+	if !Temporary(err) {
+		t.Errorf("forwarded read: Temporary(%v) = false, want true", err)
 	}
 }
 

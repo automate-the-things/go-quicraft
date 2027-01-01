@@ -18,11 +18,61 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
+
+// startLostQuorumShard starts shard 1 on h, makes its only replica lead and
+// adds the unreachable replica 2. The add commits under the one-voter
+// configuration; after it every commit and read needs replica 2. On return no
+// request is pending and the published diagnostics include the add.
+func startLostQuorumShard(t *testing.T, h *Host) *engine.Node {
+	t.Helper()
+	scfg := testSteadyShardConfig(1, 1)
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	electSteadyLeader(t, h, 1)
+
+	addCtx, addCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer addCancel()
+	rs, err := h.RequestAddNode(addCtx, 1, 2, "127.0.0.1:9999", 0)
+	if err != nil {
+		t.Fatalf("RequestAddNode: %v", err)
+	}
+	select {
+	case r := <-rs.ResultC():
+		if r.Err != nil {
+			t.Fatalf("RequestAddNode result: %v", r.Err)
+		}
+	case <-addCtx.Done():
+		t.Fatal("RequestAddNode did not complete")
+	}
+	rs.Release()
+	// deliverProposal completes the result before it decrements pendingOps,
+	// so wait for the membership operation's count to drain before the
+	// callers start.
+	drainDeadline := time.Now().Add(10 * time.Second)
+	for h.pendingOps.Load() != 0 {
+		if time.Now().After(drainDeadline) {
+			t.Fatalf("pending ops = %d after RequestAddNode, want 0", h.pendingOps.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The snapshot that lists replica 2 was taken after the add applied, so the
+	// last index read from it or from a later one counts the add.
+	node := h.engine.GetNode(1)
+	if !waitUntil(10*time.Second, func() bool { return len(node.ReplicaProgress()) == 1 }) {
+		t.Fatalf("replica progress = %v, want replica 2 only", node.ReplicaProgress())
+	}
+	return node
+}
 
 // TestHostClose_CloseInflight_LostQuorum is #796: Close must end every
 // request pending on a shard that has lost quorum. The shard is a
@@ -53,52 +103,48 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 			_ = h.Close()
 		}
 	}()
-	scfg := testSteadyShardConfig(1, 1)
-	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
-		t.Fatalf("StartShard: %v", err)
-	}
-	electSteadyLeader(t, h, 1)
-
-	// Lose quorum: the add commits under the one-voter configuration, after
-	// which the unreachable replica 2 is needed for every commit and read.
-	addCtx, addCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer addCancel()
-	rs, err := h.RequestAddNode(addCtx, 1, 2, "127.0.0.1:9999", 0)
-	if err != nil {
-		t.Fatalf("RequestAddNode: %v", err)
-	}
-	select {
-	case r := <-rs.ResultC():
-		if r.Err != nil {
-			t.Fatalf("RequestAddNode result: %v", r.Err)
-		}
-	case <-addCtx.Done():
-		t.Fatal("RequestAddNode did not complete")
-	}
-	rs.Release()
-	// deliverProposal completes the result before it decrements pendingOps,
-	// so wait for the membership operation's count to drain before the
-	// callers start.
-	drainDeadline := time.Now().Add(10 * time.Second)
-	for h.pendingOps.Load() != 0 {
-		if time.Now().After(drainDeadline) {
-			t.Fatalf("pending ops = %d after RequestAddNode, want 0", h.pendingOps.Load())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	node := startLostQuorumShard(t, h)
 
 	// The callers' deadline is far beyond the test's bounds, so only Close
 	// can end their requests.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
+	// A pending request may still wait in a queue in front of raft, and the
+	// leadership hand-off that starts Close makes raft refuse such a request
+	// (TestHostClose_CloseInflight_QueuedAtHandoff). So Close must wait until
+	// raft holds all of them. Raft shows its last log index but not its pending
+	// reads: the proposals therefore start after the step worker took every read
+	// from its queue. The same goroutine hands the reads to raft before it takes
+	// a later proposal, so the last proposal in the log means raft has the reads.
+	_, _, _, baseIndex, _, _ := node.DiagRaftState()
+	readsTaken := make(chan struct{})
+	var readWaits []<-chan struct{}
+	proposals := uint64(0)
+
 	errs := make([]error, callers)
 	var wg sync.WaitGroup
 	for i := 0; i < callers; i++ {
+		// SyncRead first calls Done when it waits for its result, after it
+		// queued the read.
+		readCtx := &pollReachedCtx{Context: ctx, reached: make(chan struct{})}
+		if i%3 == 2 {
+			readWaits = append(readWaits, readCtx.reached)
+		} else {
+			proposals++
+		}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			cmd := []byte(fmt.Sprintf("cmd-%d", i))
+			if i%3 != 2 {
+				select {
+				case <-readsTaken:
+				case <-ctx.Done():
+					errs[i] = errors.New("the reads never reached raft")
+					return
+				}
+			}
 			switch i % 3 {
 			case 0:
 				prs, perr := h.Propose(ctx, 1, cmd)
@@ -116,19 +162,42 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 			case 1:
 				_, errs[i] = h.SyncPropose(ctx, 1, cmd)
 			default:
-				_, errs[i] = h.SyncRead(ctx, 1, cmd)
+				_, errs[i] = h.SyncRead(readCtx, 1, cmd)
 			}
 		}(i)
 	}
 
-	// Close only once every request is pending, so each one is in flight
-	// when the host shuts down rather than refused at admission.
+	// Close only once raft holds every request, so each one is in flight when
+	// the host shuts down rather than refused at admission or by the hand-off.
 	deadline := time.Now().Add(10 * time.Second)
-	for h.pendingOps.Load() < callers {
+	for i, reached := range readWaits {
+		select {
+		case <-reached:
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("%d of %d reads were queued before Close", i, len(readWaits))
+		}
+	}
+	for node.DiagState().ReadIndexQLen != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("pending ops = %d, want %d before Close", h.pendingOps.Load(), callers)
+			t.Fatalf("%d reads still queued before Close", node.DiagState().ReadIndexQLen)
 		}
 		time.Sleep(time.Millisecond)
+	}
+	close(readsTaken)
+	for {
+		// Entries, not batches: raft may append several proposals at once.
+		_, _, _, lastIndex, _, _ := node.DiagRaftState()
+		if lastIndex == baseIndex+proposals {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("last index = %d, want %d (%d proposals after %d) before Close",
+				lastIndex, baseIndex+proposals, proposals, baseIndex)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := h.pendingOps.Load(); got != callers {
+		t.Fatalf("pending ops = %d, want %d before Close", got, callers)
 	}
 
 	// Close runs in a goroutine bounded by a timer, so a shutdown deadlock
@@ -168,9 +237,136 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 
 	// No goroutine outlives the host.
 	cancel()
-	addCancel()
 	if leaked := leakedModuleGoroutines(before, self, goroutineLeakWait); len(leaked) != 0 {
 		t.Fatalf("%d goroutine(s) started during the test still running %v after Close:\n\n%s",
 			len(leaked), goroutineLeakWait, strings.Join(leaked, "\n\n"))
+	}
+}
+
+// TestHostClose_CloseInflight_QueuedAtHandoff pins what Close does to a request
+// that raft has not taken when the leadership hand-off begins (#2433): raft
+// refuses it with ErrTransferInProgress before it enters the log, so the
+// failure is definite, and the same call made again gets ErrClosed.
+//
+// The order is forced. The recovering flag keeps the step worker off the
+// proposal and read queues while it still steps the inbox, so the hand-off
+// reaches raft first and the queued requests after it.
+func TestHostClose_CloseInflight_QueuedAtHandoff(t *testing.T) {
+	cfg := testHostConfig(t)
+	// The hand-off ends when this test deposes the leader. The bound only has to
+	// be far enough away that the engine is not stopped before that.
+	cfg.ShutdownTimeout = 30 * time.Second
+	logs := &hostLogs{}
+	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(),
+		WithLogger(slog.New(logs)))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	closeStarted := false
+	defer func() {
+		if !closeStarted {
+			h.skipCloseHandoff.Store(true) // nothing ends the hand-off here
+			_ = h.Close()
+		}
+	}()
+	node := startLostQuorumShard(t, h)
+
+	// deliver puts a message in the shard's inbox as if replica 2 had sent it,
+	// and awaitInbox waits until the step worker has taken all of the inbox.
+	deliver := func(term uint64) {
+		t.Helper()
+		if !node.Deliver(proto.Message{Type: proto.HeartbeatResp, ShardID: 1, From: 2, To: 1, Term: term}) {
+			t.Fatal("the shard's inbox refused a message")
+		}
+		h.engine.NotifyWork(1)
+	}
+	awaitInbox := func() {
+		t.Helper()
+		if !waitUntil(10*time.Second, func() bool { return node.DiagState().InboxLen == 0 }) {
+			t.Fatalf("inbox still holds %d messages", node.DiagState().InboxLen)
+		}
+	}
+
+	// A step pass takes the queues before the inbox. Once it has taken a message
+	// delivered after the flag was set, no pass that missed the flag can still
+	// take a queue.
+	node.SetRecovering(true)
+	defer node.SetRecovering(false)
+	term := node.Peer().Term()
+	deliver(term)
+	awaitInbox()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := []byte("queued")
+	result := func(rs *RequestState, err error) error {
+		if err != nil {
+			return err
+		}
+		defer rs.Release()
+		select {
+		case r := <-rs.ResultC():
+			return r.Err
+		case <-ctx.Done():
+			return errors.New("result never delivered")
+		}
+	}
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"Propose", func() error { return result(h.Propose(ctx, 1, cmd)) }},
+		{"SyncPropose", func() error { _, err := h.SyncPropose(ctx, 1, cmd); return err }},
+		{"ReadIndex", func() error { return result(h.ReadIndex(ctx, 1)) }},
+		{"SyncRead", func() error { _, err := h.SyncRead(ctx, 1, cmd); return err }},
+	}
+	results := make([]chan error, len(calls))
+	for i, c := range calls {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- c.call() }()
+	}
+	queued := func() bool {
+		d := node.DiagState()
+		return d.ProposalQLen == 2 && d.ReadIndexQLen == 2
+	}
+	if !waitUntil(10*time.Second, queued) {
+		t.Fatalf("queues = %+v, want 2 proposals and 2 reads", node.DiagState())
+	}
+
+	closeStarted = true
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- h.Close() }()
+	// Logged once the hand-off is in the inbox.
+	logs.await(t, "leader transfer before close")
+	awaitInbox()
+	if !queued() {
+		t.Fatalf("queues = %+v after the hand-off, want 2 proposals and 2 reads", node.DiagState())
+	}
+	node.SetRecovering(false)
+	h.engine.NotifyWork(1)
+
+	for i, c := range calls {
+		err := <-results[i] // bounded by ctx
+		if !errors.Is(err, ErrTransferInProgress) {
+			t.Errorf("%s queued at the hand-off: err = %v, want ErrTransferInProgress", c.name, err)
+		}
+		var maybe *MaybeAppliedError
+		if errors.As(err, &maybe) {
+			t.Errorf("%s queued at the hand-off: err = %v is a MaybeAppliedError, want a definite failure", c.name, err)
+		}
+		if err := c.call(); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s made again on the closing host: err = %v, want ErrClosed", c.name, err)
+		}
+	}
+
+	// A higher term deposes the leader, which ends the hand-off.
+	deliver(term + 1)
+	select {
+	case err := <-closeResult:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return within 5s of the leader stepping down")
 	}
 }
