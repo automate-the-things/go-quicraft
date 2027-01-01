@@ -3761,8 +3761,10 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // An HKDFV3 blob without Parameters gets the barrier's own, for the epochs in
 // its KnownEpochs, so an embedder that copies the fields it knows loses nothing.
 // Parameters that differ from the barrier's, and Parameters in a blob of another
-// version, are refused with ErrInvalidSealedParameters. A refused blob is
-// unchanged.
+// version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
+// whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
+// barrier's for one of them; an Algorithm of 0 means the barrier's current one.
+// A refused blob is unchanged.
 //
 // The barrier must be unsealed, because the root key is the MAC key. A
 // StrategyNone deployment keeps no root key and expects no MAC; calling this
@@ -3796,11 +3798,31 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(b.params.forEpochs(sealed.KnownEpochs).record()) {
 		return ErrInvalidSealedParameters
 	}
+	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(sealed) {
+		return ErrInvalidSealedParameters
+	}
 	if err := b.restampStateMACFromEnclaveLocked(ctx, &stamped); err != nil {
 		return err
 	}
 	sealed.Parameters, sealed.StateMAC = stamped.Parameters, stamped.StateMAC
 	return nil
+}
+
+// hasEarlierFormParametersLocked reports whether the barrier has, for every
+// epoch sealed names, the algorithms an HKDFV2 blob means: its Algorithm, or the
+// barrier's when it names none, with the default names. Caller must hold b.mu.
+func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
+	alg := sealed.Algorithm
+	if alg == 0 {
+		alg = b.algorithm
+	}
+	implied := defaultParameters(alg, 0)
+	for _, epoch := range sealed.KnownEpochs {
+		if !implied.sameAt(epoch, b.params) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkStampedParameters refuses, before a key is used, to stamp a blob whose
