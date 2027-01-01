@@ -131,9 +131,16 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 const contractSteadyID = 1
 
 // contractStepOverran returns an error when a step that returned at now
-// overran ctx.
+// overran ctx. It compares now with the deadline itself: ctx.Err can still be
+// nil just after the deadline, until the timer of the context fires.
 func contractStepOverran(ctx context.Context, now time.Time) error {
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // contractStartupStep fails the test when the startup deadline of ctx passed
