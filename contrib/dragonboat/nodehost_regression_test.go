@@ -94,9 +94,12 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// Release waits for wg, where each bridge is registered: while the test
-	// holds one more count, Release has signaled its bridges but not returned.
-	rs := WrapRequestState(pool.Get().(*quicraft.RequestState), false)
+	// Release waits for wg, where each bridge is registered, before it releases
+	// the inner request: while the test holds one more count, Release has
+	// signaled its bridges, but it has not returned and the inner request is
+	// still held. The inner ResultC is nil once the inner request is released.
+	inner := pool.Get().(*quicraft.RequestState)
+	rs := WrapRequestState(inner, false)
 	rs.wg.Add(1)
 	returned := make(chan struct{})
 	go func() {
@@ -109,11 +112,17 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		t.Error("Release returned while a goroutine was still registered on wg")
 	case <-time.After(100 * time.Millisecond):
 	}
+	if inner.ResultC() == nil {
+		t.Error("Release released the inner request while a goroutine was still registered on wg")
+	}
 	rs.wg.Done()
 	select {
 	case <-returned:
 	case <-time.After(30 * time.Second):
 		t.Fatal("Release did not return after the last goroutine was done")
+	}
+	if inner.ResultC() != nil {
+		t.Error("Release returned without releasing the inner request")
 	}
 }
 
