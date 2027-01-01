@@ -2727,6 +2727,11 @@ func writeSnapshotHeader(stream *quic.Stream, first *proto.SnapshotChunk, ver by
 // for deployments where the TLS termination point is untrusted, but for
 // standard deployments the QUIC TLS layer provides sufficient protection.
 // At-rest snapshot encryption is handled by the seal.Barrier when configured.
+//
+// With Config.MaxSnapshotSendRate set, every chunk waits for its share of the
+// rate. The caller chooses the chunks here, so they should be no larger than
+// SnapshotSendChunkSize: a receiver waits config.SnapshotChunkReadTimeout for
+// the next one and then gives the transfer up.
 func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if len(chunks) == 0 {
 		return nil
