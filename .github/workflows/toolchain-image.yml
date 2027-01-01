@@ -1,16 +1,16 @@
-# toolchain-image: v2.2 -- a push to main that changes documentation only
-# starts no run (2026-12-26): it changes no image input.
-# v2 (ci-template v1.81, 2026-12-04,
-# 12:40Z): every publish run on main calls failure-issue.yml v1 from the new
-# `failure-issue` job: a failed publish opens or updates the workflow's ONE
-# issue, labelled `main-fix` and `task:ready`, on the milestone "Dev
-# complete", and the next green publish closes it. The issue job is not a
-# required check. The concurrency group is the event and the sha (it was the
-# ref): a push to main is never cancelled, not even while pending behind
-# another push's run.
-# v1 (ci-template v1.77, 2026-12-02, owner order 21:45Z via
-# the Tenant Agent). Copy to .github/workflows/toolchain-image.yml beside
-# ci.yml v1.77 and scripts/ci-image-cache.sh v5.
+# toolchain-image: v3.1 -- third-party images come from
+# ghcr.io/<owner>/third-party/ by the digest pinned in scripts/tool-pins.sh.
+# The `mirror` job copies every listed pin ghcr.io lacks, on a push or dispatch
+# on main and on a daily schedule, so a pin that lands on main is copied by
+# that push. `publish` needs it and builds with the copies (MAKEFLAGS); it
+# never runs on the schedule. LOCAL (go-quicraft): scripts/tool-pins.sh has no
+# THIRD_PARTY_IMAGES line, so the job copies nothing and the build is as before.
+# v2.2: a push to main that changes documentation only starts no run: it
+# changes no image input.
+# v2: every publish run on main ends with the `failure-issue` job: a failed
+# publish opens or updates the workflow's ONE issue and the next green publish
+# closes it. The concurrency group is the event and the sha, so a push to main
+# is never cancelled, not even while pending behind another push's run.
 #
 # The toolchain image cache on github.com. On a push to main (and a dispatch
 # on main), this workflow builds the toolchain image once per content hash
@@ -42,6 +42,8 @@ on:
     # testdata/ci-docs-push-tests.py compares the two.
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * *'      # the mirror alone
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.sha }}
@@ -51,10 +53,35 @@ permissions:
   contents: read
 
 jobs:
+  # The third-party copies, before any build reads them.
+  mirror:
+    name: Copy the third-party images to ghcr.io
+    runs-on: ubuntu-latest
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write         # the copies, with GITHUB_TOKEN alone
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Copy each pinned third-party image ghcr.io lacks
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! grep -q '^THIRD_PARTY_IMAGES=' scripts/tool-pins.sh 2>/dev/null; then
+            echo "::notice title=third-party::scripts/tool-pins.sh lists no THIRD_PARTY_IMAGES; nothing to copy"
+            exit 0
+          fi
+          scripts/ci-image-cache.sh mirror
+
   publish:
     name: Publish the toolchain image
+    needs: [mirror]
     runs-on: ubuntu-latest
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.mirror.result == 'success' }}
     timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x a cold toolchain build's p95)
     permissions:
       contents: read
@@ -76,6 +103,12 @@ jobs:
             for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
               if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
             done )
+          # The build's third-party images are the ghcr.io copies;
+          # command-line variables (MAKEFLAGS) override tool-pins.sh.
+          if grep -q '^THIRD_PARTY_IMAGES=' scripts/tool-pins.sh 2>/dev/null; then
+            MAKEFLAGS=$(scripts/ci-image-cache.sh resolve third-party)
+            export MAKEFLAGS
+          fi
           scripts/ci-image-cache.sh publish MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
 
       - name: Tear down
@@ -86,7 +119,7 @@ jobs:
   # updated by a failed publish on main and closed by a green one.
   failure-issue:
     name: Failure issue
-    needs: [publish]
+    needs: [mirror, publish]
     if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     permissions:
       issues: write

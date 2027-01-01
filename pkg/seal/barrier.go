@@ -367,8 +367,10 @@ type Barrier struct {
 	supersededBy uint64
 
 	// errorTextTurn holds one token while the text of an error of the embedder's
-	// code is built (errorText), so that one goroutine at a time calls a text
-	// method for this barrier. It is separate from mu, which the method may need.
+	// code is built (errorText) or a record that holds such an error is written
+	// (writeValueRecord), so that one goroutine at a time calls a text method or a
+	// LogValue method for this barrier. It is separate from mu, which the method
+	// may need.
 	errorTextTurn chan struct{}
 
 	// holdRecords is true while a method that writes its log records after it
@@ -445,21 +447,38 @@ type Barrier struct {
 // refused release.
 //
 // The release is done when this returns; the warning goes through
-// supervise.LogContained. Callers hold the barrier's lock, and some are deferred
-// while a panic unwinds: a log handler that uses the barrier must not block
-// them, and one that panics must not replace that panic.
+// supervise.LogContained. Some callers hold the barrier's lock, and some are
+// deferred while a panic unwinds: a log handler that uses the barrier must not
+// block them, and one that panics must not replace that panic. A method that
+// holds the write lock and may run in runLocked uses releaseRootKeyLocked.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return
 	}
 	if err := e.Destroy(); err != nil {
-		supervise.LogContained(func() {
-			slog.Warn("quicraft/seal: locked memory release was refused or ran without a wipe",
-				"enclave", what,
-				"error", err,
-			)
-		})
+		supervise.LogContained(func() { warnEnclaveRelease(what, err) })
 	}
+}
+
+// releaseRootKeyLocked is releaseEnclave for the opened root key and a caller
+// that holds b.mu (write lock): the warning goes through recordLocked, so in a method that uses
+// runLocked it is a record of that call and keeps its place among the others.
+func (b *Barrier) releaseRootKeyLocked(e enclave.ByteAccess) {
+	if e == nil {
+		return
+	}
+	if err := e.Destroy(); err != nil {
+		b.recordValueLocked(slog.LevelWarn, err, func(logged any) { warnEnclaveRelease("root key", logged) })
+	}
+}
+
+// warnEnclaveRelease writes the warning of releaseEnclave. logged is the error,
+// or what stands for it.
+func warnEnclaveRelease(what string, logged any) {
+	slog.Warn("quicraft/seal: locked memory release was refused or ran without a wipe",
+		"enclave", what,
+		"error", logged,
+	)
 }
 
 // freezeEnclave makes e read-only through its Freezer capability. A handle
@@ -484,13 +503,28 @@ func releaseSealed(s enclave.Sealed, what string) {
 		return
 	}
 	if err := s.Destroy(); err != nil {
-		supervise.LogContained(func() {
-			slog.Warn("quicraft/seal: sealed key release failed",
-				"enclave", what,
-				"error", err,
-			)
-		})
+		supervise.LogContained(func() { warnSealedRelease(what, err) })
 	}
+}
+
+// releaseSealedLocked is releaseSealed for a caller that holds b.mu (write
+// lock), as releaseRootKeyLocked is for releaseEnclave.
+func (b *Barrier) releaseSealedLocked(s enclave.Sealed, what string) {
+	if s == nil {
+		return
+	}
+	if err := s.Destroy(); err != nil {
+		b.recordValueLocked(slog.LevelWarn, err, func(logged any) { warnSealedRelease(what, logged) })
+	}
+}
+
+// warnSealedRelease writes the warning of releaseSealed. logged is the error, or
+// what stands for it.
+func warnSealedRelease(what string, logged any) {
+	slog.Warn("quicraft/seal: sealed key release failed",
+		"enclave", what,
+		"error", logged,
+	)
 }
 
 // EpochBarrier is an alias for Barrier. Use this name in new code to
@@ -634,11 +668,19 @@ func (b *Barrier) ShouldRotateKey() bool {
 }
 
 // Config returns the barrier's configuration as it was given: an unset
-// Algorithm reads as unset. Algorithm returns the one in force.
+// Algorithm reads as unset. The method Algorithm returns the software barrier's.
 func (b *Barrier) Config() BarrierConfig { return b.config }
 
-// Algorithm returns the AEAD in force: that of the current epoch after
-// Initialize or SetSealedRootKey, and before both the one a new barrier takes.
+// Algorithm returns the AEAD of the software barrier: that of the current epoch
+// after Initialize or SetSealedRootKey, and before both the one a new barrier
+// takes.
+//
+// It returns a value in every mode, also where the barrier does not encrypt with
+// it: with StrategyNone the barrier writes plaintext, and a delegated encryptor
+// chooses its own cipher, which the barrier does not know. Before reporting the
+// value as active, check on the unsealed barrier that IsHardwareMode is false;
+// where it is true, IsPlaintextMode tells plaintext from a delegated encryptor.
+// Both are false while the barrier is sealed, whatever the strategy.
 func (b *Barrier) Algorithm() SymmetricAlgorithm {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -662,9 +704,12 @@ func (b *Barrier) Algorithm() SymmetricAlgorithm {
 // to the uninitialized state to roll back an initialization the caller could
 // not complete.
 func (b *Barrier) Initialize(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(func() error { return b.initializeLocked(ctx, strategy, creds) })
+}
 
+// initializeLocked is the body of Initialize. The caller must hold b.mu (write
+// lock).
+func (b *Barrier) initializeLocked(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
 	if b.state != barrierUninitialized {
 		return ErrBarrierAlreadyInit
 	}
@@ -696,7 +741,7 @@ func (b *Barrier) Initialize(ctx context.Context, strategy SealingStrategy, cred
 	if rootEnc == nil {
 		return &Error{Strategy: "initialize", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer releaseEnclave(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	// Everything that touches the root key runs inside the borrow, so a Destroy
 	// cannot unmap the pages underneath it. Nesting a second enclave operation in
@@ -773,7 +818,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// Resolve the context-binding capability BEFORE any state transition, so a
 	// deployment that requires positional binding is refused at setup rather
 	// than on its first context-bearing write.
-	binding := contextBindingFor(hwEnc, strategy.ID() == StrategyNone, b.randReader)
+	binding := b.contextBindingFor(hwEnc, strategy.ID() == StrategyNone)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -816,8 +861,10 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.firstBoot = true
-		b.logDelegatedMode("initialize", binding)
-		slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		b.recordDelegatedModeLocked("initialize", binding)
+		b.recordLocked(func() {
+			slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		})
 		return nil
 	}
 
@@ -841,7 +888,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	}
 	rootPK, err := enclave.NewSealed(ctx, rootKey)
 	if err != nil {
-		releaseSealed(dekPK, "initial DEK")
+		b.releaseSealedLocked(dekPK, "initial DEK")
 		return &Error{Strategy: "initialize", Err: err}
 	}
 
@@ -868,7 +915,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// advances or another blob is loaded over it.
 	b.firstBoot = true
 
-	slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", b.algorithm.String())
+	algorithm := b.algorithm.String()
+	b.recordLocked(func() { slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", algorithm) })
 	return nil
 }
 
@@ -989,9 +1037,14 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 
 // runLocked runs op with the exclusive write lock held and returns its error.
 // The log records op makes with recordLocked are written, in their order, after
-// the lock is released, on the calling goroutine: the log handler is the
-// embedder's code and may use the barrier. The text of a StatePersistError is
-// built there too.
+// the lock is released, on the calling goroutine, and before runLocked returns.
+// The text of a StatePersistError is built there too.
+//
+// The log handler is the embedder's code and may call any method of the barrier,
+// also one that writes records of its own. Those reach the handler before the
+// nested call returns, inside the Handle call that made it. So a handler that
+// holds a lock of its own during Handle must not call such a method while it
+// holds that lock.
 func (b *Barrier) runLocked(op func() error) error {
 	records, err := b.holdRecordsDuring(op)
 	for _, write := range records {
@@ -1031,8 +1084,8 @@ func writeRecord(write func()) {
 }
 
 // recordLocked takes a log record of a method that holds the lock. write must
-// read no state of the barrier but b.config, which nothing changes after
-// NewBarrier: it runs later and without the lock, on the calling goroutine once
+// read no state of the barrier but what nothing changes after NewBarrier
+// (b.config, b.errorTextTurn): it runs later and without the lock, on the calling goroutine once
 // runLocked released the lock, or through supervise.LogContained in a method that
 // does not use runLocked. The records of one call keep their order. The caller
 // must hold b.mu (write lock).
@@ -1042,6 +1095,38 @@ func (b *Barrier) recordLocked(write func()) {
 		return
 	}
 	supervise.LogContained(write)
+}
+
+// recordValueLocked is recordLocked for a record of level that holds value, an
+// error of the embedder's code; see writeValueRecord. The caller must hold b.mu
+// (write lock).
+func (b *Barrier) recordValueLocked(level slog.Level, value any, write func(logged any)) {
+	b.recordLocked(func() { b.writeValueRecord(level, value, write) })
+}
+
+// writeValueRecord calls write to log a record of level that holds value, an
+// error of the embedder's code or nil. write gets value itself, so a log handler
+// can recognise its type and slog resolves its LogValue method. Handlers call
+// the methods of value while they format it, so the record is written in the
+// turn errorText takes too: calls that got the same value do not run its methods
+// at once. When the turn is not free within errorTextWait, for example because
+// the handler of such a record called the barrier, write gets the type of value
+// instead. A record of a level that is not enabled is not written and takes no
+// turn. The caller must not hold the barrier's lock.
+func (b *Barrier) writeValueRecord(level slog.Level, value any, write func(logged any)) {
+	if !slog.Default().Enabled(context.Background(), level) {
+		return
+	}
+	if value == nil {
+		write(nil)
+		return
+	}
+	if !b.takeErrorTextTurn() {
+		write(fmt.Sprintf("%T", value))
+		return
+	}
+	defer func() { <-b.errorTextTurn }()
+	write(value)
 }
 
 // unsealLocked is the body of Unseal. The caller must hold b.mu (write lock).
@@ -1148,9 +1233,9 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 		if hwErr != nil {
 			return hwErr
 		}
-		// Eager, because the defer does not fire until after the ten field
-		// assignments, the persister call and the two slog lines below — and
-		// slog handlers are the CONSUMER's code, which may do I/O. NoneStrategy
+		// Eager, because the defer does not fire until after the field
+		// assignments and the persister call below — and the StatePersister is
+		// the CONSUMER's code, which may do I/O. NoneStrategy
 		// returns an empty key so there is nothing here to erase, but this
 		// branch is gated on strategy.ID() precisely so a consumer's own
 		// no-encryption strategy can reach it, and that one's key is its own.
@@ -1162,7 +1247,7 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 		}
 		// No-encryption mode can never satisfy a demand for authenticated
 		// positional binding: there is no AEAD to bind anything to.
-		binding := contextBindingFor(hwEnc, true, b.randReader)
+		binding := b.contextBindingFor(hwEnc, true)
 		if err := b.checkContextAADPolicy(binding); err != nil {
 			return err
 		}
@@ -1224,7 +1309,7 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 	if rootEnc == nil {
 		return &Error{Strategy: "unseal", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer releaseEnclave(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	return rootEnc.WithBytes(func(rootKey []byte) error {
 		copy(rootKey, heapKey)
@@ -1271,7 +1356,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 
 	// Resolve the context-binding capability BEFORE any state transition; a
 	// deployment that requires positional binding must be refused at setup.
-	binding := contextBindingFor(hwEnc, false, b.randReader)
+	binding := b.contextBindingFor(hwEnc, false)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -1346,7 +1431,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	newCiphers := make(map[uint64]cipher.AEAD)
 	failed := func(err error) error {
 		for _, pk := range newDEKs {
-			releaseSealed(pk, "unsealed epoch DEK")
+			b.releaseSealedLocked(pk, "unsealed epoch DEK")
 		}
 		return err
 	}
@@ -1638,9 +1723,11 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 // ErrBarrierSealed storms, or Host.EmergencySeal(), which deliberately does
 // not.
 func (b *Barrier) seal() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(b.sealLocked)
+}
 
+// sealLocked is the body of seal. The caller must hold b.mu (write lock).
+func (b *Barrier) sealLocked() error {
 	if b.state != barrierUnsealed {
 		return ErrBarrierSealed
 	}
@@ -1655,10 +1742,10 @@ func (b *Barrier) seal() error {
 	//
 	// It does NOT touch an enclave a previous Open handed out: those belong to
 	// their callers, which Destroy them on their own paths.
-	releaseSealed(b.rootKey, "root key")
-	releaseSealed(b.currentDEK, "current DEK")
+	b.releaseSealedLocked(b.rootKey, "root key")
+	b.releaseSealedLocked(b.currentDEK, "current DEK")
 	for epoch, dek := range b.deks {
-		releaseSealed(dek, "epoch DEK")
+		b.releaseSealedLocked(dek, "epoch DEK")
 		delete(b.deks, epoch)
 	}
 
@@ -1683,7 +1770,7 @@ func (b *Barrier) seal() error {
 	b.state = barrierSealed
 	b.setUnsealed(false)
 
-	slog.Info("barrier sealed")
+	b.recordLocked(func() { slog.Info("barrier sealed") })
 	return nil
 }
 
@@ -2576,25 +2663,34 @@ func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
 	return newEpoch, b.finishPersistError(err)
 }
 
-// errorTextWait is how long errorText waits for the text of another error. A
-// text method that itself waits for a call on the same barrier would hold up
-// that call for ever without a limit.
+// errorTextWait is how long takeErrorTextTurn waits for the turn. A text method
+// or a log handler that itself waits for a call on the same barrier would hold
+// up that call for ever without a limit.
 const errorTextWait = time.Second
+
+// takeErrorTextTurn waits up to errorTextWait for errorTextTurn and reports
+// whether it got it. The caller then gives it back with a receive.
+func (b *Barrier) takeErrorTextTurn() bool {
+	limit := time.NewTimer(errorTextWait)
+	defer limit.Stop()
+	select {
+	case b.errorTextTurn <- struct{}{}:
+		return true
+	case <-limit.C:
+		return false
+	}
+}
 
 // errorText returns the text of err, an error of the embedder's code. It calls
 // the text method of err once, on the calling goroutine, which must not hold the
 // barrier's lock: the method may use the barrier. One text is built at a time,
 // so that calls that got the same error do not run its method at once. When the
-// method panics, or another text is not finished within errorTextWait, the
+// method panics, or the turn is not free within errorTextWait, the
 // result is the type of err instead: whatever the method does, the operation
 // that failed with err ends as it would have.
 func (b *Barrier) errorText(err error) (text string) {
 	text = fmt.Sprintf("%T", err)
-	limit := time.NewTimer(errorTextWait)
-	defer limit.Stop()
-	select {
-	case b.errorTextTurn <- struct{}{}:
-	case <-limit.C:
+	if !b.takeErrorTextTurn() {
 		return text
 	}
 	defer func() {
@@ -2606,25 +2702,13 @@ func (b *Barrier) errorText(err error) (text string) {
 	return fmt.Sprintf("%v", err)
 }
 
-// loggedError returns what a log record holds for err: the text errorText builds,
-// or err itself when it has a logged form of its own (slog.LogValuer). The caller
-// must not hold the barrier's lock.
-func (b *Barrier) loggedError(err error) any {
-	if err == nil {
-		return nil
-	}
-	if _, ok := err.(slog.LogValuer); ok {
-		return err
-	}
-	return b.errorText(err)
-}
-
 // finishPersistError builds the text of err when err is a *StatePersistError the
 // running method made, and returns err. The caller must not hold b.mu. The type
 // assertion is deliberate: errors.As could call a method of a foreign error, and
-// the barrier wraps no error of its own here.
+// the barrier wraps no error of its own here. A nil *StatePersistError, which
+// embedder code can return as an error, is passed on as it is.
 func (b *Barrier) finishPersistError(err error) error {
-	if e, ok := err.(*StatePersistError); ok && e.unfinished {
+	if e, ok := err.(*StatePersistError); ok && e != nil && e.unfinished {
 		e.text = statePersistText(e.Op, e.Epoch, b.errorText(e.Err))
 		e.unfinished = false
 	}
@@ -2667,20 +2751,19 @@ func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
 		return nil
 	}
 	if err := hook(epoch); err != nil {
-		logVerifiedEpochHookError(epoch, "error_type", fmt.Sprintf("%T", err))
+		errorType := fmt.Sprintf("%T", err)
+		supervise.LogContained(func() { logVerifiedEpochHookError(epoch, "error_type", errorType) })
 		return err
 	}
 	return nil
 }
 
 // logVerifiedEpochHookError logs that the verified epoch hook returned an error
-// for epoch, with value, which describes it, under key. It logs off the calling
-// goroutine, for the reason rotateLocked gives.
+// for epoch, with value, which describes it, under key. Its callers log off
+// their goroutine, for the reason rotateLocked gives.
 func logVerifiedEpochHookError(epoch uint64, key string, value any) {
-	supervise.LogContained(func() {
-		slog.Error("key rotated but the verified epoch hook failed; the embedder's epoch record is behind",
-			"epoch", epoch, key, value)
-	})
+	slog.Error("key rotated but the verified epoch hook failed; the embedder's epoch record is behind",
+		"epoch", epoch, key, value)
 }
 
 // verifiedEpochHookError is the error of BarrierConfig.VerifiedEpochHook as
@@ -2706,8 +2789,8 @@ func (e *verifiedEpochHookError) Unwrap() error {
 // while another panic unwinds. That panic must reach the caller unchanged, so a
 // panic of the hook ends here, logged, and its error is logged only. Both go
 // through supervise.LogContained, so the log handler cannot replace that panic
-// or wait for the lock. Nobody else gets the hook's value, so the record holds
-// the value itself. The caller must hold the exclusive write lock.
+// or wait for the lock. The caller of Rotate does not get the hook's value, so
+// the record holds the value itself (writeValueRecord). The caller must hold the exclusive write lock.
 func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 	hook := b.config.VerifiedEpochHook
 	if hook == nil {
@@ -2720,15 +2803,21 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 		}
 		if value := recover(); value != nil {
 			supervise.LogContained(func() {
-				slog.Error("key rotated but the verified epoch hook panicked; the embedder's epoch record is behind",
-					"epoch", epoch, "panic", value)
+				b.writeValueRecord(slog.LevelError, value, func(logged any) {
+					slog.Error("key rotated but the verified epoch hook panicked; the embedder's epoch record is behind",
+						"epoch", epoch, "panic", logged)
+				})
 			})
 		}
 	}()
 	err := hook(epoch)
 	returned = true
 	if err != nil {
-		logVerifiedEpochHookError(epoch, "error", err)
+		supervise.LogContained(func() {
+			b.writeValueRecord(slog.LevelError, err, func(logged any) {
+				logVerifiedEpochHookError(epoch, "error", logged)
+			})
+		})
 	}
 }
 
@@ -2797,7 +2886,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer releaseEnclave(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	// The root key is borrowed twice, each borrow scoped to the one call that
 	// reads it: the derivation here and the state MAC re-stamp in step 2. Neither
 	// borrow spans the sealing in step 1b, which may block on a provider.
@@ -2851,11 +2940,11 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if macErr := rootBuf.WithBytes(func(root []byte) error {
 		return b.restampStateMACLocked(root, candidate)
 	}); macErr != nil {
-		releaseSealed(dekPK, "rotated DEK")
+		b.releaseSealedLocked(dekPK, "rotated DEK")
 		return 0, macErr
 	}
 	if perr := persist(cloneSealedRootKey(candidate)); perr != nil {
-		releaseSealed(dekPK, "rotated DEK")
+		b.releaseSealedLocked(dekPK, "rotated DEK")
 		errorType := fmt.Sprintf("%T", perr)
 		b.recordLocked(func() {
 			slog.Error("key rotation aborted: sealed state not persisted; previous epoch remains active",
@@ -3034,7 +3123,7 @@ func (b *Barrier) purgeEpochsBeforeLocked(ctx context.Context, minEpoch uint64) 
 
 	for _, epoch := range purgeable {
 		// Destroy the epoch's sealed DEK and drop its AEAD; the AEAD's key schedule copy lasts until GC.
-		releaseSealed(b.deks[epoch], "purged epoch DEK")
+		b.releaseSealedLocked(b.deks[epoch], "purged epoch DEK")
 		delete(b.deks, epoch)
 		delete(b.ciphers, epoch)
 		delete(b.knownEpochs, epoch)
@@ -3605,7 +3694,7 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 	if err != nil {
 		return false, err
 	}
-	defer releaseEnclave(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	// WithBytes returns ErrEnclaveDestroyed BEFORE it calls fn when the opened
 	// buffer is nil or wiped. That error comes from this barrier's own key,
 	// not from the blob, so the check is conclusive only once fn has run and
@@ -3686,7 +3775,7 @@ func (b *Barrier) supersedeLocked(sealed *SealedRootKey, authenticated bool, ope
 	b.superseded.Store(true)
 	b.supersededBy = max(b.supersededBy, sealed.LoadGeneration)
 	observed, claimed, epoch := sealed.LoadGeneration, b.loadGeneration, b.epoch
-	b.recordLocked(func() {
+	b.recordValueLocked(slog.LevelError, openErr, func(logged any) {
 		slog.Error("quicraft/seal: sealed root key was claimed by another loader; this barrier is "+
 			"now refused encryption (decryption is unaffected)",
 			"observed_generation", observed,
@@ -3694,7 +3783,7 @@ func (b *Barrier) supersedeLocked(sealed *SealedRootKey, authenticated bool, ope
 			"epoch", epoch,
 			"deployment_id", b.config.DeploymentID,
 			"authenticated", authenticated,
-			"open_error", b.loggedError(openErr),
+			"open_error", logged,
 			"remedy", "stop one of the two processes holding this sealed state; which instance "+
 				"should own it is an operator decision and is never resolved automatically",
 		)
@@ -3729,7 +3818,7 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 	if err != nil {
 		return err
 	}
-	defer releaseEnclave(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	return rootBuf.WithBytes(func(root []byte) error {
 		return b.restampStateMACLocked(root, s)
 	})
@@ -4371,11 +4460,11 @@ func (b *Barrier) persistBackoffState() {
 		state.FailedAttempts, state.LastFailedUnixNano = failedAttempts, lastFailed
 	}
 	if err := persist(state); err != nil {
-		// Nobody else gets err, so the record holds its text.
-		b.recordLocked(func() {
+		// The caller of Unseal does not get err, so the record holds it.
+		b.recordValueLocked(slog.LevelWarn, err, func(logged any) {
 			slog.Warn("quicraft/seal: unseal backoff state was not persisted; it resets on restart",
 				"failed_attempts", failedAttempts,
-				"error", b.loggedError(err),
+				"error", logged,
 			)
 		})
 	}
