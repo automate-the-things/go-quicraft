@@ -1,4 +1,4 @@
-# ci-template: v1.95.0 — canonical CI for all first-party Go repos.
+# ci-template: v1.95.1 — canonical CI for all first-party Go repos.
 # v1.93.0 (2026-12-28), taken after v1.95.0: third-party images come from
 # ghcr.io/<owner>/third-party/, by the digest pinned in scripts/tool-pins.sh
 # (THIRD_PARTY_IMAGES). Preflight resolves the copies once (output
@@ -5288,7 +5288,10 @@ jobs:
                 head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
               IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
               IMAGE_LOCK_ID=
+              # A holder may remove the lock between the two calls: without
+              # an id and a creation time there is no stale lock.
               if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                [ -n "$held" ] && [ -n "$at" ] &&
                 t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
                 # v1.91.1: a failed removal says why, once, and waits a second.
                 if err=$(docker rm "$held" 2>&1 >/dev/null); then
@@ -5595,7 +5598,10 @@ jobs:
                 head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
               IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
               IMAGE_LOCK_ID=
+              # A holder may remove the lock between the two calls: without
+              # an id and a creation time there is no stale lock.
               if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                [ -n "$held" ] && [ -n "$at" ] &&
                 t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
                 # v1.91.1: a failed removal says why, once, and waits a second.
                 if err=$(docker rm "$held" 2>&1 >/dev/null); then
