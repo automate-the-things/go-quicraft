@@ -881,8 +881,8 @@ func (e *SnapshotProgressStalledError) Is(target error) bool {
 var ErrSnapshotSendRateTooLow = errors.New("transport: snapshot send rate too low")
 
 // SnapshotSendRateTooLowError reports a snapshot that was not sent because
-// Config.MaxSnapshotSendRate, Rate here, cannot pass one frame of it before the
-// receiver gives the transfer up, even with no other transfer. Every frame
+// Config.MaxSnapshotSendRate, Rate here, cannot pass one frame of it in
+// 15 seconds, even with no other transfer. Every frame
 // repeats the path and the membership of the snapshot, so a large membership
 // makes the frame large. NeededRate is the least rate, in bytes per second,
 // that sends this snapshot. ReplicaID is the receiving replica.
