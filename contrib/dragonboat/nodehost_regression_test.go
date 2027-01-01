@@ -94,9 +94,12 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// Release waits for wg, where each bridge is registered: while the test
-	// holds one more count, Release has signaled its bridges but not returned.
-	rs := WrapRequestState(pool.Get().(*quicraft.RequestState), false)
+	// Release waits for wg, where each bridge is registered, before it releases
+	// the inner request: while the test holds one more count, Release has
+	// signaled its bridges, but it has not returned and the inner request is
+	// still held. The inner ResultC is nil once the inner request is released.
+	inner := pool.Get().(*quicraft.RequestState)
+	rs := WrapRequestState(inner, false)
 	rs.wg.Add(1)
 	returned := make(chan struct{})
 	go func() {
@@ -109,11 +112,17 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		t.Error("Release returned while a goroutine was still registered on wg")
 	case <-time.After(100 * time.Millisecond):
 	}
+	if inner.ResultC() == nil {
+		t.Error("Release released the inner request while a goroutine was still registered on wg")
+	}
 	rs.wg.Done()
 	select {
 	case <-returned:
 	case <-time.After(30 * time.Second):
 		t.Fatal("Release did not return after the last goroutine was done")
+	}
+	if inner.ResultC() != nil {
+		t.Error("Release returned without releasing the inner request")
 	}
 }
 
@@ -1406,28 +1415,37 @@ func TestProposeSession_StopInsideRegistration(t *testing.T) {
 
 // A shard that stops right after ProposeSession found it does not fail the
 // call: the call returns a request, and ResultC delivers RequestTerminated.
-// The lookup passed in asks the real host and stops the shard before it
-// returns the host's answer, so a second lookup before the registration would
-// meet the stopped shard and return ErrShardNotFound.
+// The replaced lookup asks the real host and stops the shard before it returns
+// the host's answer, so a second lookup after it would meet the stopped shard
+// and return ErrShardNotFound. The count of its calls shows that ProposeSession
+// uses it, and uses it once.
 func TestProposeSession_StopAfterLookup(t *testing.T) {
 	nh := newTestNodeHost(t)
 	startTestShard(t, nh, 1, 1)
 	session := dbClient.NewSession(1, nil)
 	session.PrepareForRegister()
 
-	rs, err := nh.proposeSession(session, 10*time.Second,
-		func(shardID uint64) (*quicraft.ShardInfo, error) {
-			info, err := nh.host.ShardInfo(shardID)
-			if err != nil {
-				return nil, err
-			}
-			if err := nh.StopShard(shardID); err != nil {
-				t.Errorf("StopShard: %v", err)
-			}
-			return info, nil
-		})
+	lookups := 0
+	orig := lookupSessionShard
+	lookupSessionShard = func(h *quicraft.Host, shardID uint64) (*quicraft.ShardInfo, error) {
+		lookups++
+		info, err := orig(h, shardID)
+		if err != nil {
+			return nil, err
+		}
+		if err := nh.StopShard(shardID); err != nil {
+			t.Errorf("StopShard: %v", err)
+		}
+		return info, nil
+	}
+	t.Cleanup(func() { lookupSessionShard = orig })
+
+	rs, err := nh.ProposeSession(session, 10*time.Second)
+	if lookups != 1 {
+		t.Errorf("ProposeSession looked the shard up %d times, want once", lookups)
+	}
 	if err != nil {
-		t.Fatalf("proposeSession with a stop after the lookup: %v, want a request", err)
+		t.Fatalf("ProposeSession with a stop after the lookup: %v, want a request", err)
 	}
 	defer rs.Release()
 

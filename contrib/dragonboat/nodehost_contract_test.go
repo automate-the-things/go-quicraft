@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -130,13 +131,65 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 // contractSteadyID is the replica contractCluster.leader makes the leader.
 const contractSteadyID = 1
 
+// contractStepOverran returns an error when a step that returned at now
+// overran ctx. It compares now with the deadline itself: ctx.Err can still be
+// nil just after the deadline, until the timer of the context fires.
+func contractStepOverran(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // contractStartupStep fails the test when the startup deadline of ctx passed
 // during step. NewNodeHost and StartReplica take no context, so a step that
 // overran is found when it returns.
 func contractStartupStep(ctx context.Context, t *testing.T, step string) {
 	t.Helper()
-	if err := ctx.Err(); err != nil {
+	if err := contractStepOverran(ctx, time.Now()); err != nil {
 		t.Fatalf("cluster startup passed its deadline during %s: %v", step, err)
+	}
+}
+
+// pendingDeadlineContext has a deadline and never reports an error, as a
+// context does between its deadline and the moment its timer fires.
+type pendingDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (pendingDeadlineContext) Err() error { return nil }
+
+// TestContractStartupStep_LateStepIsRefused: the startup check refuses a step
+// that returns at or after the deadline, also while the context does not
+// report it yet, and a step whose context was cancelled before its deadline.
+func TestContractStartupStep_LateStepIsRefused(t *testing.T) {
+	deadline := time.Now().Add(time.Hour)
+	pendingCtx := pendingDeadlineContext{context.Background(), deadline}
+	cancelled, cancel := context.WithDeadline(context.Background(), deadline)
+	cancel()
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		now     time.Time
+		refused bool
+	}{
+		{"before the deadline", pendingCtx, deadline.Add(-time.Nanosecond), false},
+		{"at the deadline", pendingCtx, deadline, true},
+		{"after the deadline", pendingCtx, deadline.Add(time.Nanosecond), true},
+		{"cancelled before the deadline", cancelled, deadline.Add(-time.Minute), true},
+		{"no deadline", context.Background(), deadline, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := contractStepOverran(tc.ctx, tc.now); (err != nil) != tc.refused {
+				t.Fatalf("contractStepOverran = %v, want an error: %t", err, tc.refused)
+			}
+		})
 	}
 }
 
@@ -289,16 +342,10 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 		// All n are in flight together, so the last one may wait behind
 		// the others. The limit of a step applies to the wait for each result.
 		rs, err := nh.Propose(session, buf, n*contractTimeout)
-		if err != nil {
-			t.Fatalf("Propose %d: %v", i, err)
-		}
-		// Whatever ends the test, also a failure before this result is
-		// awaited. Release may be called again after awaitResult.
-		t.Cleanup(rs.Release)
+		states = append(states, contractRequest(t, fmt.Sprintf("Propose %d", i), rs, err))
 		for j := range buf {
 			buf[j] = 0xFF
 		}
-		states = append(states, rs)
 	}
 	for i, rs := range states {
 		if r := awaitResult(t, fmt.Sprintf("Propose %d", i), rs); !r.Completed() {
@@ -586,8 +633,21 @@ func stopUnderRequests(t *testing.T, issue func(nh *NodeHost, sessions []*dbClie
 	}
 }
 
+// contractRequest returns the request of a submission, and fails the test when
+// the submission returned an error. The request is released at the end of the
+// test, whatever ends it, also a failure before its result is awaited. Release
+// may be called again after awaitResult.
+func contractRequest(t testing.TB, what string, rs *RequestState, err error) *RequestState {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	t.Cleanup(rs.Release)
+	return rs
+}
+
 // awaitResult waits for rs's result, with a deadline and a message.
-func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
+func awaitResult(t testing.TB, what string, rs *RequestState) RequestResult {
 	t.Helper()
 	defer rs.Release()
 	select {
@@ -597,6 +657,102 @@ func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
 		t.Fatalf("%s: no result before the deadline", what)
 	}
 	return RequestResult{}
+}
+
+// batchTB records what a batch of requests does with its test. Its Fatalf ends
+// the goroutine of the batch and leaves the real test running.
+type batchTB struct {
+	testing.TB
+	cleanups []func()
+	failure  string
+}
+
+func (b *batchTB) Helper() {}
+
+func (b *batchTB) Cleanup(f func()) { b.cleanups = append(b.cleanups, f) }
+
+func (b *batchTB) Fatalf(format string, args ...any) {
+	b.failure = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// TestContractRequest_ReleasedWhenABatchEndsEarly: a test that submits several
+// requests and fails before it awaited them all still releases every request
+// it submitted, by the cleanup that contractRequest registers.
+func TestContractRequest_ReleasedWhenABatchEndsEarly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// batch submits requests made by accept and ends with a failure.
+		batch    func(tb testing.TB, accept func() *RequestState)
+		accepted int
+		failure  string
+	}{
+		{
+			name: "a later submission fails",
+			batch: func(tb testing.TB, accept func() *RequestState) {
+				contractRequest(tb, "request 1", accept(), nil)
+				contractRequest(tb, "request 2", accept(), nil)
+				contractRequest(tb, "request 3", nil, ErrShardNotFound)
+			},
+			accepted: 2,
+			failure:  fmt.Sprintf("request 3: %v", ErrShardNotFound),
+		},
+		{
+			name: "an earlier result fails",
+			batch: func(tb testing.TB, accept func() *RequestState) {
+				first := contractRequest(tb, "request 1", accept(), nil)
+				contractRequest(tb, "request 2", accept(), nil)
+				contractRequest(tb, "request 3", accept(), nil)
+				if r := awaitResult(tb, "request 1", first); !r.Completed() {
+					tb.Fatalf("request 1: result code %v", r.code)
+				}
+			},
+			accepted: 3,
+			failure:  fmt.Sprintf("request 1: result code %v", RequestTerminated),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := &batchTB{TB: t}
+			var accepted []*RequestState
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				tc.batch(tb, func() *RequestState {
+					rs := newResolvedRequestState(RequestResult{code: RequestTerminated})
+					accepted = append(accepted, rs)
+					return rs
+				})
+			}()
+			<-ended
+
+			unreleased := func() int {
+				n := 0
+				for _, rs := range accepted {
+					rs.mu.Lock()
+					if !rs.released {
+						n++
+					}
+					rs.mu.Unlock()
+				}
+				return n
+			}
+			if tb.failure != tc.failure {
+				t.Fatalf("the batch failed with %q, want %q", tb.failure, tc.failure)
+			}
+			if len(accepted) != tc.accepted {
+				t.Fatalf("the batch submitted %d requests, want %d", len(accepted), tc.accepted)
+			}
+			if unreleased() == 0 {
+				t.Fatal("every request was released when the batch ended: nothing is left for the cleanup")
+			}
+			for i := len(tb.cleanups) - 1; i >= 0; i-- {
+				tb.cleanups[i]()
+			}
+			if n := unreleased(); n != 0 {
+				t.Fatalf("%d of %d requests were not released after the cleanup", n, len(accepted))
+			}
+		})
+	}
 }
 
 // TestContract_StopShardEndsRequests: through the public calls, a config
@@ -630,11 +786,7 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 	terminated := func(r RequestResult) bool { return r.Terminated() }
 	stopUnderRequests(t, func(nh *NodeHost, sessions []*dbClient.Session) {
 		add := func(what string, rs *RequestState, err error, want func(RequestResult) bool) {
-			if err != nil {
-				t.Fatalf("%s: %v", what, err)
-			}
-			t.Cleanup(rs.Release)
-			async = append(async, pending{what, rs, want})
+			async = append(async, pending{what, contractRequest(t, what, rs, err), want})
 		}
 		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
 		add("RequestAddNonVoting", rs, err, terminated)
