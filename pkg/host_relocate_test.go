@@ -1831,6 +1831,10 @@ func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 			h := openRelocateHost(t, d, !tc.legacy)
 			defer mustCloseHost(t, h)
 			paths := map[string]string{"Tree": tree, "ReplicaDir": replicaDir}
+			if dataDir == "" {
+				// The record of a pending removal is looked up through it too.
+				paths["NodeHostDir"] = d.node
+			}
 			if _, snapshot := relocateRecords(t, h); snapshot != "" {
 				paths["SnapshotDir"] = snapshot
 				paths["SnapshotData"] = filepath.Join(snapshot, "snapshot.dat")
