@@ -224,19 +224,14 @@ func TestWaitForGoroutine_FindsTheLastOfALongDump(t *testing.T) {
 	var at int
 	buf := make([]byte, 32*long)
 	if !waitUntil(contextCancelBound, func() bool {
-		dump := string(buf[:runtime.Stack(buf, true)])
-		waiting := 0
-		for start, next := 0, 0; start < len(dump); start = next {
-			next = len(dump)
-			if i := strings.Index(dump[start:], "\n\n"); i >= 0 {
-				next = start + i + 2
-			}
-			g := dump[start:next]
+		waiting, start := 0, 0
+		for g := range strings.SplitAfterSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
 			if strings.Contains(g, "parkOnMutex(") && strings.Contains(g, "sync.(*Mutex).Lock") {
 				waiting++
 				at = start
 				header = g[:strings.Index(g, "[")+1]
 			}
+			start += len(g)
 		}
 		return waiting == goroutines
 	}) {
