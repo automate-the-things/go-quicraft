@@ -44,9 +44,9 @@ const snapshotQuantumsPerFrame = 4
 // it repeats, is what the rate passes in one second, between
 // config.MinSnapshotSendChunkSize and config.MaxSnapshotSendChunkSize, and
 // never less than twice what it repeats, so half of it at the least is data.
-// With no rate the data alone is config.MaxSnapshotSendChunkSize.
-//
-// size is how many bytes of data the snapshot has.
+// It is longer where a snapshot of size bytes would otherwise need more chunks
+// than a receiver admits, which is above 32 GiB. With no rate the data alone is
+// config.MaxSnapshotSendChunkSize.
 //
 // A sender takes the size once for each transfer, because the header declares
 // the number of chunks before the first is sent.
@@ -80,15 +80,20 @@ func snapshotSendFrameBase(bytesPerSec int64) int64 {
 	return base - base%snapshotQuantumsPerFrame
 }
 
-// snapshotSendDataSize is SnapshotSendChunkSize for the rate bytesPerSec and
-// frames that repeat that many bytes. No chunk carries more data than
+// snapshotSendDataSize is SnapshotSendChunkSize for the rate bytesPerSec and a
+// snapshot of size bytes whose frames repeat that many bytes. No chunk carries more data than
 // maxSnapshotChunkDataLen, the most a receiver takes.
-func snapshotSendDataSize(bytesPerSec, repeated int64, _ uint64) int {
+func snapshotSendDataSize(bytesPerSec, repeated int64, size uint64) int {
 	if bytesPerSec <= 0 {
 		return config.MaxSnapshotSendChunkSize
 	}
 	frame := max(snapshotSendFrameBase(bytesPerSec), 2*repeated)
-	return int(min(frame-repeated, int64(maxSnapshotChunkDataLen)))
+	// Rounded up without a sum that could overflow.
+	fewEnough := size / defaultMaxSnapshotChunkCount
+	if size%defaultMaxSnapshotChunkCount != 0 {
+		fewEnough++
+	}
+	return int(min(max(uint64(frame-repeated), fewEnough), uint64(maxSnapshotChunkDataLen)))
 }
 
 // snapshotSendClock is the time a snapshotSendBudget paces by.
