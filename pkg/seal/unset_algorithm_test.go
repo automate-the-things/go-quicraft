@@ -186,12 +186,10 @@ func TestUnsetAlgorithm_UnusableRecordIsRefused(t *testing.T) {
 // barrier refuses a sealed root key that names another algorithm, even one its
 // root key authenticates: its active cipher is not derived for that algorithm.
 func TestUnsetAlgorithm_LiveReloadKeepsTheAlgorithm(t *testing.T) {
-	b, _ := testInitializedBarrier(t)
+	b, s := testInitializedBarrier(t)
 	changed := b.SealedRootKeyData()
 	changed.Algorithm = AlgAES128GCM
-	if err := b.StampSealedStateMAC(context.Background(), changed); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, b.config.DeploymentID, changed)
 	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
 		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
 	}
@@ -216,9 +214,7 @@ func TestUnsetAlgorithm_LiveReloadOfANoneMarkerKeepsTheAlgorithm(t *testing.T) {
 	changed := b.SealedRootKeyData()
 	changed.Strategy = StrategyNone
 	changed.Algorithm = 0
-	if err := b.StampSealedStateMAC(ctx, changed); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, 1, changed)
 	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
 		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
 	}
@@ -285,10 +281,18 @@ func (f fieldBlindStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRoo
 // TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed checks that a sealed root
 // key of another strategy whose Strategy field was changed to none, and whose
 // algorithm was removed, loads and opens nothing: the strategy refuses it, and
-// where one does not look at the field, the StateMAC does.
+// where one does not look at the field, the StateMAC does. The earlier form has
+// no record; a blob with one is refused at load, because the strategy none has
+// no record.
 func TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed(t *testing.T) {
 	blob, s, ct := sealedUnder(t, AlgAES256GCM, []byte("data"))
-	changed := cloneSealedRootKey(blob)
+	recorded := cloneSealedRootKey(blob)
+	recorded.Strategy = StrategyNone
+	recorded.Algorithm = 0
+	if err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(recorded); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey with a record = %v, want ErrInvalidSealedParameters", err)
+	}
+	changed := earlierForm(t, s, 1, blob)
 	changed.Strategy = StrategyNone
 	changed.Algorithm = 0
 
