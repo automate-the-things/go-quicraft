@@ -1353,6 +1353,32 @@ func TestPeerExchange_StreamNeverEndedTimesOut(t *testing.T) {
 	})
 }
 
+// TestPeerExchange_RefusedAfterTheLastFrame: a dialer that refuses the
+// acceptor's last frame does so while the acceptor waits for the end of the
+// stream. The acceptor accepted the dialer and reports no refusal of its own. A
+// dialer refused at the same point was not admitted, and reports that.
+func TestPeerExchange_RefusedAfterTheLastFrame(t *testing.T) {
+	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
+		refused := errors.New("refused after the last frame")
+		peer := scripted(!dialer, func(s *quic.Stream) error {
+			if err := v.frames(s, !dialer); err != nil {
+				return err
+			}
+			// The end under test has closed its side before this returns.
+			if _, err := io.ReadAll(s); err != nil {
+				return err
+			}
+			return refused
+		})
+		err := runSide(t, dialer, v.real(dialer), peer)
+		if dialer {
+			wantReason(t, "dialer", err, PeerVerificationRefusedByPeer)
+		} else if err != nil {
+			t.Fatalf("acceptor: %v", err)
+		}
+	})
+}
+
 func strangers(t *testing.T) (hook *testAuthenticator, d, a *peerNode, err error) {
 	t.Helper()
 	mtls := testMTLSConfig(t)

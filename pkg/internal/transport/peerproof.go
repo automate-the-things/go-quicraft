@@ -107,6 +107,10 @@ var (
 	// errPeerProofVersion refuses a peer-proof frame whose version is not
 	// the one the reader takes.
 	errPeerProofVersion = errors.New("transport: unknown peer proof version")
+
+	// errPeerProofTrailing refuses an exchange whose peer sent more after its
+	// last frame.
+	errPeerProofTrailing = errors.New("transport: bytes after the last peer proof frame")
 )
 
 // peerProofBindings holds the two exporter values of one connection.
@@ -261,6 +265,19 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 	return payload[1:], nil
 }
 
+// readPeerStreamEnd reads the end of the proof stream from r. A byte after the
+// last frame of the exchange is refused.
+func readPeerStreamEnd(r io.Reader) error {
+	var extra [1]byte
+	switch _, err := io.ReadFull(r, extra[:]); {
+	case err == nil:
+		return errPeerProofTrailing
+	case !errors.Is(err, io.EOF):
+		return fmt.Errorf("transport: read the end of the proof stream: %w", err)
+	}
+	return nil
+}
+
 // errPeerProofNoChain refuses a connection whose TLS state holds no
 // verified peer chain to hand to the hook.
 var errPeerProofNoChain = errors.New("transport: no verified peer certificate chain")
@@ -356,11 +373,30 @@ func (x *peerExchange) sent(err error) error {
 	return x.fail(reason, err)
 }
 
-// finish closes this end's side of the stream. An exchange that is late here
-// has not passed.
+// finish closes this end's side of the stream and then reads the peer's side
+// to its end: QUIC counts a stream against its opener's limit until both
+// sides are done, so one that is only closed would hold a place for as long as
+// the connection lives. Both ends close before they read, so neither waits for
+// the other's read, and a peer that closes without reading passes. The read
+// side is not cancelled instead: a peer told to stop sending before it has
+// closed gets an error from its own close. An exchange that is late here has
+// not passed.
+//
+// The dialer judges the acceptor's last frame after the acceptor has sent it,
+// so the acceptor can wait here for a dialer that refuses it. That refusal is
+// the dialer's to report: this end accepted the dialer, and the connection is
+// closed already.
 func (x *peerExchange) finish() error {
 	if err := x.stream.Close(); err != nil {
 		return x.fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	if err := readPeerStreamEnd(x.stream); err != nil {
+		err = x.fail(PeerVerificationNoProof, err)
+		refusal, ok := errors.AsType[*PeerVerificationError](err)
+		if x.inbound && ok && refusal.Reason == PeerVerificationRefusedByPeer {
+			return nil
+		}
+		return err
 	}
 	if err := peerProofLate(x.ctx, "the exchange"); err != nil {
 		return x.fail(PeerVerificationTimedOut, err)
