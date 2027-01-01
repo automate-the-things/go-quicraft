@@ -274,10 +274,17 @@ type Barrier struct {
 	// via BarrierConfig.AEADProvider.
 	aeadProvider AEADProvider
 
-	// algorithm is the AEAD in force: BarrierConfig.Algorithm, or when that is
-	// unset AES-256-GCM until a sealed root key is loaded and then the one it
-	// records. Guarded by mu.
+	// algorithm is the AEAD of the current epoch: BarrierConfig.Algorithm, or when
+	// that is unset AES-256-GCM until a sealed root key is loaded and then the one
+	// it records. RotateTo changes it with the epoch. Guarded by mu.
 	algorithm SymmetricAlgorithm
+
+	// configuredAlgorithm is the SymmetricAlgorithm Config returns and a load must
+	// match: BarrierConfig.Algorithm, 0 when unset, until RotateTo gives a set one
+	// a new value. Nothing else reads config.Algorithm after NewBarrier. It is
+	// atomic and not guarded by mu because the embedder's code may call Config
+	// while the lock is held.
+	configuredAlgorithm atomic.Uint32
 
 	// params holds the algorithms of every epoch of the initialized or loaded
 	// sealed root key: its record, or what the earlier form means. nil before
@@ -558,7 +565,7 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		alg = SelectOptimalAlgorithm(false)
 	}
 
-	return &Barrier{
+	b := &Barrier{
 		config:         config,
 		state:          barrierUninitialized,
 		hkdfVersion:    currentHKDFVersion,
@@ -575,7 +582,9 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		timeNow:        time.Now,
 		randReader:     rand.Reader,
 		lockRootKey:    enclave.NewMemorySized,
-	}, nil
+	}
+	b.configuredAlgorithm.Store(uint32(config.Algorithm))
+	return b, nil
 }
 
 // MustNewBarrier is NewBarrier for a configuration known to be valid at
@@ -628,12 +637,18 @@ func (b *Barrier) ShouldRotateKey() bool {
 	return b.invocations.ShouldRotate()
 }
 
-// Config returns the barrier's configuration as it was given: an unset
-// Algorithm reads as unset. Algorithm returns the one in force.
-func (b *Barrier) Config() BarrierConfig { return b.config }
+// Config returns the barrier's configuration as it was given, except that a
+// successful RotateTo gives an Algorithm that is set the new value. An unset
+// Algorithm reads as unset, always. Algorithm returns the one of the current epoch.
+func (b *Barrier) Config() BarrierConfig {
+	config := b.config
+	config.Algorithm = SymmetricAlgorithm(b.configuredAlgorithm.Load())
+	return config
+}
 
-// Algorithm returns the AEAD in force: that of the current epoch after
-// Initialize or SetSealedRootKey, and before both the one a new barrier takes.
+// Algorithm returns the AEAD of the current epoch, under which Encrypt writes,
+// after Initialize or SetSealedRootKey, and before both the one a new barrier
+// takes. An earlier epoch may have another one: see RotateTo.
 func (b *Barrier) Algorithm() SymmetricAlgorithm {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -1551,7 +1566,7 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 	}
 
 	if b.config.StatePersister != nil {
-		newEpoch, err := b.rotateLocked(context.WithoutCancel(ctx))
+		newEpoch, err := b.rotateLocked(context.WithoutCancel(ctx), 0)
 		if err == nil {
 			// "known-zero for this process" is the accurate claim, and the
 			// qualifier is not pedantry: the rotated-to epoch is a pure function
@@ -2555,8 +2570,46 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // even if ctx ends meanwhile, and Rotate returns the new epoch. Stopping
 // between a successful persist and the commit would leave the durable blob
 // describing an epoch this barrier never adopted.
+//
+// The new epoch keeps the AEAD of the current one. RotateTo changes it.
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
-	newEpoch, hookErr, err := b.rotateAndReport(ctx)
+	return b.rotate(ctx, 0)
+}
+
+// RotateTo is Rotate with the AEAD of the next epoch: it opens that epoch under
+// the AEAD called name, a name SymmetricAlgorithm.String returns. Everything
+// said of Rotate holds for it too, and with the name of the current AEAD it is
+// Rotate.
+//
+// Every earlier epoch keeps its AEAD and stays readable. Its data leaves the old
+// AEAD when it is written again and PurgeEpochsBefore drops the epoch; the
+// sealed root key then no longer names that AEAD.
+//
+// A name this build does not have is ErrUnsupportedAlgorithm, and one FIPS mode
+// does not allow is ErrAlgorithmNotFIPSApproved. Both are returned before
+// anything else is checked, and no epoch is opened. After any error that comes
+// with epoch 0 the current epoch, its AEAD and the configuration are as before.
+//
+// After a successful call a BarrierConfig.Algorithm that was set has the new
+// value in this barrier, so Seal, SetSealedRootKey and Unseal go on working; an
+// unset one stays unset. The caller's stored setting is the caller's to change:
+// a barrier configured for the old AEAD refuses the new sealed root key with an
+// *AlgorithmMismatchError.
+func (b *Barrier) RotateTo(ctx context.Context, name string) (uint64, error) {
+	alg, err := SymmetricAlgorithmByName(name)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkFIPSApproved(alg); err != nil {
+		return 0, err
+	}
+	return b.rotate(ctx, alg)
+}
+
+// rotate is Rotate and RotateTo: next is the AEAD of the new epoch, 0 the
+// current one.
+func (b *Barrier) rotate(ctx context.Context, next SymmetricAlgorithm) (uint64, error) {
+	newEpoch, hookErr, err := b.rotateAndReport(ctx, next)
 	if hookErr != nil {
 		// Built here, where b.mu is released: the hook's error may read the barrier.
 		return newEpoch, &verifiedEpochHookError{
@@ -2623,10 +2676,10 @@ func (b *Barrier) finishPersistError(err error) error {
 	return err
 }
 
-// rotateAndReport is the part of Rotate that holds the barrier's lock. It
+// rotateAndReport is the part of rotate that holds the barrier's lock. It
 // rotates and hands the new epoch to BarrierConfig.VerifiedEpochHook. hookErr is
 // the hook's own error, which it does not format; err is the rotation's.
-func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr, err error) {
+func (b *Barrier) rotateAndReport(ctx context.Context, next SymmetricAlgorithm) (newEpoch uint64, hookErr, err error) {
 	b.mu.Lock()
 	// Deferred, so a panic in a tracker or the hook cannot leave the lock held.
 	defer b.mu.Unlock()
@@ -2640,7 +2693,7 @@ func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr
 			b.reportEpochDuringPanicLocked(b.epoch)
 		}
 	}()
-	newEpoch, err = b.rotateLocked(ctx)
+	newEpoch, err = b.rotateLocked(ctx, next)
 	returned = true
 	if err != nil {
 		return newEpoch, nil, err
@@ -2724,7 +2777,38 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 	}
 }
 
-// rotateLocked is Rotate's body. It is factored out because Unseal must also be
+// nextParameters returns the algorithms of a barrier that opens epoch under the
+// AEAD next: params with one more entry, or params itself when next is 0 or the
+// AEAD of its last entry, which then holds for epoch too.
+func nextParameters(params *sealAlgorithms, next SymmetricAlgorithm, epoch uint64) *sealAlgorithms {
+	if next == 0 {
+		return params
+	}
+	entry := params.epochs[len(params.epochs)-1]
+	if entry.alg == next {
+		return params
+	}
+	entry.From, entry.AEAD, entry.alg = epoch, next.String(), next
+	return &sealAlgorithms{epochs: append(slices.Clone(params.epochs), entry), stateMAC: params.stateMAC}
+}
+
+// adoptParametersLocked installs what nextParameters returned, with what follows
+// from the AEAD of the new epoch. It cannot fail. The caller must hold b.mu
+// (write lock) and install the epoch and its cipher under the same hold.
+func (b *Barrier) adoptParametersLocked(params *sealAlgorithms) {
+	if params == b.params {
+		return
+	}
+	b.params = params
+	b.algorithm = params.epochs[len(params.epochs)-1].alg
+	b.maxPlaintext = b.algorithm.MaxPlaintextSize()
+	if b.configuredAlgorithm.Load() != 0 {
+		b.configuredAlgorithm.Store(uint32(b.algorithm))
+	}
+}
+
+// rotateLocked is the body of Rotate and RotateTo; next is the AEAD of the new
+// epoch, 0 the current one. It is factored out because Unseal must also be
 // able to rotate — see resolveInvocationBudget — while already holding b.mu.
 // Its records go through recordLocked: the log handler is the embedder's code,
 // and under the lock its panic or its use of the barrier must not reach the
@@ -2732,7 +2816,7 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 // none, and its records name an error by its type. The embedder may use the same
 // value elsewhere, and two goroutines must not format it at once. The caller
 // must hold the exclusive write lock.
-func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
+func (b *Barrier) rotateLocked(ctx context.Context, next SymmetricAlgorithm) (uint64, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
 	}
@@ -2774,6 +2858,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 
 	oldEpoch := b.epoch
 	newEpoch := b.epoch + 1
+	params := nextParameters(b.params, next, newEpoch)
 
 	// Step 1: derive the new DEK and cipher. Open the root key enclave
 	// temporarily for HKDF derivation.
@@ -2799,7 +2884,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	)
 	err = rootBuf.WithBytes(func(root []byte) error {
 		var derr error
-		dek, aead, derr = b.deriveEpochCipher(b.params, root, b.salt, newEpoch)
+		dek, aead, derr = b.deriveEpochCipher(params, root, b.salt, newEpoch)
 		return derr
 	})
 	if err != nil {
@@ -2835,8 +2920,8 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.Epoch = newEpoch
 	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
-	// The last entry of the record holds for the new epoch too.
-	writeParameters(candidate, b.params)
+	// The last entry of the record holds for the new epoch.
+	writeParameters(candidate, params)
 	// Re-authenticate the metadata: Epoch and KnownEpochs both changed, and a
 	// blob whose MAC still covered the OLD values would be rejected by the next
 	// Unseal (correctly — it would be indistinguishable from an edited one).
@@ -2860,6 +2945,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// under the held write lock. After this point the NEW key is active and the
 	// rotation has succeeded; the trackers below are reset against the new epoch.
 	b.epoch = newEpoch
+	b.adoptParametersLocked(params)
 	// The persister reported the new state durable and the root key stamped its
 	// StateMAC: the new epoch is verified. The floor rises with the epoch,
 	// before the caller's trackers run below.
@@ -4174,7 +4260,7 @@ func (b *Barrier) loadedParametersLocked(sealed *SealedRootKey) (SymmetricAlgori
 // gives the load and nothing more: Unseal asks the constructed strategy.
 func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, error) {
 	recorded := sealed.Algorithm
-	if configured := b.config.Algorithm; configured != 0 {
+	if configured := SymmetricAlgorithm(b.configuredAlgorithm.Load()); configured != 0 {
 		if recorded != 0 && recorded != configured {
 			return 0, &AlgorithmMismatchError{Sealed: recorded, Configured: configured}
 		}
