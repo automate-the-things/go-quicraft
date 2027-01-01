@@ -477,6 +477,60 @@ func TestParameters_UnknownNameUsesNoKey(t *testing.T) {
 	}
 }
 
+// TestParameters_RecordIsCheckedBeforeTheAlgorithm checks that the record
+// decides a refusal before the number in Algorithm and the configuration are
+// compared with it: a name this build does not have is reported by that name.
+func TestParameters_RecordIsCheckedBeforeTheAlgorithm(t *testing.T) {
+	genuine, s, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	unnamed := cloneSealedRootKey(genuine)
+	unnamed.Parameters.Epochs[0].AEAD = "AEGIS-256"
+	want := UnsupportedParameterError{"aead", "AEGIS-256"}
+	live := MustNewBarrier(testBarrierConfig(1))
+	if err := live.SetSealedRootKey(genuine); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := live.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	unnamedLive := live.SealedRootKeyData()
+	unnamedLive.Parameters.Epochs[0].AEAD = "AEGIS-256"
+
+	for _, configured := range []SymmetricAlgorithm{0, AlgAES256GCM, AlgAES128GCM} {
+		cfg := testBarrierConfig(1)
+		cfg.Algorithm = configured
+		for _, alg := range []SymmetricAlgorithm{AlgAES256GCM, AlgAES192GCM, unknownAlg, 0} {
+			unnamed.Algorithm, unnamedLive.Algorithm = alg, alg
+			err := MustNewBarrier(cfg).SetSealedRootKey(unnamed)
+			var unknown *UnsupportedParameterError
+			if !errors.As(err, &unknown) || *unknown != want || !errors.Is(err, ErrUnsupportedAlgorithm) {
+				t.Errorf("algorithm %#x with %#x configured: SetSealedRootKey = %v, want %+v", byte(alg), byte(configured), err, want)
+			}
+			unknown = nil
+			err = live.SetSealedRootKey(unnamedLive)
+			if !errors.As(err, &unknown) || *unknown != want || errors.Is(err, ErrLiveReloadKeyChange) != (alg != AlgAES256GCM) {
+				t.Errorf("algorithm %#x on an unsealed barrier: SetSealedRootKey = %v, want %+v", byte(alg), err, want)
+			}
+		}
+
+		for _, alg := range []SymmetricAlgorithm{0, unknownAlg, AlgAES192GCM} {
+			other := cloneSealedRootKey(genuine)
+			other.Algorithm = alg
+			if err := MustNewBarrier(cfg).SetSealedRootKey(other); !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Errorf("algorithm %#x beside another name with %#x configured: SetSealedRootKey = %v, want ErrInvalidSealedParameters",
+					byte(alg), byte(configured), err)
+			}
+		}
+	}
+
+	cfg := testBarrierConfig(1)
+	cfg.Algorithm = AlgAES128GCM
+	var mismatch *AlgorithmMismatchError
+	err := MustNewBarrier(cfg).SetSealedRootKey(genuine)
+	if !errors.As(err, &mismatch) || mismatch.Sealed != AlgAES256GCM || mismatch.Configured != AlgAES128GCM {
+		t.Errorf("another algorithm configured: SetSealedRootKey = %v, want *AlgorithmMismatchError", err)
+	}
+}
+
 // TestParameters_ShapeIsRefused checks that the entries must describe exactly
 // the known epochs, and that what does is accepted.
 func TestParameters_ShapeIsRefused(t *testing.T) {
