@@ -1021,6 +1021,49 @@ func TestParameters_StampOfTheEarlierFormAsksTheKeptCiphers(t *testing.T) {
 	checkStampRefused(t, unsealedWith(t, s, without), "an epoch the barrier does not have", blob)
 }
 
+// TestParameters_StampedEarlierFormLoads checks that a fresh barrier with the
+// same configuration loads and unseals every HKDFV2 blob the barrier stamps, also
+// one that recorded no algorithm, and that a refused one still records none.
+func TestParameters_StampedEarlierFormLoads(t *testing.T) {
+	ctx := context.Background()
+	for _, configured := range []SymmetricAlgorithm{0, AlgAES128GCM} {
+		t.Run(fmt.Sprintf("configured %d", configured), func(t *testing.T) {
+			sealed, s, frame := sealedUnder(t, AlgAES128GCM, frameText(1))
+			cfg := testBarrierConfig(1)
+			cfg.Algorithm = configured
+			load := func(blob *SealedRootKey) *Barrier {
+				t.Helper()
+				b := MustNewBarrier(cfg)
+				if err := b.SetSealedRootKey(blob); err != nil {
+					t.Fatalf("SetSealedRootKey: %v", err)
+				}
+				if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+					t.Fatalf("Unseal: %v", err)
+				}
+				return b
+			}
+			b := load(sealed)
+			for _, recorded := range []SymmetricAlgorithm{0, AlgAES128GCM} {
+				blob := cloneSealedRootKey(sealed)
+				blob.HKDFVersion, blob.Parameters = HKDFV2, nil
+				blob.Algorithm, blob.StateMAC = recorded, nil
+				if err := b.StampSealedStateMAC(ctx, blob); err != nil {
+					t.Fatalf("StampSealedStateMAC with algorithm %d: %v", recorded, err)
+				}
+				if blob.Algorithm != AlgAES128GCM {
+					t.Errorf("the stamped blob records algorithm %d, want %d", blob.Algorithm, AlgAES128GCM)
+				}
+				mustDecrypt(t, load(blob), frame, frameText(1))
+			}
+
+			refused := cloneSealedRootKey(sealed)
+			refused.HKDFVersion, refused.Parameters, refused.Algorithm = HKDFV2, nil, 0
+			refused.KnownEpochs = []uint64{0, 1}
+			checkStampRefused(t, b, "no algorithm and an epoch 0", refused)
+		})
+	}
+}
+
 // TestParameters_StampWithRootKeyNeedsTheRecord checks the stamp that has no
 // barrier to ask for a missing record.
 func TestParameters_StampWithRootKeyNeedsTheRecord(t *testing.T) {
