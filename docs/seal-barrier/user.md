@@ -54,6 +54,17 @@ records no algorithm loads only with `Algorithm` set to the one its data was
 written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
 marker of the strategy `none` holds no key and loads either way.
 
+The sealed root key also names the algorithms of every epoch and of the MAC over
+it, in `SealedRootKey.Parameters`. The barrier writes that record itself, and a
+name the build does not have is refused with `*UnsupportedParameterError` before
+any key is used. If your code copies a sealed root key field by field, copy
+`Parameters` too.
+
+A directory written by v1.0.0-rc.2 opens as it is. The first unseal writes its
+sealed root key in the new form when the barrier has a `StatePersister`. An
+earlier build refuses that form with `ErrUnsupportedHKDFVersion`, so keep a
+verified backup if you may have to go back.
+
 `barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
 is what you set, and stays unset when you set nothing.
 
@@ -673,8 +684,8 @@ build. `Barrier.Seal()` does not rewrap anything.
    `RootKeyProtected`. Wrap it with `SealRootKeyProtected` of a strategy from
    `NewSoftwareStrategyFIPS`, then destroy it.
 2. Copy the barrier's state from `SealedRootKeyData()` into the new blob:
-   `Version`, `Epoch`, `KnownEpochs`, `Salt`, `HKDFVersion`, `Algorithm` and
-   `LoadGeneration`.
+   `Version`, `Epoch`, `KnownEpochs`, `Salt`, `HKDFVersion`, `Algorithm`,
+   `Parameters` and `LoadGeneration`.
 3. Call `StampSealedStateMAC` on the new blob last, and persist it.
 4. Confirm that it unseals before you deploy the FIPS build.
 
