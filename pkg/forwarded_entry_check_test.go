@@ -6,6 +6,8 @@ package quicraft
 import (
 	"bytes"
 	"crypto/x509"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -125,6 +127,41 @@ func TestMemberAdmission_PanicRefuses(t *testing.T) {
 			t.Errorf("drop reason %q, want refused_entry", reason)
 		}
 	})
+}
+
+// A check that panics with nil refuses too, in a program that runs with
+// GODEBUG=panicnil=1, where recover returns nil for such a panic as it does
+// when nothing panicked.
+func TestMemberAdmission_NilPanicRefuses(t *testing.T) {
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",panicnil=1")
+	if r := func() (r any) {
+		defer func() { r = recover() }()
+		panic(nil)
+	}(); r != nil {
+		t.Fatalf("recover returned %v for panic(nil), want nil: the test proves nothing", r)
+	}
+
+	check := func(e ForwardedEntry) error {
+		if string(e.Command) == "panic" {
+			panic(nil)
+		}
+		return nil
+	}
+	deliver, metrics := admissionRig(t, check)
+	sent := commandEntries([]byte("first"), []byte("panic"), []byte("last"))
+	got := deliver(sent)
+	if len(got) != 1 || len(got[0].Entries) != 2 ||
+		string(got[0].Entries[0].Cmd) != "first" || string(got[0].Entries[1].Cmd) != "last" {
+		t.Errorf("delivered %+v, want one message with the first and the last entry", got)
+	}
+	if reason := metrics.lastReason(); reason != "refused_entry" {
+		t.Errorf("drop reason %q, want refused_entry", reason)
+	}
+
+	h := &hostMessageHandler{admitEntry: check}
+	if err := h.askEntry(ForwardedEntry{}, &sent[1]); err == nil || !strings.Contains(err.Error(), "panicked with nil") {
+		t.Errorf("the refusal is %v, want one that says the check panicked with nil", err)
+	}
 }
 
 // An entry whose type no member may forward is taken out before the check, and
