@@ -522,6 +522,77 @@ func TestRotateTo_EveryPairOfAEADs(t *testing.T) {
 	}
 }
 
+// checkOwnState checks that the sealed root key the persister was given last is
+// the barrier's own, and that the barrier works by what it says.
+func checkOwnState(t *testing.T, b *Barrier, p *recordingPersister, when string) {
+	t.Helper()
+	persisted, _ := p.snapshot()
+	own := b.SealedRootKeyData()
+	if !reflect.DeepEqual(persisted, own) {
+		t.Fatalf("%s: the persister has %s, the barrier %s", when, mustJSON(t, persisted), mustJSON(t, own))
+	}
+	if b.hkdfVersion != own.HKDFVersion {
+		t.Fatalf("%s: the barrier derives with version %d and holds a version %d key", when, b.hkdfVersion, own.HKDFVersion)
+	}
+	if own.HKDFVersion == HKDFV3 {
+		checkRecord(t, when, own, b.params.record())
+	}
+	if own.Algorithm != 0 {
+		checkAlgorithm(t, b, when, own.Algorithm)
+	}
+	for _, params := range []*sealAlgorithms{b.params, b.cipherParams} {
+		if e, ok := params.at(own.Epoch); !ok || e.alg != b.algorithm {
+			t.Fatalf("%s: epoch %d is recorded with %s, want %s", when, own.Epoch, e.alg, b.algorithm)
+		}
+	}
+}
+
+// A live reload compares the blob with the AEADs the held ciphers were made
+// with, so the barrier has to remember that of the epoch RotateTo opened too.
+func TestRotateTo_LiveReloadOfTheOwnState(t *testing.T) {
+	for name, unnamed := range map[string]bool{
+		"every held epoch is named": false,
+		"a held epoch is not named": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, p, _ := rotateToBarrier(t, AlgAES128GCM, false, nil)
+			frames := make(map[uint64][]byte)
+			if unnamed {
+				b, _, _, frames = reloadedWithoutEpoch(t, 1)
+				b.config.StatePersister = p.persist
+			}
+			write := func(want SymmetricAlgorithm) {
+				t.Helper()
+				epoch := b.CurrentEpoch()
+				frames[epoch], _ = mustRoundTrip(t, b, frameText(epoch))
+				checkHeaderAlgorithm(t, frames[epoch], want)
+			}
+			readAll := func() {
+				t.Helper()
+				for epoch, ct := range frames {
+					mustDecrypt(t, b, ct, frameText(epoch))
+				}
+			}
+			write(AlgAES128GCM)
+			for _, alg := range []SymmetricAlgorithm{AlgAES256GCM, AlgAES192GCM, AlgAES128GCM} {
+				epoch := mustRotateTo(t, b, alg)
+				write(alg)
+				readAll()
+				checkOwnState(t, b, p, "after RotateTo")
+
+				own := b.SealedRootKeyData()
+				if err := b.SetSealedRootKey(own); err != nil {
+					t.Fatalf("SetSealedRootKey with the state of epoch %d: %v", epoch, err)
+				}
+				checkRecord(t, "after the reload", b.SealedRootKeyData(), own.Parameters)
+				checkAlgorithm(t, b, "after the reload", alg)
+				readAll()
+				write(alg)
+			}
+		})
+	}
+}
+
 // TestRotateTo_HookErrorKeepsTheNewEpoch checks that the error of the verified
 // epoch hook comes with the new epoch, which stands with its AEAD.
 func TestRotateTo_HookErrorKeepsTheNewEpoch(t *testing.T) {
