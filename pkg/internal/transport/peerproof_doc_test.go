@@ -129,9 +129,14 @@ func peerProofAlgorithmFaults(file *ast.File, scoped peerProofScopedImport) []st
 	return faults
 }
 
-// peerProofHookNames are the identifiers a file handles the hook by: its type
-// and Config field, the transport's field, and the two sides of the exchange.
-var peerProofHookNames = []string{"PeerVerifier", "peerVerifier", "verifyPeerOutbound", "verifyPeerInbound"}
+// peerProofHookNames are the identifiers a file handles a hook by. For each of
+// the two versions: its type and Config field, the transport's field, and the
+// two sides of the exchange; and verifyPeer, which picks the version.
+var peerProofHookNames = []string{
+	"PeerVerifier", "peerVerifier", "verifyPeerOutbound", "verifyPeerInbound",
+	"PeerAuthenticator", "peerAuthenticator", "authenticatePeerOutbound", "authenticatePeerInbound",
+	"verifyPeer",
+}
 
 // peerProofUsesHook reports whether file uses one of peerProofHookNames.
 func peerProofUsesHook(file *ast.File) bool {
@@ -186,6 +191,11 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 		{"package p\nfunc (t *T) f() bool { return t.peerVerifier != nil }\n", true},
 		{"package p\nfunc f() { v := hook(); verifyPeerInbound(v) }\n", true},
 		{"package p\nfunc f() { v := hook(); verifyPeerOutbound(v) }\n", true},
+		{"package p\nvar a PeerAuthenticator\n", true},
+		{"package p\nfunc (t *T) f() bool { return t.peerAuthenticator != nil }\n", true},
+		{"package p\nfunc f() { a := hook(); authenticatePeerInbound(a) }\n", true},
+		{"package p\nfunc f() { a := hook(); authenticatePeerOutbound(a) }\n", true},
+		{"package p\nfunc (t *T) f() error { return t.verifyPeer() }\n", true},
 		{"package p\nfunc f() { v := hook(); use(v) }\n", false},
 	} {
 		file, err := parser.ParseFile(fset, "sample.go", c.src, 0)
@@ -218,7 +228,7 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 			t.Errorf("%s handles the peer-verification hook and names an algorithm: %s", name, fault)
 		}
 	}
-	for _, need := range []string{"peerproof.go", "config.go", "quic.go", "conn.go", "recv.go"} {
+	for _, need := range []string{"peerproof.go", "peerauth.go", "config.go", "quic.go", "conn.go", "recv.go"} {
 		if !slices.Contains(checked, need) {
 			t.Errorf("%s was not checked; checked %v", need, checked)
 		}

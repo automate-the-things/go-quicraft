@@ -17,10 +17,13 @@
 // requires, touched or not; a finding on the standard library, the
 // toolchain or a module with no require line is reported, not failed. -bump
 // moves every failing require to latest and every vulnerable requirement
-// to at least its fixed version with `go get` (one with an advisory that
-// names no fix is skipped), runs `go mod tidy`, prints what moved
-// and any replace that needs a hand edit, and exits 0 unless a step failed;
-// the caller then re-runs the check. It is refused with -base or -vuln.
+// to at least its fixed version with `go get`, runs `go mod tidy`, prints
+// what moved and any replace that needs a hand edit, and exits 0 unless a
+// step failed; the caller then re-runs the check. One advisory without a
+// published fix stops every upgrade that an advisory of that module asks
+// for, also when another advisory of the module has a fix. A move of the
+// module to its latest version can still happen. -bump is refused with
+// -base or -vuln.
 //
 // Exit status: 0 pass, 1 an undocumented lag, 2 a usage error, an unreadable
 // go.mod or a lookup, go command, git or govulncheck failure (GOPROXY=off

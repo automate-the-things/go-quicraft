@@ -152,6 +152,12 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	members := map[uint64]string{1: addrs[1], 2: addrs[2]}
 	start := func(replicaID uint64, members map[uint64]string) {
 		scfg := testShardConfig(transferShard, replicaID)
+		// The members need a leader that stays. The stranger only ever calls
+		// elections, and those are the contact awaited below, so it keeps the
+		// short default timeout.
+		if replicaID != stranger {
+			steadyElections(&scfg)
+		}
 		scfg.MemberIdentities = make(map[uint64]string, len(members))
 		for id := range members {
 			scfg.MemberIdentities[id] = ids[id]

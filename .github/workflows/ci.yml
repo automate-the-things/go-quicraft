@@ -1,5 +1,12 @@
-# ci-template: v1.91.2 — canonical CI for all first-party Go repos.
-# v1.92.0 (2026-12-06), taken after v1.95.0 (v1.93.0 and v1.93.1 are not in this copy): a
+# ci-template: v1.95.0 — canonical CI for all first-party Go repos.
+# v1.93.0 (2026-12-28), taken after v1.95.0: third-party images come from
+# ghcr.io/<owner>/third-party/, by the digest pinned in scripts/tool-pins.sh
+# (THIRD_PARTY_IMAGES). Preflight resolves the copies once (output
+# `third_party`; a missing copy fails it) and the toolchain, lint, image,
+# lint-gates, integration-image, integration and soak jobs take them as
+# MAKEFLAGS. LOCAL: the pin file here lists none, so the output is empty and
+# Preflight prints a notice. testdata/ci-third-party-tests.py.
+# v1.92.0 (2026-12-06), taken after v1.95.0: a
 # pull request of documentation alone (DOCS_ONLY_PATTERN, less
 # DOCS_ONLY_EXCLUDE) skips the Go steps of Lint, Lint Gates and Row, and CI Gate
 # reads those skips as passed. A push to main keeps its own rule,
@@ -24,33 +31,15 @@
 # testdata/runner-select-tests.py, runner-labels-tests.py and
 # merge-queue-tests.py.
 # v1.91.2 (2026-12-30): on a self-hosted runner a run uses image tags of its
-# own, <image>-r<run id>-<attempt> (CI_IMAGE_RUN_TAG; ci-image-once.sh v3
-# `tag`). The name `make -s toolchain-image` or `make -s it-image` prints is
-# the same for every run on a host, and a main or merge_group job took it off
-# an image another run was about to start a container by; that run then failed,
-# or built the image through a Make prerequisite, outside the build lock. The
-# shared name is now a cache, set only under the build lock. Every image
-# `make` builds or runs is named on its command line (TOOLCHAIN_IMAGE=,
-# IT_IMAGE=): the Makefile must not `override` them. The Lease steps take the
-# image lock, in the soak job too, and the lease carries the label
-# ci.run-image, by which reap-stale-ci-stacks.sh v8 knows a run tag in use.
-# Takes ci-image-once.sh v3 and ci-image-cache.sh v13 with it.
-# v1.91.1 (2026-12-29): two jobs that set one image tag at the same moment:
-# the one that lost built an image main had already published, and could take
-# the tag off an image that another job of the run was about to use
-# (ci-image-cache.sh v11, ci-image-once.sh v2). A pulled image is now this
-# run's image, like a built one. reap-stale-ci-stacks.sh v7: a stale image lock
-# that cannot be removed is tried once a second, and the reason is printed.
+# own, <image>-r<run id>-<attempt> (CI_IMAGE_RUN_TAG; ci-image-once.sh `tag`).
+# The shared name is a cache, set only under the build lock. Every image `make`
+# builds or runs is named on its command line (TOOLCHAIN_IMAGE=, IT_IMAGE=):
+# the Makefile must not `override` them. The Lease steps take the image lock.
+# v1.91.1 (2026-12-29): a pulled image is this run's image, like a built one,
+# and a job that loses the race for a tag does not build it again.
 # v1.91.0 (2026-12-29): an image is built once per run on each self-hosted
-# host. The hand-over of v1.85.0 is for hosted jobs, so every self-hosted job
-# built the image itself: the test jobs of one merge group built one 10 GB
-# image up to 19 times side by side on one host. Each build of the toolchain
-# and the integration image now goes through scripts/ci-image-once.sh: the
-# first job on a host builds, the run's other jobs there wait and use that
-# image, and one tag is never built twice at the same time on a host. An image
-# of another run is refused in a main or merge_group run as before. Hosted jobs
-# are unchanged. A new build step puts the same call before its command:
-# scripts/ci-image-once.sh build <image> -- <command>.
+# host, through scripts/ci-image-once.sh build <image> -- <command>. An image
+# of another run is refused in a main or merge_group run.
 # testdata/ci-image-once-tests.py.
 # v1.90.0 (2026-12-27): two changes under CI_RUNNER_POOL=balanced, because the
 # account runs a limited number of hosted jobs at once and every run waited for
@@ -76,25 +65,12 @@
 # LOCAL: Lint also runs the SPEC and ROADMAP agreement check of v1.56
 # (scripts/spec-roadmap-check.py), on every event.
 # testdata/spec-roadmap-check-tests.py.
-# v1.89.0 (2026-12-26): a merge_group run took the hosted pool first while the
-# merge queue runners stood ready, and its jobs waited for a hosted runner.
-# With CI_QUEUE_RUNNER_LABEL set and valid under `balanced`, the runner
-# selection sends a merge_group run to the self-hosted queue runners first.
-# Hosted is the overflow: only when a job of this repository that asks for the
-# queue label has waited past CI_OVERFLOW_WAIT_SECONDS and longer than its
-# oldest queued hosted job. The jobs of pull requests and pushes no longer
-# count against a merge_group run. Label unset, or another event: unchanged.
-# testdata/runner-select-tests.py part M.
-# LOCAL: Signatures follows the selection in a merge_group run. In that run
-# Preflight, Gitleaks, Queue sweep, Template harness, OpenRaft benchmark TLS
-# and Toolchain (which runs only when the hosted pool is picked) are hosted.
-# v1.88.0 (2026-12-26): GitHub hands a runner any queued job whose labels it
-# covers, so a merge queue runner took older pull request and push jobs, and
-# merge_group jobs waited. With the repository variable CI_PR_RUNNER_LABEL
-# set, the runner selection appends it to each self-hosted list of a pull
-# request and of a push to main, beside the pool label; no merge queue runner
-# carries it. Unset or empty changes nothing. A merge_group run, a hosted
-# selection and the main-only lists never take it.
+# v1.89.0 (2026-12-26): a merge_group run took the self-hosted queue runners
+# first under CI_QUEUE_RUNNER_LABEL; ended by v1.94.0.
+# LOCAL: Signatures follows the selection in a merge_group run.
+# v1.88.0 (2026-12-26): with the repository variable CI_PR_RUNNER_LABEL set, the
+# runner selection appends it to each self-hosted list of a pull request and of
+# a push to main, beside the pool label. Unset or empty changes nothing.
 # testdata/runner-select-tests.py part P.
 # v1.87.0 (2026-12-26): a push to main whose diff from the
 # previous main commit (github.event.before) is documentation only, by
@@ -1207,6 +1183,9 @@ jobs:
       # `toolchain_hit` false (a miss, which the toolchain job builds once).
       toolchain_ref: ${{ steps.toolchain.outputs.ref }}
       toolchain_hit: ${{ steps.toolchain.outputs.hit }}
+      # v1.93.0: `NAME=ghcr.io/<owner>/third-party/<path>:<tag>@<digest>` for
+      # each third-party pin, one line: the image jobs' MAKEFLAGS.
+      third_party: ${{ steps.third_party.outputs.makeflags }}
     steps:
       # v1.67 (Tenant Agent order 2026-12-01 18:17Z): a pull_request run is
       # held, and ends here, when the PR is a draft, conflicts with its base
@@ -3120,6 +3099,23 @@ jobs:
             echo "hit=false" >> "$GITHUB_OUTPUT"
             echo "::notice title=toolchain-image::no published toolchain image for this content hash; the toolchain job builds it once for this run"
           fi
+
+      # Every third-party image a gate pulls is the ghcr.io copy of its pin in
+      # scripts/tool-pins.sh, by digest; a missing copy fails here. A pin file
+      # with no THIRD_PARTY_IMAGES line gives an empty line.
+      - name: Resolve the third-party images
+        id: third_party
+        if: ${{ steps.guard.outputs.verdict != 'held' && steps.guard.outputs.verdict == 'run' && github.server_url == 'https://github.com' }}
+        run: |
+          if ! grep -q '^THIRD_PARTY_IMAGES=' scripts/tool-pins.sh 2>/dev/null; then
+            echo "makeflags=" >> "$GITHUB_OUTPUT"
+            echo "::notice title=third-party::scripts/tool-pins.sh lists no THIRD_PARTY_IMAGES"
+            exit 0
+          fi
+          line=$(scripts/ci-image-cache.sh resolve third-party)
+          echo "makeflags=$line" >> "$GITHUB_OUTPUT"
+          tr ' ' '\n' <<<"$line"
+
   # v1.85.0 (Tenant Agent order, rulings 1894 and 1901): the toolchain image
   # is built AT MOST ONCE per run, and normally not at all. Preflight
   # resolves main's `<hash>-main` once (read-only); on a hit every job pulls
@@ -3148,6 +3144,8 @@ jobs:
     if: ${{ github.server_url == 'https://github.com' && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.toolchain_hit == 'false' && needs.preflight.outputs.docs_push != 'true' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x a cold toolchain build's p95)
+    env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
     permissions:
       contents: read
     outputs:
@@ -3316,6 +3314,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',lint,') }}
     timeout-minutes: 60
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
       CI_IMAGE_NAMESPACE: ci-images
@@ -3739,6 +3738,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && (needs.preflight.outputs.go_paths != 'false' || needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true') && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
     timeout-minutes: 120     # hosted runner: both image builds cold, build, security and trivy image (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_IMAGE_NAMESPACE: ci-images   # v1.30
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       # v1.22: the cache volumes' trust class. Only a push to main writes the
@@ -4545,6 +4545,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.lint_gates != 'false' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',lint-gates,') }}
     timeout-minutes: 90      # hosted runner: a cold toolchain image build, then the gates (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       # v1.22: the cache volumes' trust class (as in the image job).
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
@@ -4821,6 +4822,7 @@ jobs:
       apk_index_sum: ${{ steps.index.outputs.apk_index_sum }}
       it_shards: ${{ steps.affected.outputs.shards }}   # v1.86.0: empty means every shard
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_IMAGE_NAMESPACE: ${{ vars.CI_IMAGE_NAMESPACE }}
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
@@ -5119,6 +5121,7 @@ jobs:
           - shard: walsync-e2e
             walsync: ./test/integration/e2e
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       # LOCAL (#1418): the legs share GITHUB_JOB; the leg's index keeps its
       # BuildKit builder apart, so its reap leaves a sibling leg's alone.
       BUILDX_LEG: ${{ strategy.job-index }}
@@ -5429,6 +5432,7 @@ jobs:
     # <<< CUSTOMIZE
     timeout-minutes: 180     # hosted runner: a cold image build, SOAK_MINUTES, then one iteration (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       SOAK_MINUTES: 30        # CUSTOMIZE
       SOAK_TARGET: integration-test   # CUSTOMIZE: a make target of the integration image
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-

@@ -269,7 +269,7 @@ func TestGoldenSealedStateMAC_LastCandidateVerifies(t *testing.T) {
 // goldenSealedJSON returns the stored form of a whole sealed root key that the
 // golden passphrase opens: the current one with params, or the one
 // v1.0.0-rc.2 wrote without.
-func goldenSealedJSON(t *testing.T, version HKDFVersion, params *SealParameters) []byte {
+func goldenSealedJSON(t *testing.T, version HKDFVersion, params *Parameters) []byte {
 	t.Helper()
 	s := goldenSealedState()
 	s.CreatedAt = time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC)
@@ -286,37 +286,70 @@ func goldenSealedJSON(t *testing.T, version HKDFVersion, params *SealParameters)
 	return raw
 }
 
-// openGoldenSealedJSON decodes raw, loads it into a barrier with default
-// settings and opens it. It returns what was decoded and the barrier.
-func openGoldenSealedJSON(t *testing.T, raw []byte) (*SealedRootKey, *Barrier) {
-	t.Helper()
-	var sealed SealedRootKey
-	if err := json.Unmarshal(raw, &sealed); err != nil {
+// decodeGoldenSealedJSON returns the sealed root key stored as raw.
+func decodeGoldenSealedJSON(raw []byte) (*SealedRootKey, error) {
+	sealed := &SealedRootKey{}
+	err := json.Unmarshal(raw, sealed)
+	return sealed, err
+}
+
+// TestGoldenSealedRootKeyJSON pins the stored JSON of a sealed root key, in the
+// current form and in the one v1.0.0-rc.2 wrote, and opens the current one.
+func TestGoldenSealedRootKeyJSON(t *testing.T) {
+	record := defaultRecord(defaultEpoch(7, AlgAES128GCM), defaultEpoch(9, AlgAES256GCM))
+	golden.Check(t, "sealed-root-key-json.bin", goldenSealedJSON(t, HKDFV3, record))
+	sealed, err := decodeGoldenSealedJSON(golden.Load(t, "sealed-root-key-json.bin"))
+	if err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
+	checkRecord(t, "the fixture", sealed, record)
 	b := MustNewBarrier(testBarrierConfig(goldenDeploymentID))
-	if err := b.SetSealedRootKey(&sealed); err != nil {
+	if err := b.SetSealedRootKey(sealed); err != nil {
 		t.Fatalf("SetSealedRootKey: %v", err)
 	}
 	if err := b.Unseal(context.Background(), goldenStrategy(t), Credentials{}); err != nil {
 		t.Fatalf("Unseal: %v", err)
 	}
-	return &sealed, b
-}
-
-// TestGoldenSealedRootKeyJSON pins the stored JSON of a sealed root key, in the
-// current form and in the one v1.0.0-rc.2 wrote, and opens both.
-func TestGoldenSealedRootKeyJSON(t *testing.T) {
-	record := defaultRecord(defaultEpoch(7, AlgAES128GCM), defaultEpoch(9, AlgAES256GCM))
-	golden.Check(t, "sealed-root-key-json.bin", goldenSealedJSON(t, HKDFV3, record))
-	sealed, b := openGoldenSealedJSON(t, golden.Load(t, "sealed-root-key-json.bin"))
-	checkRecord(t, "the fixture", sealed, record)
 	checkRecord(t, "the opened fixture", b.SealedRootKeyData(), record)
 
 	checkGoldenReencoded(t, "sealed-root-key-json.v1.0.0-rc.2.bin", goldenSealedJSON(t, HKDFV2, nil))
-	sealed, b = openGoldenSealedJSON(t, golden.Load(t, "sealed-root-key-json.v1.0.0-rc.2.bin"))
+}
+
+// TestGoldenSealedRootKeyJSON_LastCandidate decodes the sealed root key
+// v1.0.0-rc.2 stored and checks its state MAC. The fixture is never regenerated.
+// It calls the verifier's own computation, which scripts/check-disk-format.sh
+// recognises as a reader of the kept bytes;
+// TestGoldenSealedRootKeyJSON_LastCandidateOpens goes through the barrier.
+func TestGoldenSealedRootKeyJSON_LastCandidate(t *testing.T) {
+	sealed, err := decodeGoldenSealedJSON(golden.Load(t, "sealed-root-key-json.v1.0.0-rc.2.bin"))
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	want, err := sealedStateMAC(goldenRootKey, goldenDeploymentID, sealed)
+	if err != nil {
+		t.Fatalf("sealedStateMAC: %v", err)
+	}
+	if !bytes.Equal(sealed.StateMAC, want) {
+		t.Fatalf("state MAC of the last candidate = %x, computed %x", sealed.StateMAC, want)
+	}
+}
+
+// TestGoldenSealedRootKeyJSON_LastCandidateOpens loads the sealed root key
+// v1.0.0-rc.2 stored into a barrier and opens it.
+func TestGoldenSealedRootKeyJSON_LastCandidateOpens(t *testing.T) {
+	sealed, err := decodeGoldenSealedJSON(golden.Load(t, "sealed-root-key-json.v1.0.0-rc.2.bin"))
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
 	if sealed.HKDFVersion != HKDFV2 || sealed.Parameters != nil {
 		t.Fatalf("the kept fixture has version %d with record %+v", sealed.HKDFVersion, sealed.Parameters)
+	}
+	b := MustNewBarrier(testBarrierConfig(goldenDeploymentID))
+	if err := b.SetSealedRootKey(sealed); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(context.Background(), goldenStrategy(t), Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
 	}
 	checkRecord(t, "the opened kept fixture", b.SealedRootKeyData(), defaultRecord(defaultEpoch(7, AlgAES256GCM)))
 }
