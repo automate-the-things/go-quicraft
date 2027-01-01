@@ -291,9 +291,22 @@ func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode) int {
 	return lead
 }
 
-// engineView returns h's report of the shard.
+// engineView returns h's report of the shard with the leader and the term of
+// the raft peer. The host's own report takes both from a cached view that the
+// engine's listener updates some time after the peer has changed, so it can
+// still show a term, or a leadership, that is over.
 func engineView(h *Host, shardID uint64) (*ShardInfo, error) {
-	return h.ShardInfo(shardID)
+	v, err := h.ShardInfo(shardID)
+	if err != nil {
+		return nil, err
+	}
+	node := h.engine.GetNode(shardID)
+	if node == nil {
+		return nil, fmt.Errorf("shard %d has no engine node", shardID)
+	}
+	v.LeaderID, v.Term = node.LeaderAndTerm()
+	v.IsLeader = v.LeaderID == v.ReplicaID
+	return v, nil
 }
 
 // caughtUpLeader chooses between the full replicas 0 and 1: it returns the one
