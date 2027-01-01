@@ -112,6 +112,15 @@ func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
 	return ReplicaRoleUnknown
 }
 
+// entryCheckPanicError refuses an entry whose check panicked. It makes its text
+// only when asked: the value is the check's, and its String or Error method can
+// block, which the receive path must not wait for.
+type entryCheckPanicError struct{ value any }
+
+func (e *entryCheckPanicError) Error() string {
+	return fmt.Sprintf("the entry check panicked: %v", e.value)
+}
+
 // admitForwardedEntries asks the host's Entry check about each entry of msg, a
 // Propose message whose sender authorizeInbound has bound, and takes the
 // refused ones out. The received entries are not changed in place: the batch
@@ -167,7 +176,7 @@ func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err
 	asked.Kind, asked.Command = kind, e.Cmd
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the entry check panicked: %v", r)
+			err = &entryCheckPanicError{value: r}
 		}
 	}()
 	return h.admitEntry(asked)
