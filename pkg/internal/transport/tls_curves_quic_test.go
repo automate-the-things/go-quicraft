@@ -121,12 +121,6 @@ func (c *pipePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return len(p), nil
 }
 
-// TestAcceptAndHold_KeepsConnectionOpen checks that an accepted connection
-// serves a stream after the accepted callback has returned, and ends only when
-// its client closes it. It runs in a synctest bubble, so synctest.Wait returns
-// only once the helper has nothing left to do for the connection: a helper that
-// closes it has done so before the round trip begins. The packets go over a
-// net.Pipe because a goroutine that waits on a socket never counts as blocked.
 // sendAll writes msg to stream and ends its send side.
 func sendAll(t *testing.T, stream *quic.Stream, msg string) {
 	t.Helper()
@@ -147,6 +141,12 @@ func wantAll(t *testing.T, stream *quic.Stream, want string) {
 	}
 }
 
+// TestAcceptAndHold_KeepsConnectionOpen checks that an accepted connection
+// serves a stream after the accepted callback has returned, and ends only when
+// its client closes it. It runs in a synctest bubble, so synctest.Wait returns
+// only once the helper has nothing left to do for the connection: a helper that
+// closes it has done so before the round trip begins. The packets go over a
+// net.Pipe because a goroutine that waits on a socket never counts as blocked.
 func TestAcceptAndHold_KeepsConnectionOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
