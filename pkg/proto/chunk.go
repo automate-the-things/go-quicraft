@@ -349,8 +349,7 @@ var ErrSnapshotMembershipChanged = errors.New("proto: the chunks of a snapshot h
 // from. Every other error of the reader is about what the stream holds, or is
 // the one its reserve function gave.
 type SnapshotChunkReadError struct {
-	// Err is the stream's own error, or io.ErrUnexpectedEOF when the stream
-	// ended in the middle of a read.
+	// Err is the error the stream gave.
 	Err error
 }
 
