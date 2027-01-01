@@ -25,7 +25,7 @@ import (
 // key. It is stored in SealedRootKey.Parameters, which an HKDFV3 sealed root key
 // must have and every other one must not. Names are matched exactly, case
 // included.
-type SealParameters struct {
+type SealParameters struct { //nolint:revive // the prefix tells it from the KDF parameters
 	// Epochs holds the parameters of the epochs in ascending order of From. An
 	// entry holds from its epoch up to the next entry, so epochs in a row with
 	// the same parameters share one.
