@@ -12944,6 +12944,24 @@ func TestBuildTransportConfig_WithMTLS(t *testing.T) {
 	}
 }
 
+// TestBuildTransportConfig_SnapshotSendRateReachesTheTransport verifies that
+// the host hands MaxSnapshotSendRate to the transport as it was set, and that
+// a rate left unset stays no limit.
+func TestBuildTransportConfig_SnapshotSendRateReachesTheTransport(t *testing.T) {
+	for _, rate := range []int64{0, config.MinMaxSnapshotReceiveRate, 5 << 20} {
+		hc := config.HostConfig{
+			ListenAddress:   ":4001",
+			DeploymentID:    1,
+			TransportConfig: config.TransportConfig{MaxSnapshotSendRate: rate},
+		}
+		hc.SetDefaults()
+
+		if got := buildTransportConfig(hc).MaxSnapshotSendRate; got != rate {
+			t.Fatalf("MaxSnapshotSendRate in the transport: got %d, want %d", got, rate)
+		}
+	}
+}
+
 // TestBuildTransportConfig_WithRevocation verifies that when
 // RevocationConfig is set on the HostConfig, the transport config
 // receives the mapped fields.

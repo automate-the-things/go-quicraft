@@ -15499,6 +15499,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		StreamPoolSize:            tc.StreamPoolSize,
 		MaxStreamPoolSize:         tc.MaxStreamPoolSize,
 		MaxSnapshotReceiveRate:    tc.MaxSnapshotReceiveRate,
+		MaxSnapshotSendRate:       tc.MaxSnapshotSendRate,
 		MaxConcurrentSnapshotRecv: tc.MaxConcurrentSnapshotReceives,
 		MaxSnapshotReceiveMemory:  tc.MaxSnapshotReceiveMemory,
 		MaxMessageReceiveMemory:   tc.MaxMessageReceiveMemory,

@@ -17,6 +17,8 @@ package transport
 import (
 	"errors"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 )
 
 // TestSetDefaultsAppliesProductionValues verifies that SetDefaults fills
@@ -122,6 +124,8 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 		{"pool size exceeds max", func(c *Config) { c.StreamPoolSize, c.MaxStreamPoolSize = 300, 256 }, ErrInvalidStreamPoolSize},
 		{"zero max pool size", func(c *Config) { c.StreamPoolSize, c.MaxStreamPoolSize = 1, 0 }, ErrInvalidMaxStreamPoolSize},
 		{"negative snapshot receive rate", func(c *Config) { c.MaxSnapshotReceiveRate = -1 }, ErrInvalidMaxSnapshotReceiveRate},
+		{"negative snapshot send rate", func(c *Config) { c.MaxSnapshotSendRate = -1 }, ErrInvalidMaxSnapshotSendRate},
+		{"snapshot send rate below the least", func(c *Config) { c.MaxSnapshotSendRate = config.MinMaxSnapshotReceiveRate - 1 }, ErrInvalidMaxSnapshotSendRate},
 		{"zero concurrent snapshot recv", func(c *Config) { c.MaxConcurrentSnapshotRecv = 0 }, ErrInvalidMaxConcurrentSnapshotRecv},
 		{"negative snapshot memory", func(c *Config) { c.MaxSnapshotReceiveMemory = -1 }, ErrInvalidMaxSnapshotReceiveMemory},
 		{"zero batch max size", func(c *Config) { c.SendBatchMaxSize = 0 }, ErrInvalidSendBatchMaxSize},
