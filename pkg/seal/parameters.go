@@ -170,6 +170,17 @@ func (a *sealAlgorithms) withKDF(kdf string, from uint64) *sealAlgorithms {
 	return next
 }
 
+// withEpochOf returns a with the algorithms other has for epoch, which is above
+// every epoch a has an entry for, and those after it. Earlier epochs keep theirs.
+func (a *sealAlgorithms) withEpochOf(other *sealAlgorithms, epoch uint64) *sealAlgorithms {
+	e, ok := other.at(epoch)
+	if !ok || a.sameAt(epoch, other) {
+		return a
+	}
+	e.From = epoch
+	return &sealAlgorithms{epochs: append(slices.Clone(a.epochs), e), stateMAC: a.stateMAC}
+}
+
 // withMAC returns a with the state MAC mac. An empty name, which is an unset
 // BarrierConfig.MAC, keeps the recorded one; Validate has checked every other.
 func (a *sealAlgorithms) withMAC(mac string) *sealAlgorithms {

@@ -287,7 +287,8 @@ type Barrier struct {
 
 	// cipherParams holds the algorithms the ciphers were derived with. It differs
 	// from params after a live reload that names fewer epochs, which keeps the
-	// ciphers. An epoch a rotation opens continues its last entry. Guarded by mu.
+	// ciphers. A rotation adds what it derived the new epoch's cipher with. The
+	// value is replaced and never changed. Guarded by mu.
 	cipherParams *sealAlgorithms
 
 	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
@@ -3048,6 +3049,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	b.cipher = aead
 	b.deks[newEpoch] = dekPK
 	b.ciphers[newEpoch] = aead
+	b.cipherParams = b.cipherParams.withEpochOf(params, newEpoch)
 	b.knownEpochs[newEpoch] = struct{}{}
 
 	// Adopt the state that was just persisted, so SealedRootKeyData() and the
@@ -3946,7 +3948,7 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // configured cipher, and the blob keeps the 0. An epoch's algorithms are those of
 // the cipher the barrier keeps for it, also when a live reload left the epoch out
 // of its record. An epoch above the current one has those of the record's last
-// entry, as a rotation gives it.
+// entry, as a rotation gives it unless BarrierConfig.KDF names another one.
 //
 // Parameters are compared by what they say for each epoch in KnownEpochs, so an
 // entry may start at an epoch the blob does not name, and are stamped as given.
@@ -4023,7 +4025,7 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 // cipher are the ones it was derived with: a live reload that changes them is
 // refused. For an epoch it does not name they are those of the cipher the barrier
 // keeps. An epoch above the current one continues the last entry, as a rotation
-// does. It reports false for any other epoch, also when an entry of the record
+// without a configured KDF does. It reports false for any other epoch, also when an entry of the record
 // reaches over it. Caller must hold b.mu.
 func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
 	if _, named := b.knownEpochs[epoch]; named || epoch > b.epoch {
