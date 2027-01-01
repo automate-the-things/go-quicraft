@@ -330,8 +330,9 @@ low rate means a follower waits longer for its snapshot, so choose one that move
 your largest snapshot in a time you accept, also when eight are sent at once.
 
 A receiver ends a transfer that does not move on, whatever the sender's setting:
-when a chunk takes longer than 30 seconds, when the transfer is below 4 KB/s on
-average after its first minute, or when it passes its limit. The limit is the
+when a chunk takes longer than 30 seconds, when the transfer, after its first
+minute, moved less than 4 KB/s on average over the last minute, or when it
+passes its limit. The limit is the
 time the declared chunks take at the receiver's own `MaxSnapshotReceiveRate`
 times 16, between 5 minutes and an hour, or 16 seconds for each declared chunk
 when that is longer. A host at the least rate keeps within all three.

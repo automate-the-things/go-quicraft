@@ -13,5 +13,5 @@
 
 - A host that receives a snapshot allows it 16 seconds for each chunk the sender
   declares, also when that is longer than an hour, which was the most before. A
-  transfer must move at least 4 KB/s on average after its first minute, where
-  1 KB/s was enough (#2420).
+  transfer must move at least 4 KB/s on average over the last minute, once its
+  first minute is over, where 1 KB/s over its whole time was enough (#2420).
