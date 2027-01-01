@@ -401,13 +401,14 @@ where `verified` is the highest epoch a root key has verified in this process) �
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
 `HKDFVersion` `HKDFV3` or `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
-barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
-→ `Parameters` [the record an `HKDFV3` blob must have](#the-record-of-algorithms),
-and none in an `HKDFV2` blob
+barrier the error also matches `ErrLiveReloadKeyChange`) → `Parameters`
+[the record an `HKDFV3` blob must have](#the-record-of-algorithms), and none in
+an `HKDFV2` blob → agreement with the configured `Algorithm`
 → on an unsealed barrier only: the blob's `StateMAC` present and as long as the
 MAC it names, then verified under the loaded root key (`ErrLiveReloadKeyChange`) → the
-load-generation fence → `Epoch`, `Salt` and the algorithms of the current epoch
-unchanged (`ErrLiveReloadKeyChange`) →
+load-generation fence → `Epoch`, `Salt` and the algorithms of every epoch whose
+cipher the barrier holds and the blob still names unchanged
+(`ErrLiveReloadKeyChange`) →
 a blob below the claimed `LoadGeneration` refused by a superseded barrier
 (`*SupersededError`), otherwise re-stamped with the claim and written through the
 `StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
@@ -475,8 +476,9 @@ algorithms, because nothing changes them after `Initialize`.
 AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
 that differs from the record is refused by `SetSealedRootKey` with
 `*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
-"unrecorded": it loads under the configured algorithm, and is refused with
-`ErrUnsupportedAlgorithm` when none is configured.
+"unrecorded": an `HKDFV2` blob loads under the configured algorithm, and is
+refused with `ErrUnsupportedAlgorithm` when none is configured. An `HKDFV3` blob
+is refused, because its record names an algorithm.
 
 The marker of the strategy `none` never records an algorithm and is the one
 exception: it loads with none configured. `SealedRootKey.Strategy` is not
@@ -521,10 +523,14 @@ a derivation is called:
 - `ErrInvalidSealedParameters` is the answer to a record with no entry, with
   entries not in ascending order, with a first entry above the lowest known
   epoch, with two equal neighbours, with an entry that covers no known epoch, or
-  with a last entry that does not name the AEAD of `Algorithm`
+  with a last entry that does not name the AEAD of `Algorithm`; when the build
+  or the mode does not allow `Algorithm` itself, the error also matches the one
+  for that
 - `ErrInvalidSealedParameters` is also the answer to an `HKDFV3` blob without a
-  record and to an `HKDFV2` blob with one. `HKDFVersion` alone decides which
-  form is read
+  record or with the strategy `none`, and to an `HKDFV2` blob with a record.
+  `HKDFVersion` alone decides which form is read
+- a configured algorithm is compared with a record that passed these checks, so
+  an unknown name is reported by that name, whatever `Algorithm` holds
 
 The record is plaintext, like every field beside `Ciphertext`, and is trusted
 only once `Unseal` has verified the `StateMAC`, which covers it: a blob with a
@@ -552,7 +558,11 @@ The two versions differ in the sealed root key, not in the derivation: `HKDFV3`
 has the record of algorithms and `HKDFV2` has none. An epoch's key has the same
 bytes under both, so data written before the record existed stays readable.
 
-`Initialize` stamps `HKDFV3`. `SetSealedRootKey` rejects a value that is neither
+The write that claims the load generation turns `HKDFV2` into `HKDFV3`. Only an
+unseal that gives the barrier a software epoch key makes that claim, and it
+writes only with a `StatePersister`. A delegated unseal keeps the form it read.
+
+`Initialize` stamps `HKDFV3`, except in the marker of the strategy `none`. `SetSealedRootKey` rejects a value that is neither
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
 remedy for a refused blob is to restore the genuine sealed state, or to unseal
 it with the build that wrote it. Wipe and reseal only a format this build does
@@ -614,9 +624,9 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
 | `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
-| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of the current epoch; seal the barrier first |
+| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of an epoch whose cipher the barrier holds and the blob still names; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
-| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version has none, or does not fit the blob's epochs; also from the two stamp functions |
+| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier |
 | `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |

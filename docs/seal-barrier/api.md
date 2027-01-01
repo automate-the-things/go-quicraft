@@ -107,7 +107,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `ErrInvalidSealedParameters` (the record of algorithms is missing from an `HKDFV3` blob, present in an `HKDFV2` one, or does not fit its epochs), `*UnsupportedParameterError` (the record names an algorithm this build does not have; matches `ErrUnsupportedAlgorithm`), `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none and is not the marker of the strategy `none`, or records one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, the salt or the algorithms of the current epoch; an HKDF version this build does not read also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `ErrInvalidSealedParameters` (the record of algorithms is missing from an `HKDFV3` blob, present in an `HKDFV2` one or beside the strategy `none`, or does not fit its epochs or `Algorithm`), `*UnsupportedParameterError` (the record names an algorithm this build does not have; matches `ErrUnsupportedAlgorithm`), `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none and is not the marker of the strategy `none`, or records one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, the salt or the algorithms of an epoch whose cipher the barrier holds and the blob still names; an HKDF version this build does not read also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `ErrInvalidSealedKey` (a `StatePersister` is configured and the largest `LoadGeneration` has no successor to claim), `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
@@ -283,9 +283,13 @@ Both check `sealed.Parameters` before they use the key. An unknown name is an
 `ErrInvalidSealedParameters`. For an `HKDFV3` blob without `Parameters`,
 `StampSealedStateMAC` fills in the barrier's own, for the epochs in
 `sealed.KnownEpochs`, and refuses `Parameters` that differ from them with
-`ErrInvalidSealedParameters`. `StampSealedStateMACWithRootKey` has no barrier to
-ask and refuses the blob with `ErrInvalidSealedParameters`. A refused blob is
-not changed.
+`ErrInvalidSealedParameters`. An `HKDFV2` blob means its `Algorithm` for every
+epoch in `KnownEpochs`, or the barrier's current one when it names none;
+`StampSealedStateMAC` refuses it with the same error when the barrier has other
+algorithms for one of them. `StampSealedStateMACWithRootKey` has no barrier to
+ask: it refuses an `HKDFV3` blob without `Parameters` with
+`ErrInvalidSealedParameters` and does not compare an `HKDFV2` one. A refused
+blob is not changed.
 
 `RootKey`, `RootKeyProtected` and `StampSealedStateMAC` open the sealed root key,
 and `ctx` bounds that open: go-enclave hands
@@ -513,7 +517,9 @@ holds. The sentinel and typed errors of the package are listed in
 - **`SealedRootKey.Version`**: the sealed-blob format version.
 - **`HKDFVersion`**: `HKDFV3` is the current form and has `Parameters`.
   `HKDFV2`, the form of builds up to v1.0.0-rc.2, has none; it is read, and the
-  first unseal with a `StatePersister` writes the blob as `HKDFV3`. Every other
+  first unseal with a `StatePersister` writes the blob as `HKDFV3` when the
+  strategy gives the barrier a software epoch key. A delegated unseal leaves the
+  form as it is, and the marker of the strategy `none` is always `HKDFV2`. Every other
   value is refused with `ErrUnsupportedHKDFVersion`, and so is `HKDFV3` by a
   build up to v1.0.0-rc.2.
 - **`StateMAC` covered-field encoding**: version byte `3` for an `HKDFV3` blob and
