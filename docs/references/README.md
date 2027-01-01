@@ -128,7 +128,7 @@ RFC 10007 has no result here yet.
 | RFC 5280 | RFC 8399, 9549: comparison of DNS names and of name constraints | apply, met by the certificate check: `TestUpdatingRFCs_InternationalizedNames`; see [internationalized names](#internationalized-names) |
 | RFC 5280 | RFC 8399, 9549: email addresses, domain components and display of names | do not apply: no email address or domain component is read from a certificate, and there is no user interface |
 | RFC 5280 | RFC 9608 §4: a `noRevAvail` leaf | applies, met: `TestCRLIssuerCoverage_NoRevAvailLeafCheckedAsAnyOther`; the RFC allows leaving the revocation check out, and go-quicraft keeps it |
-| RFC 5280 | RFC 9608 §3: `noRevAvail` together with a CA flag, a CRL location or an OCSP location makes a certificate invalid | applies, not met: the combination is not refused; a configured revocation check still runs |
+| RFC 5280 | RFC 9608 §3: `noRevAvail` together with a CA flag, a CRL location or an OCSP location makes a certificate invalid | applies, met: `TestNoRevAvailContradiction_RefusedInHandshake`; both sides of a handshake refuse the combination, also without a revocation check, in every certificate of the chain but the trust anchor |
 | RFC 5280 | RFC 9618 | applies, met by crypto/x509 |
 | RFC 5280 | RFC 9925 §4: an unsigned certificate is refused | applies, met: `TestUpdatingRFCs_LeafRefusedInHandshake` |
 | RFC 5280 | 9259 | applies, met: `TestUpdatingRFCs_LeafRefusedInHandshake` |
