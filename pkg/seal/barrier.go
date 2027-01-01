@@ -4162,7 +4162,7 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 // algorithms of every epoch a sealed root key names. HKDFVersion alone decides
 // where they come from: the record of an HKDFV3 blob, which it must have, or for
 // an HKDFV2 blob, which must have none, the AEAD of Algorithm with the default
-// names. No other reading is tried. sealed.KnownEpochs must be checked before.
+// names. A StrategyNone marker is an HKDFV2 blob. No other reading is tried. sealed.KnownEpochs must be checked before.
 // The caller must hold b.mu.
 func (b *Barrier) loadedParametersLocked(sealed *SealedRootKey) (SymmetricAlgorithm, *sealAlgorithms, error) {
 	switch sealed.HKDFVersion {

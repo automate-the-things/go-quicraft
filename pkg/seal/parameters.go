@@ -157,9 +157,13 @@ func (m MACParameters) hashes() (mac, kdf func() hash.Hash, err error) {
 }
 
 // recordedParameters checks the record of an HKDFV3 sealed root key and returns
-// it resolved. It uses no key. A name the build does not have is refused before
-// the shape of the record is judged.
+// it resolved. It uses no key. StrategyNone, which uses no algorithm, has no
+// record. A name the build does not have is refused before the shape of the
+// record is judged.
 func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
+	if s.Strategy == StrategyNone {
+		return nil, ErrInvalidSealedParameters
+	}
 	p := s.Parameters
 	// Each entry covers a known epoch, so there are never more entries than
 	// epochs. Checked first: it bounds the work below.
