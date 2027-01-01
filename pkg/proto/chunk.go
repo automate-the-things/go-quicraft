@@ -14,6 +14,11 @@
 
 package proto
 
+import (
+	"bytes"
+	"math"
+)
+
 // SnapshotChunk is used for streaming snapshots between nodes via
 // transport. The wire format has 15 fixed uint64 fields plus HasFileInfo
 // (bool as uint64), followed by variable-length fields:
@@ -70,8 +75,9 @@ type SnapshotChunk struct {
 	Epoch uint64
 	// Data is the chunk payload. After UnmarshalFrom, Data aliases the
 	// source buffer (zero-copy), like Entry.Cmd. The caller must copy if
-	// the data needs to outlive the buffer. On the receive path each
-	// chunk is read into a buffer of its own, which is not pooled.
+	// the data needs to outlive the buffer. On the receive path the data of
+	// each chunk is read into memory of its own, which is not pooled; see
+	// SnapshotChunkFront.
 	Data []byte
 }
 
@@ -299,4 +305,306 @@ func (sc *SnapshotChunk) Reset() {
 	sc.BinVer = 0
 	sc.Epoch = 0
 	sc.Data = nil
+}
+
+// SnapshotChunkFront finds the part of an encoded chunk that stands before its
+// data while that part arrives, so that a reader of a stream can read the data
+// straight into memory of its own. The zero value is ready for one chunk.
+//
+// Scan takes the bytes held so far and says how many more to read. It checks
+// every length, count and version as UnmarshalFromWindow does and allocates
+// nothing. When it returns 0 the other methods may be used.
+//
+// The metadata of a chunk is its path, its file record and its membership:
+// the fields that repeat in the chunks of one file. Equal metadata has equal
+// bytes, because the maps of a membership are written in order.
+type SnapshotChunkFront struct {
+	step frontStep
+	// pos is the next byte to read. need is how many bytes from there the step
+	// takes, and after is how many more the front has at the least.
+	pos, need, after int
+
+	// left is the number of entries still to read of the map in hand.
+	left, maps int
+	entries    int
+
+	chunkSize uint64
+	dataLen   int
+	// The metadata is [snapshotChunkPathOffset:pathEnd] and
+	// [pathEnd+snapshotChunkFileIDBytes:metadataEnd].
+	pathEnd, metadataEnd int
+}
+
+// frontStep names what SnapshotChunkFront reads next.
+type frontStep uint8
+
+const (
+	frontStart frontStep = iota
+	frontPathLen
+	frontPath
+	frontFilePathLen
+	frontFilePath
+	frontFileMetadata
+	frontMembershipVersion
+	frontMembershipFixed
+	frontMapCount
+	frontMapSize
+	frontMapEntry
+	frontMapValue
+	frontTail
+	frontDataLen
+	frontDone
+)
+
+const (
+	// snapshotChunkPathOffset is where the path starts, with its length: after
+	// the nine numbers ShardID to FileSize.
+	snapshotChunkPathOffset = 9 * 8
+	// snapshotChunkFileIDBytes is FileChunkID and FileChunkCount.
+	snapshotChunkFileIDBytes = 2 * 8
+	// snapshotChunkTailBytes is OnDiskIndex, DeploymentID, BinVer and Epoch.
+	snapshotChunkTailBytes = 4 * 8
+
+	membershipMaps    = 6
+	membershipBoolMap = 3 // Removed is the fourth map
+
+	// The least a front has from its tail, and from its membership, to its end.
+	frontTailMin       = snapshotChunkTailBytes + 4
+	frontMembershipMin = membershipFixedSize + membershipMaps*4 + frontTailMin
+
+	// frontEntryBytes is what one entry of a membership map takes decoded,
+	// apart from its value. It is the cost of the worst map, which has one
+	// entry and room for eight.
+	frontEntryBytes = 256
+	// frontFixedBytes is what six empty maps take, and the rounding of the
+	// strings beside them.
+	frontFixedBytes = 512
+)
+
+// Scan reads on in buf, which holds the chunk from its first byte, and returns
+// how many more bytes to read before the next call, or 0 when buf holds the
+// whole front. It never asks for a byte of the data.
+func (f *SnapshotChunkFront) Scan(buf []byte, w WireWindow) (more int, err error) {
+	for f.step != frontDone {
+		if short := f.pos + f.need - len(buf); short > 0 {
+			return short + f.after, nil
+		}
+		if err := f.advance(buf[f.pos:], w); err != nil {
+			return 0, err
+		}
+	}
+	return 0, nil
+}
+
+// next ends a step that read n bytes. The step that follows takes need bytes
+// and at least after bytes stand behind them.
+func (f *SnapshotChunkFront) next(step frontStep, n, need, after int) {
+	f.step, f.pos, f.need, f.after = step, f.pos+n, need, after
+}
+
+// advance makes one step. b starts at pos and holds the bytes the step needs.
+func (f *SnapshotChunkFront) advance(b []byte, w WireWindow) error {
+	switch f.step {
+	case frontStart:
+		f.next(frontPathLen, 0, snapshotChunkPathOffset+4, snapshotChunkFileIDBytes+8+frontMembershipMin)
+	case frontPathLen:
+		f.chunkSize = getUint64(b[56:])
+		n, err := fieldLen(b[snapshotChunkPathOffset:], MaxFilepathLen, ErrFilepathTooLong)
+		if err != nil {
+			return err
+		}
+		f.pathEnd = snapshotChunkPathOffset + 4 + n
+		f.next(frontPath, snapshotChunkPathOffset+4, n+snapshotChunkFileIDBytes+8, frontMembershipMin)
+	case frontPath:
+		if getBool(b[f.need-8:]) {
+			f.next(frontFilePathLen, f.need, 4, 2*8+4+frontMembershipMin)
+		} else {
+			f.next(frontMembershipVersion, f.need, 1, frontMembershipMin-1)
+		}
+	case frontFilePathLen:
+		n, err := fieldLen(b, MaxFilepathLen, ErrFilepathTooLong)
+		if err != nil {
+			return err
+		}
+		f.next(frontFilePath, 4, n+2*8+4, frontMembershipMin)
+	case frontFilePath:
+		n, err := fieldLen(b[f.need-4:], MaxMetadataLen, ErrMetadataTooLong)
+		if err != nil {
+			return err
+		}
+		f.next(frontFileMetadata, f.need, n, frontMembershipMin)
+	case frontFileMetadata:
+		f.next(frontMembershipVersion, f.need, 1, frontMembershipMin-1)
+	case frontTail:
+		if !w.Accepts(getUint64(b[16:])) {
+			return ErrUnsupportedVersion
+		}
+		f.next(frontDataLen, snapshotChunkTailBytes, 4, 0)
+	case frontDataLen:
+		n, err := fieldLen(b, MaxSnapshotChunkDataLen, ErrChunkDataTooLong)
+		if err != nil {
+			return err
+		}
+		if f.chunkSize != 0 && f.chunkSize != uint64(n) {
+			return ErrChunkSizeMismatch
+		}
+		f.dataLen = n
+		f.next(frontDone, 4, 0, 0)
+	default:
+		return f.advanceMembership(b)
+	}
+	return nil
+}
+
+// advanceMembership makes the steps of advance that read the membership.
+func (f *SnapshotChunkFront) advanceMembership(b []byte) error {
+	// behind is what the front has at the least after the map in hand.
+	behind := (membershipMaps-1-f.maps)*4 + frontTailMin
+	switch f.step {
+	case frontMembershipVersion:
+		if !acceptsMembershipFormatVersion(b[0]) {
+			return &UnsupportedMembershipVersionError{Found: b[0]}
+		}
+		f.next(frontMembershipFixed, 0, membershipFixedSize, frontMembershipMin-membershipFixedSize)
+	case frontMembershipFixed:
+		f.next(frontMapCount, membershipFixedSize, 4, behind)
+	case frontMapCount:
+		n := getUint32(b)
+		if n > MaxMembershipEntries {
+			return ErrTooManyMembershipEntries
+		}
+		f.left = int(n)
+		f.entries += f.left
+		if f.maps == membershipBoolMap {
+			f.next(frontMapSize, 4, f.left*boolMapEntryBytes, behind)
+		} else {
+			f.next(frontMapSize, 4, f.left*mapEntryMinBytes, behind)
+		}
+	case frontMapSize:
+		switch {
+		case f.maps == membershipBoolMap:
+			f.mapDone(f.need)
+		case f.left == 0:
+			f.mapDone(0)
+		default:
+			f.next(frontMapEntry, 0, mapEntryMinBytes, (f.left-1)*mapEntryMinBytes+behind)
+		}
+	case frontMapEntry:
+		n, err := fieldLen(b[8:], MaxAddressLength, ErrAddressTooLong)
+		if err != nil {
+			return err
+		}
+		f.next(frontMapValue, mapEntryMinBytes, n, (f.left-1)*mapEntryMinBytes+behind)
+	case frontMapValue:
+		f.left--
+		if f.left == 0 {
+			f.mapDone(f.need)
+		} else {
+			f.next(frontMapEntry, f.need, mapEntryMinBytes, (f.left-1)*mapEntryMinBytes+behind)
+		}
+	}
+	return nil
+}
+
+// mapDone ends the map in hand, whose last n bytes the step read.
+func (f *SnapshotChunkFront) mapDone(n int) {
+	f.maps++
+	if f.maps < membershipMaps {
+		f.next(frontMapCount, n, 4, (membershipMaps-1-f.maps)*4+frontTailMin)
+		return
+	}
+	f.metadataEnd = f.pos + n
+	f.next(frontTail, n, snapshotChunkTailBytes, 4)
+}
+
+// fieldLen reads the length of a field. It refuses what getBytes and getString
+// refuse, before the field is there.
+func fieldLen(b []byte, limit uint32, errOverLimit error) (int, error) {
+	n := getUint32(b)
+	if n > math.MaxInt32 {
+		return 0, ErrBufferTooSmall
+	}
+	if n > limit {
+		return 0, errOverLimit
+	}
+	return int(n), nil
+}
+
+// Len returns the size of the front: the data follows it.
+func (f *SnapshotChunkFront) Len() int { return f.pos }
+
+// DataLen returns the length of the data.
+func (f *SnapshotChunkFront) DataLen() int { return f.dataLen }
+
+// MetadataLen returns how many bytes AppendMetadata appends.
+func (f *SnapshotChunkFront) MetadataLen() int {
+	return f.metadataEnd - snapshotChunkFileIDBytes - snapshotChunkPathOffset
+}
+
+// DecodedSize returns what UnmarshalFrontMetadata can take at the most: the
+// encoded length and a fixed size for each entry the maps declare.
+func (f *SnapshotChunkFront) DecodedSize() int {
+	return f.MetadataLen() + f.entries*frontEntryBytes + frontFixedBytes
+}
+
+// AppendMetadata appends the encoded metadata in buf to dst.
+func (f *SnapshotChunkFront) AppendMetadata(dst, buf []byte) []byte {
+	dst = append(dst, buf[snapshotChunkPathOffset:f.pathEnd]...)
+	return append(dst, buf[f.pathEnd+snapshotChunkFileIDBytes:f.metadataEnd]...)
+}
+
+// MetadataEqual reports whether the metadata in buf is what AppendMetadata
+// gave for another chunk.
+func (f *SnapshotChunkFront) MetadataEqual(buf, metadata []byte) bool {
+	path := f.pathEnd - snapshotChunkPathOffset
+	return len(metadata) == f.MetadataLen() &&
+		bytes.Equal(metadata[:path], buf[snapshotChunkPathOffset:f.pathEnd]) &&
+		bytes.Equal(metadata[path:], buf[f.pathEnd+snapshotChunkFileIDBytes:f.metadataEnd])
+}
+
+// UnmarshalFront sets the numbers of the chunk from buf, whose front f has
+// read. It leaves the metadata and the data as they are.
+func (sc *SnapshotChunk) UnmarshalFront(buf []byte, f *SnapshotChunkFront) {
+	sc.ShardID = getUint64(buf[0:])
+	sc.ReplicaID = getUint64(buf[8:])
+	sc.From = getUint64(buf[16:])
+	sc.Index = getUint64(buf[24:])
+	sc.Term = getUint64(buf[32:])
+	sc.ChunkID = getUint64(buf[40:])
+	sc.ChunkCount = getUint64(buf[48:])
+	sc.ChunkSize = getUint64(buf[56:])
+	sc.FileSize = getUint64(buf[64:])
+	sc.FileChunkID = getUint64(buf[f.pathEnd:])
+	sc.FileChunkCount = getUint64(buf[f.pathEnd+8:])
+	sc.OnDiskIndex = getUint64(buf[f.metadataEnd:])
+	sc.DeploymentID = getUint64(buf[f.metadataEnd+8:])
+	sc.BinVer = getUint64(buf[f.metadataEnd+16:])
+	sc.Epoch = getUint64(buf[f.metadataEnd+24:])
+}
+
+// UnmarshalFrontMetadata sets the path, the file record and the membership of
+// the chunk from buf, whose front f has read. What it sets is a copy: buf can
+// be used again.
+func (sc *SnapshotChunk) UnmarshalFrontMetadata(buf []byte, f *SnapshotChunkFront) error {
+	path, _, err := getString(buf[snapshotChunkPathOffset:f.pathEnd], MaxFilepathLen, ErrFilepathTooLong)
+	if err != nil {
+		return err
+	}
+	offset := f.pathEnd + snapshotChunkFileIDBytes
+	hasFileInfo := getBool(buf[offset:])
+	offset += 8
+	var file SnapshotFile
+	if hasFileInfo {
+		n, err := file.UnmarshalFrom(buf[offset:f.metadataEnd])
+		if err != nil {
+			return err
+		}
+		file.Metadata = bytes.Clone(file.Metadata)
+		offset += n
+	}
+	if _, err := sc.Membership.UnmarshalFrom(buf[offset:f.metadataEnd]); err != nil {
+		return err
+	}
+	sc.Filepath, sc.HasFileInfo, sc.FileInfo = path, hasFileInfo, file
+	return nil
 }
