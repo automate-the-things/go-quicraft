@@ -22,6 +22,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"maps"
 	"testing"
 
 	"golang.org/x/crypto/hkdf"
@@ -324,6 +325,262 @@ func TestMAC_FailedUnsealKeepsTheClaim(t *testing.T) {
 				t.Fatal("the write does not have the state MAC of the claim")
 			}
 		})
+	}
+}
+
+// checkNamesAgree checks that b derives, reads and stamps with the algorithms its
+// sealed root key names. An HKDFV2 one means the default names.
+func checkNamesAgree(t *testing.T, when string, b *Barrier) {
+	t.Helper()
+	sealed := b.SealedRootKeyData()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	named, err := resolveParameters(defaultParameters(b.algorithm, 1).record())
+	if sealed.Parameters != nil {
+		named, err = resolveParameters(sealed.Parameters)
+	}
+	if err != nil {
+		t.Fatalf("%s: resolveParameters: %v", when, err)
+	}
+	if b.params.stateMAC != named.stateMAC {
+		t.Errorf("%s: the barrier has the state MAC %+v, its sealed root key names %+v", when, b.params.stateMAC, named.stateMAC)
+	}
+	if b.hkdfVersion != sealed.HKDFVersion {
+		t.Errorf("%s: the barrier has version %d, its sealed root key %d", when, b.hkdfVersion, sealed.HKDFVersion)
+	}
+	for _, epoch := range sealed.KnownEpochs {
+		if !b.params.sameAt(epoch, named) {
+			t.Errorf("%s: the barrier has other algorithms for epoch %d than its sealed root key", when, epoch)
+		}
+		if _, held := b.ciphers[epoch]; held && !b.cipherParams.sameAt(epoch, named) {
+			t.Errorf("%s: the cipher of epoch %d is recorded with other algorithms than the sealed root key names", when, epoch)
+		}
+	}
+}
+
+// writeFrame encrypts the text of b's current epoch and keeps the frame.
+func writeFrame(t *testing.T, b *Barrier, frames map[uint64][]byte) {
+	t.Helper()
+	epoch := b.CurrentEpoch()
+	frames[epoch], _ = mustRoundTrip(t, b, frameText(epoch))
+}
+
+// readFrames checks that b opens the frame of every epoch.
+func readFrames(t *testing.T, b *Barrier, frames map[uint64][]byte) {
+	t.Helper()
+	for epoch, frame := range frames {
+		mustDecrypt(t, b, frame, frameText(epoch))
+	}
+}
+
+// TestKDF_LiveReloadAfterARotation checks that a barrier whose rotation opened an
+// epoch under a newly configured KDF adopts its own state live and keeps reading
+// every epoch, also when a further reload names fewer of them.
+func TestKDF_LiveReloadAfterARotation(t *testing.T) {
+	sealed, s, first := sealedUnder(t, AlgAES256GCM, frameText(1))
+	frames := map[uint64][]byte{1: first}
+	cfg, _ := namedConfig("HKDF-SHA-512", "HMAC-SHA-384")
+	cfg.InvocationLimit = -1 // keeps Unseal from rotating
+	b := openedWith(t, cfg, s, sealed)
+	reload := func(when string, k *SealedRootKey) {
+		t.Helper()
+		if err := b.SetSealedRootKey(k); err != nil {
+			t.Fatalf("SetSealedRootKey %s: %v", when, err)
+		}
+		checkNamesAgree(t, when, b)
+		readFrames(t, b, frames)
+	}
+	for range 2 {
+		mustRotate(t, b)
+		writeFrame(t, b, frames)
+	}
+	every := b.SealedRootKeyData()
+	checkRecord(t, "after the rotations", every, namedRecord("HMAC-SHA-384", "HKDF-SHA-512",
+		kdfEpoch(1, "HKDF-SHA-256"), kdfEpoch(2, "HKDF-SHA-512")))
+	reload("with its own state", every)
+
+	for _, known := range [][]uint64{{2, 3}, {3}} {
+		fewer := cloneSealedRootKey(every)
+		fewer.KnownEpochs = known
+		fewer.Parameters.Epochs = []EpochParameters{kdfEpoch(known[0], "HKDF-SHA-512")}
+		restamp(t, s, 1, fewer)
+		reload("with fewer epochs", fewer)
+	}
+
+	// The stamp names the KDF of every cipher the barrier keeps.
+	blob := cloneSealedRootKey(every)
+	blob.Parameters, blob.StateMAC = nil, nil
+	if err := b.StampSealedStateMAC(context.Background(), blob); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	checkRecord(t, "after the stamp", blob, every.Parameters)
+	readFrames(t, openedWith(t, DefaultBarrierConfig(1), s, blob), frames)
+
+	// A later rotation continues after the epochs the last reload left out.
+	b.config.KDF = "HKDF-SHA-384"
+	mustRotate(t, b)
+	writeFrame(t, b, frames)
+	reload("after a later rotation", b.SealedRootKeyData())
+}
+
+// TestKDFAndMAC_EarlierFormKeepsTheDefaultNames checks that a sealed root key
+// that stays HKDFV2 never has an epoch or a state MAC with a configured name,
+// which it has no place for.
+func TestKDFAndMAC_EarlierFormKeepsTheDefaultNames(t *testing.T) {
+	ctx := context.Background()
+	current, s, first := sealedUnder(t, AlgAES256GCM, frameText(1))
+	source, _ := namedConfig("", "")
+	source.InvocationLimit = -1
+	writer := openedWith(t, source, s, current)
+	mustRotate(t, writer)
+	frames := map[uint64][]byte{1: first}
+	writeFrame(t, writer, frames)
+	earlier := earlierForm(t, s, 1, writer.SealedRootKeyData())
+	unrecorded := cloneSealedRootKey(earlier)
+	unrecorded.Algorithm = 0
+	restamp(t, s, 1, unrecorded)
+
+	for _, tc := range []struct {
+		name      string
+		loaded    *SealedRootKey
+		persisted bool
+	}{
+		{"without a persister", earlier, false},
+		{"without an algorithm", unrecorded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := maps.Clone(frames)
+			alg := tc.loaded.Algorithm
+			cfg, _ := namedConfig("HKDF-SHA-512", "HMAC-SHA-512")
+			cfg.InvocationLimit = -1
+			defaults := DefaultBarrierConfig(1)
+			defaults.InvocationLimit = -1
+			if alg == 0 {
+				cfg.Algorithm, defaults.Algorithm = AlgAES256GCM, AlgAES256GCM
+			}
+			var refused error
+			if !tc.persisted {
+				cfg.StatePersister, refused = nil, ErrNoStatePersister
+			}
+			b := openedWith(t, cfg, s, tc.loaded)
+			check := func(when string) {
+				t.Helper()
+				checkEarlierForm(t, when, b.SealedRootKeyData(), alg)
+				checkNamesAgree(t, when, b)
+				readFrames(t, b, frames)
+				readFrames(t, openedWith(t, defaults, s, b.SealedRootKeyData()), frames)
+			}
+			check("after Unseal")
+			if _, err := b.Rotate(ctx); !errors.Is(err, refused) {
+				t.Fatalf("Rotate = %v, want %v", err, refused)
+			}
+			writeFrame(t, b, frames)
+			check("after Rotate")
+			if err := b.SetSealedRootKey(b.SealedRootKeyData()); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			check("after a live reload")
+			if _, err := b.PurgeEpochsBefore(ctx, 2); !errors.Is(err, refused) {
+				t.Fatalf("PurgeEpochsBefore = %v, want %v", err, refused)
+			}
+			if tc.persisted {
+				delete(frames, 1)
+			}
+			check("after PurgeEpochsBefore")
+		})
+	}
+}
+
+// TestKDFAndMAC_InitializeHoldsWhatItRecords checks that a new barrier whose
+// strategy gives it no software epoch key holds the names its sealed root key
+// has: none of the configured ones in the marker of StrategyNone.
+func TestKDFAndMAC_InitializeHoldsWhatItRecords(t *testing.T) {
+	ctx := context.Background()
+	cfg, _ := namedConfig("HKDF-SHA-512", "HMAC-SHA-512")
+	for name, s := range map[string]SealingStrategy{
+		"none":      NewNoneStrategy(),
+		"delegated": &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := MustNewBarrier(cfg)
+			if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			checkNamesAgree(t, "after Initialize", b)
+			own := b.SealedRootKeyData()
+			if s.ID() == StrategyNone {
+				checkEarlierForm(t, "the marker", own, AlgAES256GCM)
+			} else {
+				checkRecord(t, "the sealed root key", own, namedRecord("HMAC-SHA-512", "HKDF-SHA-512", kdfEpoch(1, "HKDF-SHA-512")))
+			}
+			checkNamesAgree(t, "loaded again", openedWith(t, DefaultBarrierConfig(1), s, own))
+		})
+	}
+}
+
+// TestMAC_LiveReloadBelowTheClaimSealsAndUnseals checks that a live reload of a
+// lower generation persists the configured MAC, and that the barrier seals and
+// unseals with what it then holds.
+func TestMAC_LiveReloadBelowTheClaimSealsAndUnseals(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, first := sealedUnder(t, AlgAES256GCM, frameText(1))
+	frames := map[uint64][]byte{1: first}
+	want := namedRecord("HMAC-SHA-512", "HKDF-SHA-256", kdfEpoch(1, "HKDF-SHA-256"))
+	for name, lower := range map[string]*SealedRootKey{"HKDFV3": sealed, "HKDFV2": earlierForm(t, s, 1, sealed)} {
+		t.Run(name, func(t *testing.T) {
+			cfg, p := namedConfig("", "HMAC-SHA-512")
+			cfg.InvocationLimit = -1
+			b := openedWith(t, cfg, s, lower)
+			claim := b.LoadGeneration()
+			_, before := p.snapshot()
+			if err := b.SetSealedRootKey(lower); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			persisted, calls := p.snapshot()
+			if calls != before+1 || persisted.LoadGeneration != claim {
+				t.Fatalf("%d writes, the last with load generation %d, want one with %d", calls-before, persisted.LoadGeneration, claim)
+			}
+			checkRecord(t, "persisted by the reload", persisted, want)
+			checkNamesAgree(t, "after the reload", b)
+
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal: %v", err)
+			}
+			checkRecord(t, "after the next unseal", b.SealedRootKeyData(), want)
+			readFrames(t, b, frames)
+			readFrames(t, openedWith(t, DefaultBarrierConfig(1), s, persisted), frames)
+		})
+	}
+}
+
+// TestMAC_FailedUnsealWritesAnotherKeyDerivationAsLoaded checks that only the
+// MAC's name may differ between a loaded state and the claim written in its
+// place: the claim of an unseal changes no key derivation.
+func TestMAC_FailedUnsealWritesAnotherKeyDerivationAsLoaded(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	cfg, p := namedConfig("", "HMAC-SHA-512")
+	cfg.InvocationLimit = -1
+	b := openedWith(t, cfg, s, sealed)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	loaded := cloneSealedRootKey(sealed)
+	loaded.Parameters.StateMAC.KDF = "HKDF-SHA-384"
+	restamp(t, s, 1, loaded)
+	if err := b.SetSealedRootKey(loaded); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, refusingStrategy{s}, Credentials{}); err == nil {
+		t.Fatal("the refusing strategy opened the barrier")
+	}
+	persisted, _ := p.snapshot()
+	checkRecord(t, "the write of the failed unseal", persisted, loaded.Parameters)
+	if persisted.FailedAttempts != 1 {
+		t.Errorf("the write has %d failed attempts, want 1", persisted.FailedAttempts)
 	}
 }
 
