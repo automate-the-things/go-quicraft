@@ -130,13 +130,58 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 // contractSteadyID is the replica contractCluster.leader makes the leader.
 const contractSteadyID = 1
 
+// contractStepOverran returns an error when a step that returned at now
+// overran ctx.
+func contractStepOverran(ctx context.Context, now time.Time) error {
+	return ctx.Err()
+}
+
 // contractStartupStep fails the test when the startup deadline of ctx passed
 // during step. NewNodeHost and StartReplica take no context, so a step that
 // overran is found when it returns.
 func contractStartupStep(ctx context.Context, t *testing.T, step string) {
 	t.Helper()
-	if err := ctx.Err(); err != nil {
+	if err := contractStepOverran(ctx, time.Now()); err != nil {
 		t.Fatalf("cluster startup passed its deadline during %s: %v", step, err)
+	}
+}
+
+// pendingDeadlineContext has a deadline and never reports an error, as a
+// context does between its deadline and the moment its timer fires.
+type pendingDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (pendingDeadlineContext) Err() error { return nil }
+
+// TestContractStartupStep_LateStepIsRefused: the startup check refuses a step
+// that returns at or after the deadline, also while the context does not
+// report it yet, and a step whose context was cancelled before its deadline.
+func TestContractStartupStep_LateStepIsRefused(t *testing.T) {
+	deadline := time.Now().Add(time.Hour)
+	pendingCtx := pendingDeadlineContext{context.Background(), deadline}
+	cancelled, cancel := context.WithDeadline(context.Background(), deadline)
+	cancel()
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		now     time.Time
+		refused bool
+	}{
+		{"before the deadline", pendingCtx, deadline.Add(-time.Nanosecond), false},
+		{"at the deadline", pendingCtx, deadline, true},
+		{"after the deadline", pendingCtx, deadline.Add(time.Nanosecond), true},
+		{"cancelled before the deadline", cancelled, deadline.Add(-time.Minute), true},
+		{"no deadline", context.Background(), deadline, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := contractStepOverran(tc.ctx, tc.now); (err != nil) != tc.refused {
+				t.Fatalf("contractStepOverran = %v, want an error: %t", err, tc.refused)
+			}
+		})
 	}
 }
 
