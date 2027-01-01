@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -205,22 +206,23 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // same content as the original (ErrRelocateStale if not; ErrInvalidOperation
 // if the original is gone), waits for an epoch purge in progress, flushes
 // the copy, every new directory above it and, where the new path passes
-// symbolic links, the directories that hold the links and those above their
-// targets, and then writes one durable log record that changes the recorded
+// symbolic links, the directories down to the first link, those that hold the
+// links and those above their targets, and then writes one durable log record that changes the recorded
 // DataDir and snapshot path together. A directory that cannot be flushed
 // refuses the call. A crash leaves either the old or the new directory
 // recorded, never both.
 //
 // The call is a no-op (Changed false) when the replica never started on
 // this host, or when the records already name dataDir and its tree, so it
-// may be made before every start. A replica that joined before joins were
+// may be made before every start. Even then a path to the replica's files with
+// more than 40 symbolic links, or with a link cycle, is refused. A replica that joined before joins were
 // recorded has a snapshot record and no bootstrap record: its snapshot path
 // moves alone. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
-// snapshot tree under two roots, and a new tree that links to an old root,
-// into it or through it. Directories are compared by name and on disk, so a
+// snapshot tree under two roots, a new tree that links to an old root, into it
+// or through it, and a new path of more than 40 symbolic links. Directories are compared by name and on disk, so a
 // symbolic link does not hide one; a second name of the old root itself is
 // accepted, and then there is no old directory to remove.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
@@ -311,14 +313,22 @@ func (p *relocatePlan) livePaths(newSnapshotDir string) []string {
 	return live
 }
 
-// checkRelocateArguments refuses a loaded or retired replica, a pending
-// RemoveData and a relative dataDir, in that order.
+// checkRelocateArguments refuses a loaded or retired replica, with an empty
+// dataDir a NodeHostDir with too many links, a pending RemoveData and a relative
+// dataDir, in that order. The links come before the removal record because its
+// lookup goes through NodeHostDir.
 func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string) error {
 	if err := h.refuseLoadedReplica(shardID, replicaID); err != nil {
 		return err
 	}
 	if err := h.refuseRetiredReplica(shardID, replicaID); err != nil {
 		return err
+	}
+	if dataDir == "" {
+		p := &relocatePlan{shardID: shardID, replicaID: replicaID}
+		if err := p.refuseTooManyLinks(relocateRoot(h.cfg.NodeHostDir, dataDir)); err != nil {
+			return err
+		}
 	}
 	if _, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
 		return err
@@ -335,7 +345,8 @@ func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string)
 
 // planRelocate reads the recorded bootstrap and snapshot and computes the
 // replica directories. done is true when nothing is to change; result is
-// then the one to return.
+// then the one to return. Before it answers so, it refuses requested paths with
+// too many links; for a move checkRelocateTrees does.
 func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocatePlan, RelocateResult, bool, error) {
 	bs, hasBoot, err := h.logdb.GetBootstrap(shardID, replicaID)
 	if err != nil {
@@ -364,6 +375,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		// record of it means the host was opened on another log (an empty
 		// or a foreign WALDir): refuse rather than answer "Unchanged", since
 		// the start would run the replica without its log.
+		if err := p.refuseTooManyLinks(p.newReplicaDir); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		snapDir, found, scanErr := replicaSnapshotOnDisk(p.newReplicaDir)
 		if scanErr != nil {
 			return nil, RelocateResult{}, true, p.refuse("scan the new tree for snapshots", p.newReplicaDir, scanErr)
@@ -390,6 +404,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path outside the shard's snapshot tree",
 					ss.Filepath, fmt.Errorf("%w: %w", ErrInvalidOperation, outside))
 			}
+			if err := p.checkLinks(ss.Filepath); err != nil {
+				return nil, RelocateResult{}, true, err
+			}
 			result.PreviousDataDir = bs.DataDir
 			return nil, result, true, nil
 		}
@@ -409,16 +426,44 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	}
 	result.PreviousDataDir = p.previousDataDir
 	if (!hasBoot || p.previousDataDir == dataDir) && p.oldReplicaDir == p.newReplicaDir {
+		// The recorded snapshot already lies in the new tree.
+		if err := p.checkLinks(ss.Filepath); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		return nil, result, true, nil
 	}
 	return p, result, false, nil
 }
 
-// checkRelocateTrees refuses a new root that is missing or not a directory,
-// and a new tree that would not outlive the removal of an old directory.
-// newSnapshotDir is where the recorded snapshot must lie in the new tree, ""
-// without one.
+// refuseTooManyLinks refuses new paths that lookupDirectories refuses for their
+// links: more than maxRelocateLinks, or a cycle. It comes before the first
+// lookup by the operating system, whose own limit gives another error. Any
+// other failure is left to the lookups that follow, which name their step.
+func (p *relocatePlan) refuseTooManyLinks(paths ...string) error {
+	for _, path := range paths {
+		if _, _, _, err := lookupDirectories(path); errors.Is(err, ErrInvalidOperation) {
+			return p.refuse("follow the links of the new path", path, err)
+		}
+	}
+	return nil
+}
+
+// checkLinks refuses too many links on the way to the requested root and to the
+// paths the replica runs on under it. newSnapshotDir is where its snapshot lies
+// there, "" without one.
+func (p *relocatePlan) checkLinks(newSnapshotDir string) error {
+	return p.refuseTooManyLinks(append([]string{relocateRoot(p.nodeHostDir, p.dataDir)}, p.livePaths(newSnapshotDir)...)...)
+}
+
+// checkRelocateTrees refuses a new path with too many links, a new root that is
+// missing or not a directory, and a new tree that would not outlive the removal
+// of an old directory. newSnapshotDir is where the recorded snapshot must lie in
+// the new tree, "" without one.
 func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir string) error {
+	if err := p.checkLinks(newSnapshotDir); err != nil {
+		return err
+	}
+	live := p.livePaths(newSnapshotDir)
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
@@ -440,7 +485,6 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir strin
 			return nil
 		}
 	}
-	live := p.livePaths(newSnapshotDir)
 	if err := h.checkOldRoot(p, p.oldRoot(), oldTree, newRoot, newTree, live); err != nil || !p.hasBoot {
 		return err
 	}
@@ -494,7 +538,7 @@ func (h *Host) checkOldRoot(p *relocatePlan, oldRoot, oldTree, newRoot, newTree 
 		} else if same {
 			return p.refuse("new tree leads to the old directory", path, ErrInvalidOperation)
 		}
-		if within, err := h.directoryWithin(path, oldRoot); err != nil {
+		if within, err := h.directoryWithin(path, oldRoot, true); err != nil {
 			return p.refuse("compare new tree and old directory", path, err)
 		} else if within {
 			return p.refuse("new tree leads into the old directory", path, ErrInvalidOperation)
@@ -516,27 +560,32 @@ func (h *Host) oneDirectory(a, b string) (bool, error) {
 	return h.sameDirectory(absA, absB)
 }
 
-// directoriesNest reports whether one of a and b lies strictly inside the
-// other.
-func (h *Host) directoriesNest(a, b string) (bool, error) {
-	if within, err := h.directoryWithin(a, b); err != nil || within {
+// directoriesNest reports whether the old or the new directory lies strictly
+// inside the other, or the path of the new one passes through the old one. The
+// reverse, an old path that only passes a link standing in the new directory or
+// a second name of the new directory, is no nesting: nothing of the new path
+// depends on the old directory.
+func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
+	if within, err := h.directoryWithin(oldDir, newDir, false); err != nil || within {
 		return within, err
 	}
-	return h.directoryWithin(b, a)
+	return h.directoryWithin(newDir, oldDir, true)
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk: whether a name on the way to inner is looked up in outer under any
-// name, so that removing outer takes inner away. The directories looked at are
-// those above the text of inner and those lookupDirectories meets while it
-// follows each symbolic link: a link inside outer that leads out of it counts.
-// A second name of outer itself does not lie below it, whatever links it
-// passes. A directory that does not exist is passed over, so an outer that is
-// gone holds nothing and an inner not yet made is judged by the directories
-// that exist on the way to it; any other lookup error is returned, so the
-// caller refuses rather than guesses. A mount of a directory inside outer at
+// on disk. The directories looked at on disk are those above the directory inner
+// leads to; a second name of outer that inner only passes on the way to a
+// directory elsewhere does not count. With everyHop they are those above the
+// text of inner and all those lookupDirectories meets while it follows each
+// symbolic link of inner, so a link inside outer that leads out of it counts:
+// whether a name on the way to inner is looked up in outer under any name, and
+// removing outer takes inner away. A second name of outer itself does not lie
+// below it, whatever links it passes. A directory that does not exist is passed
+// over, so an outer that is gone holds nothing and an inner not yet made is
+// judged by the directories that exist on the way to it; any other lookup error
+// is returned, so the caller refuses rather than guesses. A mount of a directory inside outer at
 // another place is not recognised: nothing above the mount leads to outer.
-func (h *Host) directoryWithin(inner, outer string) (bool, error) {
+func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error) {
 	// A relative NodeHostDir against an absolute DataDir is otherwise never
 	// nested.
 	inner, outer, err := absolutePair(inner, outer)
@@ -560,18 +609,27 @@ func (h *Host) directoryWithin(inner, outer string) (bool, error) {
 		}
 		return err == nil && os.SameFile(info, outerInfo), err
 	}
-	for dir := inner; dir != filepath.Dir(dir); {
-		dir = filepath.Dir(dir)
-		if found, err := isOuter(dir); err != nil || found {
-			return found, err
+	if everyHop {
+		for dir := inner; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			if found, err := isOuter(dir); err != nil || found {
+				return found, err
+			}
 		}
 	}
 	if same, err := isOuter(inner); err != nil || same {
 		return false, err
 	}
-	dirs, _, err := lookupDirectories(inner)
+	dirs, _, end, err := lookupDirectories(inner)
 	if err != nil {
 		return false, err
+	}
+	if !everyHop {
+		dirs = nil
+		for dir := end; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			dirs = append(dirs, dir)
+		}
 	}
 	for _, dir := range dirs {
 		if found, err := isOuter(dir); err != nil || found {
@@ -590,13 +648,17 @@ const maxRelocateLinks = 40
 // path without symbolic links. A link sends the walk on to its target, from the
 // directory that holds the link when the target is relative. linked is the tail
 // of dirs that starts with the directory holding the first link, empty without
-// one. The walk ends at the first name that does not exist. More than
+// one. end is what path leads to, itself a path without symbolic links. The walk
+// ends at the first name that does not exist, and end is then that name in the
+// directory it was looked up in. A name that exists and is not a directory ends
+// it with syscall.ENOTDIR while any part of the path remains, be it "..", "." or
+// a separator, so links behind it are neither followed nor counted. More than
 // maxRelocateLinks links are refused with ErrInvalidOperation; any other lookup
 // error is returned.
-func lookupDirectories(path string) (dirs, linked []string, err error) {
+func lookupDirectories(path string) (dirs, linked []string, end string, err error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	const sep = string(filepath.Separator)
 	dir := filepath.VolumeName(abs) + sep
@@ -616,17 +678,24 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		next := filepath.Join(dir, name)
 		info, err := os.Lstat(next)
 		if errors.Is(err, fs.ErrNotExist) {
+			dir = next
 			break
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		if info.Mode()&fs.ModeSymlink == 0 {
+			if rest != "" && !info.IsDir() {
+				// A Windows junction is no directory to Lstat, so Stat decides.
+				if at, err := os.Stat(next); err == nil && !at.IsDir() {
+					return nil, nil, "", &fs.PathError{Op: "lookup", Path: next, Err: syscall.ENOTDIR}
+				}
+			}
 			dir = next
 			continue
 		}
 		if links++; links > maxRelocateLinks {
-			return nil, nil, fmt.Errorf("%w: more than %d symbolic links on the way to %s",
+			return nil, nil, "", fmt.Errorf("%w: more than %d symbolic links on the way to %s",
 				ErrInvalidOperation, maxRelocateLinks, path)
 		}
 		if firstLink < 0 {
@@ -634,7 +703,7 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		}
 		target, err := os.Readlink(next)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		target = filepath.FromSlash(target)
 		if filepath.IsAbs(target) {
@@ -646,9 +715,9 @@ func lookupDirectories(path string) (dirs, linked []string, err error) {
 		rest = target + sep + rest
 	}
 	if firstLink < 0 {
-		return dirs, nil, nil
+		return dirs, nil, dir, nil
 	}
-	return dirs, dirs[firstLink:], nil
+	return dirs, dirs[firstLink:], dir, nil
 }
 
 // absolutePair returns a and b as absolute paths, so that pathWithin
@@ -724,9 +793,10 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 			return RelocateResult{}, err
 		}
 	} else {
-		// Without a snapshot the record names the new root alone: it, and
-		// every directory above it up to the one it shares with the old root,
-		// are made durable first. With DataDir "" the old root is this host's
+		// Without a snapshot the record names the new root alone: it, the
+		// directories below it on the way to a link of the replica directory,
+		// and every directory above it up to the one it shares with the old
+		// root, are made durable first. With DataDir "" the old root is this host's
 		// NodeHostDir, which may have been created under a new directory just
 		// before the host opened: what lies above it is not known to be
 		// durable, so it is no anchor and the flush goes to the filesystem root.
@@ -734,8 +804,8 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		if p.previousDataDir != "" {
 			anchor = p.oldRoot()
 		}
-		if err := syncDir(h.snapshotFsys(), newRoot); err != nil {
-			return RelocateResult{}, p.refuse("sync new directory", newRoot, err)
+		if dir, err := syncRootToFirstLink(h.snapshotFsys(), newRoot, p.newReplicaDir); err != nil {
+			return RelocateResult{}, p.refuse("sync new directory", dir, err)
 		}
 		if dir, err := syncRelocateAncestors(h.snapshotFsys(), newRoot, anchor); err != nil {
 			return RelocateResult{}, p.refuse("sync new directory's ancestors", dir, err)
@@ -843,6 +913,36 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	return nil
 }
 
+// syncRootToFirstLink syncs newRoot and, where the way from it to replicaDir
+// passes a symbolic link, every directory below it down to the one that holds
+// the first link, deepest first: each holds the entry of the next. The
+// directory that holds the link is left to syncLinkedDirectories unless it is
+// newRoot. Where the first link lies above newRoot, syncLinkedDirectories covers
+// everything from there on and newRoot alone is synced here. It returns the
+// directory whose sync failed, or the path that could not be followed.
+func syncRootToFirstLink(fsys snapshotFS, newRoot, replicaDir string) (string, error) {
+	root, err := filepath.Abs(newRoot)
+	if err != nil {
+		return newRoot, err
+	}
+	_, linked, _, err := lookupDirectories(replicaDir)
+	if err != nil {
+		return replicaDir, err
+	}
+	dir := root
+	// Up to the first link the walk goes by the text of the path, so a
+	// directory below root there is reached through root.
+	if len(linked) > 0 && pathWithin(linked[0], root) {
+		dir = filepath.Dir(linked[0])
+	}
+	for {
+		if err := syncDir(fsys, dir); err != nil || dir == root {
+			return dir, err
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
 // syncLinkedDirectories syncs the directories on the way to paths that a walk
 // by the text of the path misses or reaches only through a link: for each path
 // with a symbolic link, every directory lookupDirectories meets from the one
@@ -850,14 +950,15 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 // entry of every link and of every directory on the way to its target, up to
 // the filesystem root for an absolute target. None is left out because the old
 // path passes it too: nothing shows that the entry of a link in the old path
-// was ever flushed. The directories before the first link are those
-// syncRelocateAncestors handles. A path without links needs no sync here. It
-// returns the directory whose sync failed, or the path that could not be
-// followed.
+// was ever flushed. The directories before the first link are synced by the
+// caller before: those above the new root by syncRelocateAncestors, those from
+// it on by checkRelocatedSnapshot or, without a snapshot, syncRootToFirstLink.
+// A path without links needs no sync here. It returns the directory whose sync
+// failed, or the path that could not be followed.
 func syncLinkedDirectories(fsys snapshotFS, paths []string) (string, error) {
 	synced := make(map[string]bool)
 	for _, path := range paths {
-		_, linked, err := lookupDirectories(path)
+		_, linked, _, err := lookupDirectories(path)
 		if err != nil {
 			return path, err
 		}

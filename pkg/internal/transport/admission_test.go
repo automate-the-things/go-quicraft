@@ -207,6 +207,14 @@ func TestAdmission_RefusalKeepsEstablishedConnection(t *testing.T) {
 // TestAdmission_AdmittedPeersExchangeMessages: with an admitting check on
 // both sides messages pass in both directions, and each check is given the
 // other transport's address and nothing else.
+//
+// Both transports dial at once, and one message sent then may be lost: when a
+// batch arrives while the own outbound was dialed before the peer's epoch was
+// known, evictStaleOutboundOnRecv takes that outbound out of the pool and
+// closes its streams. Frames already written still arrive, but a batch that
+// holds a stream and is not written yet fails its write and is dropped, as
+// sendFrame documents; Raft sends it again. The test does the same: each side
+// sends until the other one has received a message.
 func TestAdmission_AdmittedPeersExchangeMessages(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	var checks [2]*testAdmission
@@ -217,13 +225,29 @@ func TestAdmission_AdmittedPeersExchangeMessages(t *testing.T) {
 		checks[i], regs[i], handlers[i] = &testAdmission{}, registry.NewRegistry(), newTestHandler()
 		trs[i] = newStartedTransport(t, mtls, regs[i], handlers[i], withAdmission(checks[i]))
 	}
+	const attempts = 30
+	var sendErrs [2]error
+	var wg sync.WaitGroup
 	for i := range trs {
 		self, peer := uint64(i+1), uint64(2-i)
 		regs[i].Register(1, peer, trs[1-i].Addr().String())
-		trs[i].Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: self, To: peer, Term: 1}})
+		msgs := []proto.Message{{Type: proto.Replicate, ShardID: 1, From: self, To: peer, Term: 1}}
+		wg.Go(func() {
+			sendErrs[i] = sendUntilDelivered(trs[i], handlers[1-i], msgs, attempts, admissionTestDeadline/attempts)
+		})
 	}
+	wg.Wait()
 	for i := range trs {
-		handlers[i].waitBatch(t, admissionTestDeadline)
+		if err := sendErrs[1-i]; err != nil {
+			t.Fatalf("transport %d received no message: %v", i+1, err)
+		}
+		for _, batch := range handlers[i].getBatches() {
+			for _, msg := range batch.Requests {
+				if want := uint64(2 - i); msg.From != want {
+					t.Fatalf("transport %d received a message from %d, want %d", i+1, msg.From, want)
+				}
+			}
+		}
 		asked := checks[i].addrs()
 		if len(asked) == 0 {
 			t.Fatalf("transport %d received a message its check was never asked about", i+1)

@@ -496,6 +496,11 @@ func TestUnseal_StrategyFieldDowngradeRejected(t *testing.T) {
 
 	// Attacker flips the plaintext strategy field.
 	sealed.Strategy = StrategyNone
+	// With its record the blob is refused at load; the earlier form reaches Unseal.
+	if err := MustNewBarrier(DefaultBarrierConfig(1)).SetSealedRootKey(sealed); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey with a record = %v, want ErrInvalidSealedParameters", err)
+	}
+	sealed.HKDFVersion, sealed.Parameters = HKDFV2, nil
 
 	b2 := MustNewBarrier(DefaultBarrierConfig(1))
 	if err := b2.SetSealedRootKey(sealed); err != nil {

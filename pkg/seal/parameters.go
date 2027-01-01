@@ -19,16 +19,17 @@ import (
 	"crypto/aes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"hash"
 	"slices"
 )
 
-// SealParameters names every algorithm a barrier used under one root key: the
+// Parameters names every algorithm a barrier used under one root key: the
 // AEAD and the key derivation of each epoch, and the MAC over the sealed root
 // key. It is stored in SealedRootKey.Parameters, which an HKDFV3 sealed root key
 // must have and every other one must not. Names are matched exactly, case
 // included.
-type SealParameters struct { //nolint:revive // the prefix tells it from the KDF parameters
+type Parameters struct {
 	// Epochs holds the parameters of the epochs in ascending order of From. An
 	// entry holds from its epoch up to the next entry, so epochs in a row with
 	// the same parameters share one.
@@ -39,7 +40,7 @@ type SealParameters struct { //nolint:revive // the prefix tells it from the KDF
 }
 
 // EpochParameters names the algorithms of an epoch and those after it, up to
-// the next entry of SealParameters.Epochs.
+// the next entry of Parameters.Epochs.
 type EpochParameters struct {
 	// From is the first epoch these parameters hold for.
 	From uint64 `json:"from"`
@@ -96,14 +97,14 @@ var (
 	}
 )
 
-// epochAlgorithms is an entry of SealParameters.Epochs with its names resolved.
+// epochAlgorithms is an entry of Parameters.Epochs with its names resolved.
 type epochAlgorithms struct {
 	EpochParameters
 	alg       SymmetricAlgorithm
 	deriveKey epochKeyDerivation
 }
 
-// sealAlgorithms is a SealParameters whose names this build has. It is never
+// sealAlgorithms is a Parameters record whose names this build has. It is never
 // changed after it is built.
 type sealAlgorithms struct {
 	epochs   []epochAlgorithms
@@ -125,7 +126,7 @@ func defaultParameters(alg SymmetricAlgorithm, from uint64) *sealAlgorithms {
 
 // resolveParameters looks every name of p up in the build's closed lists. The
 // error for a name that is not there is an *UnsupportedParameterError.
-func resolveParameters(p *SealParameters) (*sealAlgorithms, error) {
+func resolveParameters(p *Parameters) (*sealAlgorithms, error) {
 	a := &sealAlgorithms{epochs: make([]epochAlgorithms, 0, len(p.Epochs)), stateMAC: p.StateMAC}
 	for _, e := range p.Epochs {
 		alg, err := SymmetricAlgorithmByName(e.AEAD)
@@ -161,9 +162,13 @@ func (m MACParameters) hashes() (mac, kdf func() hash.Hash, err error) {
 }
 
 // recordedParameters checks the record of an HKDFV3 sealed root key and returns
-// it resolved. It uses no key. A name the build does not have is refused before
-// the shape of the record is judged.
+// it resolved. It uses no key. StrategyNone, which uses no algorithm, has no
+// record. A name the build does not have is refused before the shape of the
+// record is judged.
 func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
+	if s.Strategy == StrategyNone {
+		return nil, ErrInvalidSealedParameters
+	}
 	p := s.Parameters
 	// Each entry covers a known epoch, so there are never more entries than
 	// epochs. Checked first: it bounds the work below.
@@ -178,16 +183,21 @@ func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
 	// its neighbour, so a record that has either gets shorter. An entry not below
 	// the next one covers none, so the entries left are in ascending order.
 	if a.epochs[0].From > slices.Min(s.KnownEpochs) ||
-		len(a.forEpochs(s.KnownEpochs).epochs) != len(a.epochs) ||
-		a.epochs[len(a.epochs)-1].alg != s.Algorithm {
+		len(a.forEpochs(s.KnownEpochs).epochs) != len(a.epochs) {
+		return nil, ErrInvalidSealedParameters
+	}
+	if a.epochs[len(a.epochs)-1].alg != s.Algorithm {
+		if err := checkUsable(s.Algorithm); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidSealedParameters, err)
+		}
 		return nil, ErrInvalidSealedParameters
 	}
 	return a, nil
 }
 
 // record returns a as the names a sealed root key stores.
-func (a *sealAlgorithms) record() *SealParameters {
-	p := &SealParameters{Epochs: make([]EpochParameters, 0, len(a.epochs)), StateMAC: a.stateMAC}
+func (a *sealAlgorithms) record() *Parameters {
+	p := &Parameters{Epochs: make([]EpochParameters, 0, len(a.epochs)), StateMAC: a.stateMAC}
 	for _, e := range a.epochs {
 		p.Epochs = append(p.Epochs, e.EpochParameters)
 	}
@@ -206,6 +216,14 @@ func (a *sealAlgorithms) at(epoch uint64) (epochAlgorithms, bool) {
 		}
 	}
 	return epochAlgorithms{}, false
+}
+
+// sameAt reports whether a and other both name algorithms for epoch, and the
+// same ones.
+func (a *sealAlgorithms) sameAt(epoch uint64, other *sealAlgorithms) bool {
+	x, ok := a.at(epoch)
+	y, known := other.at(epoch)
+	return ok && known && x.alg == y.alg && x.KDF == y.KDF
 }
 
 // forEpochs returns a without the entries that none of the known epochs uses.
@@ -236,19 +254,46 @@ func writeParameters(s *SealedRootKey, a *sealAlgorithms) {
 }
 
 // clone returns a deep copy of p, or nil for nil.
-func (p *SealParameters) clone() *SealParameters {
+func (p *Parameters) clone() *Parameters {
 	if p == nil {
 		return nil
 	}
-	return &SealParameters{Epochs: slices.Clone(p.Epochs), StateMAC: p.StateMAC}
+	return &Parameters{Epochs: slices.Clone(p.Epochs), StateMAC: p.StateMAC}
 }
 
 // equal reports whether p and q hold the same record.
-func (p *SealParameters) equal(q *SealParameters) bool {
+func (p *Parameters) equal(q *Parameters) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
 	return p.StateMAC == q.StateMAC && slices.Equal(p.Epochs, q.Epochs)
+}
+
+// sameFor reports whether p and q name the same state MAC and, for every known
+// epoch, the same algorithms. Where an entry starts is not compared. The entries of
+// both must be in ascending order.
+func (p *Parameters) sameFor(known []uint64, q *Parameters) bool {
+	if p == nil || q == nil || p.StateMAC != q.StateMAC || len(p.Epochs) == 0 || len(q.Epochs) == 0 {
+		return false
+	}
+	i, j := 0, 0
+	for _, epoch := range slices.Sorted(slices.Values(known)) {
+		i, j = entryFor(p.Epochs, i, epoch), entryFor(q.Epochs, j, epoch)
+		x, y := p.Epochs[i], q.Epochs[j]
+		if x.From > epoch || y.From > epoch || x.AEAD != y.AEAD || x.KDF != y.KDF {
+			return false
+		}
+	}
+	return true
+}
+
+// entryFor returns the index of the entry that holds for epoch, searching up
+// from entry i.
+func entryFor(entries []EpochParameters, i int, epoch uint64) int {
+	for i+1 < len(entries) && entries[i+1].From <= epoch {
+		i++
+	}
+	return i
 }
 
 // sameParameters reports whether loaded names the algorithms claimed names.

@@ -393,7 +393,47 @@ func (w *stepWorker) redriveRecovery(node *Node) {
 	if w.snapshots == nil || !node.redrive.pending() {
 		return
 	}
-	if !node.snapshotAdoptionPending() {
+	w.redriveOwed(node, node.snapshotAdoptionPending())
+}
+
+// redriveHeldRecovery is redriveRecovery for a shard frozen by a log write held
+// at the sealed barrier (Node.sealHeld). Without it a snapshot lost or damaged
+// during the hold would go unreported until the unseal. processReady visits
+// every node on every tick, so the backoff alone decides when an attempt runs.
+//
+// The whole attempt may run beside the held write:
+//
+//   - It steps no raft state. It takes the snapshot slot, the node's write
+//     lease and, for short steps, the snapshot directory lock. The held write
+//     needs none of them, and the attempt holds raftMu only for the read
+//     below, which holdSealed may overlap while it rewinds raft.
+//   - The apply worker has nothing of this shard. The held update was the one
+//     update in the pipeline and never reached it, and none follows before the
+//     release.
+//   - An unseal in the middle of the attempt releases the write, which is then
+//     saved and answered while the snapshot is restored, as any log write is
+//     during a recovery. Its update carries no committed entry: the step and
+//     commit workers extract none while the node is recovering or its adopted
+//     snapshot is not restored. The apply worker so gets no entry until the
+//     restore is complete, and it checks the recovering gate itself.
+//
+// A commit or an apply that is in flight, and not held, still keeps a re-drive
+// out. If the write is released just before this runs, nothing is in flight:
+// only this goroutine extracts the next update.
+func (w *stepWorker) redriveHeldRecovery(node *Node) {
+	if w.snapshots == nil || !node.redrive.pending() {
+		return
+	}
+	node.raftMu.Lock()
+	holding := node.snapshotAdoptionPending()
+	node.raftMu.Unlock()
+	w.redriveOwed(node, holding)
+}
+
+// redriveOwed queues the owed recovery once its backoff has elapsed. holding
+// is the node's snapshotAdoptionPending; without it nothing is owed any more.
+func (w *stepWorker) redriveOwed(node *Node, holding bool) {
+	if !holding {
 		node.redrive.reset()
 		return
 	}
