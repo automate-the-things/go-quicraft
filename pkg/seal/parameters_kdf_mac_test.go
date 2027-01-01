@@ -491,6 +491,49 @@ func TestKDFAndMAC_EarlierFormKeepsTheDefaultNames(t *testing.T) {
 	}
 }
 
+// TestKDFAndMAC_RecordingTheAlgorithmLetsThemApply checks the way out of the
+// HKDFV2 form for a sealed root key without an algorithm: once the algorithm that
+// reads the data is stamped into it, the next unseal writes HKDFV3 with the
+// configured MAC and the next rotation takes the configured KDF.
+func TestKDFAndMAC_RecordingTheAlgorithmLetsThemApply(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, first := sealedUnder(t, AlgAES256GCM, frameText(1))
+	frames := map[uint64][]byte{1: first}
+	unrecorded := earlierForm(t, s, 1, sealed)
+	unrecorded.Algorithm = 0
+	restamp(t, s, 1, unrecorded)
+	cfg, p := namedConfig("HKDF-SHA-512", "HMAC-SHA-512")
+	cfg.InvocationLimit = -1
+	cfg.Algorithm = AlgAES256GCM
+	b := openedWith(t, cfg, s, unrecorded)
+	readFrames(t, b, frames)
+
+	blob := b.SealedRootKeyData()
+	blob.Algorithm = b.Algorithm()
+	if err := b.StampSealedStateMAC(ctx, blob); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	checkEarlierForm(t, "the stamped blob", blob, AlgAES256GCM)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	persisted, _ := p.snapshot()
+	checkRecord(t, "written by the unseal", persisted,
+		namedRecord("HMAC-SHA-512", "HKDF-SHA-256", kdfEpoch(1, "HKDF-SHA-256")))
+	mustRotate(t, b)
+	writeFrame(t, b, frames)
+	persisted, _ = p.snapshot()
+	checkRecord(t, "written by the rotation", persisted,
+		namedRecord("HMAC-SHA-512", "HKDF-SHA-512", kdfEpoch(1, "HKDF-SHA-256"), kdfEpoch(2, "HKDF-SHA-512")))
+	readFrames(t, openedWith(t, DefaultBarrierConfig(1), s, persisted), frames)
+}
+
 // TestKDFAndMAC_InitializeHoldsWhatItRecords checks that a new barrier whose
 // strategy gives it no software epoch key holds the names its sealed root key
 // has: none of the configured ones in the marker of StrategyNone.
@@ -498,8 +541,9 @@ func TestKDFAndMAC_InitializeHoldsWhatItRecords(t *testing.T) {
 	ctx := context.Background()
 	cfg, _ := namedConfig("HKDF-SHA-512", "HMAC-SHA-512")
 	for name, s := range map[string]SealingStrategy{
-		"none":      NewNoneStrategy(),
-		"delegated": &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}},
+		"none":                      NewNoneStrategy(),
+		"none without an encryptor": noEncryptorNoneStrategy{NewNoneStrategy()},
+		"delegated":                 &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := MustNewBarrier(cfg)
@@ -512,6 +556,9 @@ func TestKDFAndMAC_InitializeHoldsWhatItRecords(t *testing.T) {
 				checkEarlierForm(t, "the marker", own, AlgAES256GCM)
 			} else {
 				checkRecord(t, "the sealed root key", own, namedRecord("HMAC-SHA-512", "HKDF-SHA-512", kdfEpoch(1, "HKDF-SHA-512")))
+			}
+			if _, bare := s.(noEncryptorNoneStrategy); bare {
+				return // Unseal refuses it
 			}
 			checkNamesAgree(t, "loaded again", openedWith(t, DefaultBarrierConfig(1), s, own))
 		})
