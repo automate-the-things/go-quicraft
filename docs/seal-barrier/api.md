@@ -174,6 +174,7 @@ binding exists to prevent.
 
 ```go
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error)
+func (b *Barrier) RotateTo(ctx context.Context, name string) (uint64, error)
 func (b *Barrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, error)
 func (b *Barrier) CurrentEpoch() uint64
 func (b *Barrier) ShouldRotateKey() bool
@@ -185,11 +186,20 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 |---|---|
 | `Rotate` response | the new epoch, also when `VerifiedEpochHook` returned an error; 0 with every other error |
 | `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), the error of a state MAC computation that failed and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped. When a tracker panics after the commit, `Rotate` does not return: the hook is told the epoch and the panic continues |
+| `RotateTo` input | `name`: the AEAD of the next epoch, as `SymmetricAlgorithm.String` returns it, e.g. `AES-128-GCM`. With the name of the current AEAD it is `Rotate` |
+| `RotateTo` response | that of `Rotate` |
+| `RotateTo` errors | first `ErrUnsupportedAlgorithm` (the build has no such AEAD) or `ErrAlgorithmNotFIPSApproved` (FIPS mode does not allow it), on a sealed barrier too; then those of `Rotate` |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, the error of a state MAC computation that failed and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
 
-Both persist before committing. `PurgeEpochsBefore` never drops the current
+All three persist before committing. After `RotateTo` every earlier epoch stays
+readable under its own AEAD, `Algorithm()` returns the new one, and
+`Config().Algorithm` returns it too if it was set. `quicraft.Barrier` and `Host`
+have no `RotateTo`: call it on the `*seal.Barrier`. See
+[Move to another AEAD](user.md#move-to-another-aead).
+
+`PurgeEpochsBefore` never drops the current
 epoch or an epoch with a non-zero in-flight refcount, and returns `(0, nil)`
 when there is nothing to purge.
 
@@ -233,8 +243,8 @@ func (b *Barrier) SupportsContextAAD() bool
 func (b *Barrier) ContextBinding() ContextBinding
 func (b *Barrier) ContextBindingResolved() bool
 func (b *Barrier) LoadGeneration() uint64
-func (b *Barrier) Config() BarrierConfig         // as given; an unset Algorithm reads as unset
-func (b *Barrier) Algorithm() SymmetricAlgorithm // the AEAD in force
+func (b *Barrier) Config() BarrierConfig         // as given; RotateTo updates an Algorithm that is set
+func (b *Barrier) Algorithm() SymmetricAlgorithm // the AEAD of the current epoch
 func (b *Barrier) InvocationCounter() InvocationCounter
 func (b *Barrier) NonceTracker() NonceTrackerProvider
 func (b *Barrier) UnsealedC() <-chan struct{}
