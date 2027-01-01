@@ -309,14 +309,14 @@ func TestSnapshotSend_ShareIsCountedInBytes(t *testing.T) {
 }
 
 // TestSnapshotSend_LargeMembershipRunsFewerAtOnce starts three transfers whose
-// chunks repeat 400 long addresses, and then one without a membership. Only two
-// of the large ones leave each frame its eight seconds, so the third waits, and
+// chunks repeat 850 long addresses, and then one without a membership. Only two
+// of the large ones leave each frame its 15 seconds, so the third waits, and
 // the small one does not pass it.
 func TestSnapshotSend_LargeMembershipRunsFewerAtOnce(t *testing.T) {
 	const atOnce = 2
 	clock := newDrivenClock()
 	tr, received := pacedPair(t, leastRate, clock, 4)
-	members := longMembership(400)
+	members := longMembership(850)
 
 	var transfers []*pacedTransfer
 	for shard := uint64(1); shard <= 3; shard++ {
@@ -346,8 +346,8 @@ func TestSnapshotSend_LargeMembershipRunsFewerAtOnce(t *testing.T) {
 			if n := p.written.Load(); n != written[i] || !p.started.Load() || since[i].IsZero() {
 				written[i], since[i] = n, clock.Now()
 			}
-			if on := clock.Now().Sub(since[i]); !p.produced.Load() && on > 8*time.Second {
-				t.Fatalf("a frame of transfer %d is on its way for %v, want at most 8s", i+1, on)
+			if on := clock.Now().Sub(since[i]); !p.produced.Load() && on > 15*time.Second {
+				t.Fatalf("a frame of transfer %d is on its way for %v, want at most 15s", i+1, on)
 			}
 		}
 		if running > atOnce {
@@ -367,9 +367,9 @@ func TestSnapshotSend_LargeMembershipRunsFewerAtOnce(t *testing.T) {
 }
 
 // TestSnapshotSend_RateTooLowForOneFrameIsNamed sends a snapshot whose chunks
-// repeat more than 256 KiB at the least rate. No rate share gets one frame of it
-// through in eight seconds, so it is not sent: the error names the rate that
-// would, and the transfer is counted.
+// repeat more than 480 KiB at the least rate. Even the whole rate does not get
+// one frame of it through in 15 seconds, so it is not sent: the error names the
+// rate that would, and the transfer is counted.
 func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 	metrics := &dropRecorder{}
 	tr, err := NewQUICTransport(Config{
@@ -384,7 +384,7 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 	}
 	tr.reg.Register(3, 2, "127.0.0.1:1")
 
-	repeated := proto.SnapshotChunk{ShardID: 3, ReplicaID: 2, From: 1, Membership: longMembership(1000)}
+	repeated := proto.SnapshotChunk{ShardID: 3, ReplicaID: 2, From: 1, Membership: longMembership(1900)}
 	header := SnapshotHeader{ShardID: 3, ReplicaID: 2, From: 1, ChunkCount: 1}
 	err = tr.SendSnapshotStreamingOf(header, &repeated, func(func(proto.SnapshotChunk) error) error {
 		t.Error("the snapshot was begun")
@@ -393,7 +393,7 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 	// Half of the frame is what it repeats.
 	frame := 2 * int64(repeated.Size()+FrameHeaderSize)
 	want := SnapshotSendRateTooLowError{
-		ShardID: 3, ReplicaID: 2, FrameBytes: frame, Rate: leastRate, NeededRate: (frame + 7) / 8,
+		ShardID: 3, ReplicaID: 2, FrameBytes: frame, Rate: leastRate, NeededRate: (frame + 14) / 15,
 	}
 	var tooLow *SnapshotSendRateTooLowError
 	if !errors.As(err, &tooLow) || *tooLow != want || !errors.Is(err, ErrSnapshotSendRateTooLow) {
@@ -407,14 +407,14 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 		t.Errorf("counted %+v, want %+v", drops, wantDrop)
 	}
 
-	// 256 KiB is the most a chunk may repeat at the least rate. At the rate
+	// 480 KiB is the most a chunk may repeat at the least rate. At the rate
 	// the error names, the snapshot goes.
 	for _, tt := range []struct {
 		rate, repeated int64
 		sent           bool
 	}{
-		{leastRate, 256 << 10, true},
-		{leastRate, 256<<10 + 1, false},
+		{leastRate, 480 << 10, true},
+		{leastRate, 480<<10 + 1, false},
 		{want.NeededRate, frame / 2, true},
 		{want.NeededRate - 1, frame / 2, false},
 	} {
@@ -423,6 +423,40 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 			t.Errorf("at %d B/s a chunk that repeats %d bytes is sent: %t, want %t", tt.rate, tt.repeated, sent, tt.sent)
 		}
 	}
+}
+
+// TestSnapshotSend_FrameThatFitsTheWaitIsSent sends a snapshot in frames of
+// 600 KiB at the least rate. None takes longer than 15 seconds while the
+// transfer runs alone, so it is sent, and the next one waits until it is over.
+func TestSnapshotSend_FrameThatFitsTheWaitIsSent(t *testing.T) {
+	clock := newDrivenClock()
+	tr, received := pacedPair(t, leastRate, clock, 2)
+	large := sendPacedOf(tr, clock, 1, 3, longMembership(1146))
+	settleOf(t, clock, 1, large)
+	small := sendPaced(tr, clock, 2, 1)
+	pollUntil(t, sendTestTimeout, time.Millisecond, "the second transfer does not wait for its turn",
+		func() bool { return turnsWaitedFor(tr.snapshotSend) == 1 })
+
+	written, since := int64(0), clock.Now()
+	for settleOf(t, clock, 1, large, small) > 0 {
+		if n := large.written.Load(); n != written {
+			written, since = n, clock.Now()
+		}
+		if on := clock.Now().Sub(since); !large.produced.Load() && on > 15*time.Second {
+			t.Fatalf("a frame is on its way for %v, want at most 15s", on)
+		}
+		if small.started.Load() && !large.produced.Load() {
+			t.Fatal("a second transfer runs beside frames that need the whole rate")
+		}
+		clock.advanceToNext(t)
+	}
+	if large.err != nil || small.err != nil {
+		t.Fatalf("the transfers ended with %v and %v", large.err, small.err)
+	}
+	if frame := large.bytes.Load() / 3; frame < 600<<10 || frame > 601<<10 {
+		t.Fatalf("the frames have %d bytes, the test needs 600 KiB", frame)
+	}
+	awaitSnapshots(t, received, 2)
 }
 
 // TestSnapshotSend_FrameLargerThanDeclaredIsRefused emits a chunk that repeats
@@ -703,9 +737,9 @@ func TestSnapshotSendDataSize(t *testing.T) {
 	}
 }
 
-// TestSnapshotSendBudget_FrameIsThroughInEightSeconds holds the number of
+// TestSnapshotSendBudget_FrameIsThroughInTime holds the number of
 // transfers that run to the time each of their frames may take.
-func TestSnapshotSendBudget_FrameIsThroughInEightSeconds(t *testing.T) {
+func TestSnapshotSendBudget_FrameIsThroughInTime(t *testing.T) {
 	for _, rate := range []int64{leastRate, 100_003, 1 << 20, 3 << 20, 1 << 62} {
 		b := newSnapshotSendBudget(rate, newDrivenClock())
 		for repeated := int64(200); repeated <= 4<<20; repeated = repeated*5/4 + 1 {
@@ -716,12 +750,21 @@ func TestSnapshotSendBudget_FrameIsThroughInEightSeconds(t *testing.T) {
 			}
 			pieces := (frame + b.quantum - 1) / b.quantum
 			through := func(n int) float64 { return float64(pieces*b.quantum) * float64(n) / float64(rate) }
-			if n > 1 && through(n) > 8 {
+			if n > 1 && through(n) > 15 {
 				t.Errorf("%d transfers at once at %d B/s get a frame of %d bytes through in %.1f s", n, rate, frame, through(n))
 			}
-			if n < config.MaxConcurrentSnapshotSends && through(n+1) <= 8 {
+			if n < config.MaxConcurrentSnapshotSends && through(n+1) <= 15 {
 				t.Errorf("%d transfers at once at %d B/s with frames of %d bytes, one more would fit", n, rate, frame)
 			}
+		}
+	}
+	atLeast := newSnapshotSendBudget(leastRate, newDrivenClock())
+	for _, tt := range []struct {
+		frame int64
+		want  int
+	}{{64 << 10, 8}, {320 << 10, 3}, {480 << 10, 2}, {480<<10 + 1, 1}, {960 << 10, 1}} {
+		if got := atLeast.atOnce(tt.frame); got != tt.want {
+			t.Errorf("%d transfers at once at the least rate with frames of %d bytes, want %d", got, tt.frame, tt.want)
 		}
 	}
 }

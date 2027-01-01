@@ -26,11 +26,10 @@ import (
 )
 
 // snapshotFrameSeconds is the longest, in seconds, that one frame of a paced
-// snapshot may be on its way. The receiver waits
-// config.SnapshotChunkReadTimeout for it, which is well over three times that.
-// A frame of the usual size takes one second when its transfer runs alone, so
-// config.MaxConcurrentSnapshotSends of them together keep to it.
-const snapshotFrameSeconds = config.MaxConcurrentSnapshotSends
+// snapshot may be on its way: 15, half of what the receiver waits for it. A
+// frame of the usual size takes one second when its transfer runs alone, so
+// config.MaxConcurrentSnapshotSends of them together stay below it.
+const snapshotFrameSeconds = int64(config.SnapshotChunkReadTimeout / (2 * time.Second))
 
 // snapshotQuantumsPerFrame is how many pieces a frame of the usual size is
 // taken in (see snapshotSendBudget).
@@ -170,7 +169,8 @@ func (b *snapshotSendBudget) atOnce(frame int64) int {
 	if whole <= b.bytesPerSec {
 		return config.MaxConcurrentSnapshotSends
 	}
-	return max(int(snapshotFrameSeconds*b.bytesPerSec/whole), 1)
+	// The rate is below the length of a frame here, so the product fits.
+	return int(min(max(snapshotFrameSeconds*b.bytesPerSec/whole, 1), config.MaxConcurrentSnapshotSends))
 }
 
 // begin waits until a transfer whose largest frame has that many bytes may run,

@@ -331,15 +331,15 @@ func TestTransportConfig_SnapshotSendRateBelowTheLeastRefused(t *testing.T) {
 // TestTransportConfig_SlowestChunkFitsTheReceiversWait computes, from the
 // constants, how long the slowest paced transfer takes for one frame: the frame
 // of the least rate, sent at the share each transfer has when as many run as
-// may. A receiver waits SnapshotChunkReadTimeout for a frame, so a change of
-// one of the numbers that breaks the pacing fails here.
+// may. A frame has half of the time a receiver waits for it, 15 seconds, so a
+// change of one of the numbers that breaks the pacing fails here.
 func TestTransportConfig_SlowestChunkFitsTheReceiversWait(t *testing.T) {
 	frame := max(MinMaxSnapshotReceiveRate, int64(MinSnapshotSendChunkSize))
 	slowest := time.Duration(frame) * time.Duration(MaxConcurrentSnapshotSends) * time.Second /
 		time.Duration(MinMaxSnapshotReceiveRate)
-	if slowest <= 0 || slowest >= SnapshotChunkReadTimeout {
-		t.Fatalf("the slowest paced transfer sends a frame in %v; a receiver waits only %v for it",
-			slowest, SnapshotChunkReadTimeout)
+	if most := 15 * time.Second; slowest <= 0 || slowest > most || 2*most != SnapshotChunkReadTimeout {
+		t.Fatalf("the slowest paced transfer sends a frame in %v, want at most %v; a receiver waits %v for it",
+			slowest, most, SnapshotChunkReadTimeout)
 	}
 	if MinSnapshotSendChunkSize > MaxSnapshotSendChunkSize ||
 		MaxSnapshotSendChunkSize > int(proto.MaxSnapshotChunkDataLen) {
