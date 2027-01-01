@@ -332,15 +332,18 @@ func (p *Parameters) equal(q *Parameters) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
-	return p.StateMAC == q.StateMAC && p.sameEpochs(q)
+	return p.StateMAC == q.StateMAC && slices.Equal(p.Epochs, q.Epochs)
 }
 
-// sameEpochs reports whether p and q name the same algorithms for the epochs.
-func (p *Parameters) sameEpochs(q *Parameters) bool {
+// sameButMAC reports whether p and q hold the same record apart from the name of
+// the state MAC.
+func (p *Parameters) sameButMAC(q *Parameters) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
-	return slices.Equal(p.Epochs, q.Epochs)
+	other := *q
+	other.StateMAC.MAC = p.StateMAC.MAC
+	return p.equal(&other)
 }
 
 // sameFor reports whether p and q name the same state MAC and, for every known
@@ -371,13 +374,13 @@ func entryFor(entries []EpochParameters, i int, epoch uint64) int {
 }
 
 // sameParameters reports whether loaded names the algorithms claimed names for
-// every epoch. The names of the state MAC may differ: the write of a claim takes
-// the configured MAC. loaded may also be the earlier form of claimed: an unseal
+// every epoch and for the key of the state MAC. The state MAC itself may differ: the
+// write of a claim takes the configured one. loaded may also be the earlier form of claimed: an unseal
 // writes the record together with its claim, so the state from before the claim
 // has none.
 func sameParameters(loaded, claimed *SealedRootKey) bool {
 	if loaded.HKDFVersion == claimed.HKDFVersion {
-		return loaded.Algorithm == claimed.Algorithm && loaded.Parameters.sameEpochs(claimed.Parameters)
+		return loaded.Algorithm == claimed.Algorithm && loaded.Parameters.sameButMAC(claimed.Parameters)
 	}
 	if loaded.HKDFVersion != HKDFV2 || claimed.HKDFVersion != HKDFV3 || loaded.Parameters != nil || len(loaded.KnownEpochs) == 0 {
 		return false
@@ -386,7 +389,7 @@ func sameParameters(loaded, claimed *SealedRootKey) bool {
 	if loaded.Algorithm != 0 && loaded.Algorithm != claimed.Algorithm {
 		return false
 	}
-	return defaultParameters(claimed.Algorithm, slices.Min(loaded.KnownEpochs)).record().sameEpochs(claimed.Parameters)
+	return defaultParameters(claimed.Algorithm, slices.Min(loaded.KnownEpochs)).record().sameButMAC(claimed.Parameters)
 }
 
 // stateMACSize returns the length the StateMAC of s must have: that of the MAC
