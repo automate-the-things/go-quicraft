@@ -374,6 +374,36 @@ func TestMemberAdmission_ProposalPassedOnByAFollowerNamesItsSender(t *testing.T)
 	requireAsked(t, c.checks[memberCheckLeader], cmd, follower, ReplicaRoleVoter, EntryKindCommand)
 }
 
+// A follower does not pass on an entry its own check refused: the leader, whose
+// check admits everything, never hears of it.
+func TestMemberAdmission_RefusedByAFollowerIsNotPassedOn(t *testing.T) {
+	const follower uint64 = 2
+	refused := admissionPut(t, "refused-by-the-follower", "1")
+	accepted := admissionPut(t, "accepted-by-the-follower", "1")
+
+	checks := make(map[uint64]*admissionRecorder, 4)
+	for id := uint64(1); id <= 4; id++ {
+		checks[id] = &admissionRecorder{}
+	}
+	checks[follower].decide = refuseCommands(refused)
+	c := newMemberCheckCluster(t, config.NoCompression, func(id uint64) MemberAdmission {
+		return MemberAdmission{Entry: checks[id].check}
+	})
+
+	// The follower takes the two messages in this order, so a refused entry it
+	// passed on would be in the log before the accepted one is.
+	c.fromObserver(follower, commandEntries(refused), commandEntries(accepted))
+	c.waitInEveryLog(accepted)
+
+	c.requireLogs([][]byte{refused, accepted}, [][]byte{accepted})
+	requireAsked(t, checks[follower], refused, observerID, ReplicaRoleObserver, EntryKindCommand)
+	requireAsked(t, checks[follower], accepted, observerID, ReplicaRoleObserver, EntryKindCommand)
+	requireAsked(t, checks[memberCheckLeader], accepted, follower, ReplicaRoleVoter, EntryKindCommand)
+	if n := len(checks[memberCheckLeader].about(refused)); n != 0 {
+		t.Errorf("the leader's check was asked %d times about the entry the follower refused", n)
+	}
+}
+
 // A host's own proposals are never asked about, on the leader or on a follower.
 func TestMemberAdmission_OwnProposalIsNotAsked(t *testing.T) {
 	const follower uint64 = 2
