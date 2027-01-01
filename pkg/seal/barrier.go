@@ -4165,8 +4165,9 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // first), and one below the barrier's claimed LoadGeneration is retained with
 // the claimed generation, re-stamped, after the StatePersister (when one is
 // configured) has written that copy; when the write fails the reload is refused
-// with *StatePersistError and the barrier is unchanged. A superseded barrier
-// writes no claim: it refuses such a blob with *SupersededError, unchanged.
+// with *StatePersistError and the barrier is unchanged. With a StatePersister the
+// HKDFV2 form of the claimed generation is retained in the same way, in the HKDFV3
+// form the barrier holds. A superseded barrier writes no claim: it refuses such a blob with *SupersededError, unchanged.
 //
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
@@ -4309,8 +4310,9 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 
 	// A verified blob below this barrier's claim is its own older state. The
 	// claim is carried into the retained copy and made durable before the copy
-	// is adopted, so every loader of the persisted state claims above it.
-	if verified && sealed.LoadGeneration < b.loadGeneration {
+	// is adopted, so every loader of the persisted state claims above it. The
+	// earlier form of the claimed generation takes the claimed form the same way.
+	if verified && (sealed.LoadGeneration < b.loadGeneration || b.revertsFormLocked(sealed)) {
 		if err := b.carryClaimLocked(sealed, params); err != nil {
 			return err
 		}
@@ -4450,8 +4452,16 @@ func checkUsable(alg SymmetricAlgorithm) error {
 	return checkFIPSApproved(alg)
 }
 
+// revertsFormLocked reports whether adopting sealed would put the HKDFV2 form in
+// place of the HKDFV3 one in force, where this barrier writes the current form.
+// The caller must hold b.mu.
+func (b *Barrier) revertsFormLocked(sealed *SealedRootKey) bool {
+	return sealed.HKDFVersion == HKDFV2 && b.sealed != nil && b.sealed.HKDFVersion == HKDFV3 &&
+		b.writesCurrentFormLocked(sealed)
+}
+
 // carryClaimLocked raises sealed, a private copy of a verified blob below this
-// barrier's claim, to the claimed load generation, re-stamps it and hands it to
+// barrier's claim or of the earlier form of it, to the claimed load generation, re-stamps it and hands it to
 // the StatePersister when one is configured. Only the current holder of the
 // sealed state writes its claim: a superseded barrier is refused with
 // *SupersededError. On an error the barrier is unchanged and sealed must not be
@@ -4525,12 +4535,13 @@ func (b *Barrier) backoffStateLocked() (failedAttempts, lastFailedUnixNano int64
 	return b.failedAttempts, b.lastFailedAt.UnixNano()
 }
 
-// sameStateBelowClaim reports whether loaded is claimed from before its claim:
-// loaded names a lower LoadGeneration and the two differ in nothing else but
+// sameClaimedState reports whether loaded is claimed from before its claim, or in
+// another form: loaded names no higher LoadGeneration and the two differ in
+// nothing else but
 // the StateMAC, which covers the generation, the backoff counters and the form
 // the claim wrote (sameParameters).
-func sameStateBelowClaim(loaded, claimed *SealedRootKey) bool {
-	return loaded.LoadGeneration < claimed.LoadGeneration &&
+func sameClaimedState(loaded, claimed *SealedRootKey) bool {
+	return loaded.LoadGeneration <= claimed.LoadGeneration &&
 		loaded.Strategy == claimed.Strategy &&
 		loaded.Version == claimed.Version &&
 		loaded.Epoch == claimed.Epoch &&
@@ -4552,7 +4563,8 @@ func sameStateBelowClaim(loaded, claimed *SealedRootKey) bool {
 // BarrierConfig.StatePersister when one is configured.
 //
 // The write keeps this barrier's claim: when the loaded blob is the claimed
-// state from before that claim (sameStateBelowClaim), the claimed state is
+// state from before that claim or in its earlier form (sameClaimedState), the
+// claimed state is
 // written with the counters. No root key is at hand to stamp the claim into any
 // other blob, so one that differs further is written as it was loaded.
 // Caller must hold b.mu (write lock).
@@ -4579,7 +4591,7 @@ func (b *Barrier) persistBackoffState() {
 		return
 	}
 	state := cloneSealedRootKey(b.sealed)
-	if b.claimedState != nil && sameStateBelowClaim(b.sealed, b.claimedState) {
+	if b.claimedState != nil && sameClaimedState(b.sealed, b.claimedState) {
 		state = cloneSealedRootKey(b.claimedState)
 		state.FailedAttempts, state.LastFailedUnixNano = failedAttempts, lastFailed
 	}
