@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,28 @@ type dropTypeDeliverer struct {
 	// readRejects counts the ReadIndexResp with Reject set that arrived: the
 	// refusals of reads this host forwarded.
 	readRejects atomic.Uint64
+	// sends counts what the same host sent.
+	sends *readSendMetrics
+}
+
+// readSendMetrics counts two kinds of Raft messages of transferShard a host has
+// written to another one.
+type readSendMetrics struct {
+	NoOpMetricsCollector
+	reads       atomic.Uint64 // ReadIndex: the reads the host forwarded
+	appendResps atomic.Uint64 // ReplicateResp: see awaitForwardsCounted
+}
+
+func (m *readSendMetrics) IncMessagesSent(shardID, _ uint64, msgType uint64) {
+	if shardID != transferShard {
+		return
+	}
+	switch msgType {
+	case proto.ReadIndex:
+		m.reads.Add(1)
+	case proto.ReplicateResp:
+		m.appendResps.Add(1)
+	}
 }
 
 // notDropping is no proto message type.
@@ -58,10 +81,13 @@ func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dro
 	t.Helper()
 	drops := make([]*dropTypeDeliverer, 3)
 	c := newFilteredCluster(t, func(i int, eng engineDeliverer) engineDeliverer {
-		drops[i] = &dropTypeDeliverer{engineDeliverer: eng}
-		drops[i].dropType.Store(dropType)
+		drops[i].engineDeliverer = eng
 		return drops[i]
-	}, steadyElections)
+	}, steadyElections, func(i int) HostOption {
+		drops[i] = &dropTypeDeliverer{sends: &readSendMetrics{}}
+		drops[i].dropType.Store(dropType)
+		return WithMetrics(drops[i].sends)
+	})
 	return c, drops
 }
 
@@ -135,9 +161,10 @@ func (g handlerGate) Verify(ctx context.Context, _ []*x509.Certificate, _, _ []b
 
 // newFilteredCluster is newTransferCluster with every host's inbound Raft
 // messages delivered to filter's result instead of the host's engine, and
-// each shard's configuration passed through configure when it is not nil.
+// each shard's configuration passed through configure when it is not nil. Each
+// of hostOpts is called for host i before filter is, and its option is applied.
 func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) engineDeliverer,
-	configure func(*config.Config)) *transferCluster {
+	configure func(*config.Config), hostOpts ...func(i int) HostOption) *transferCluster {
 	t.Helper()
 	leaves := testpki.NewCA(t).Leaves(t, 3)
 	c := &transferCluster{t: t}
@@ -150,6 +177,10 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 	ids := make(map[uint64]string, 3)
 	gate := make(handlerGate)
 	for i := range 3 {
+		opts := []HostOption{WithoutEncryption(), WithPeerVerifier(gate)}
+		for _, opt := range hostOpts {
+			opts = append(opts, opt(i))
+		}
 		h, err := NewHost(config.HostConfig{
 			WALDir:          t.TempDir(),
 			NodeHostDir:     t.TempDir(),
@@ -159,7 +190,7 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 			DeploymentID:    1,
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
-		}, WithoutEncryption(), WithPeerVerifier(gate))
+		}, opts...)
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}
@@ -198,6 +229,43 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 	}
 }
 
+// awaitForwardsCounted waits until every read host i forwarded before the call
+// is in its readSendMetrics. It must be called while the cluster drops every
+// Replicate, so that no host answers one.
+//
+// Host i is handed a Replicate of its leader that starts past the end of its
+// log, which it refuses with a ReplicateResp. Raft sends that answer and a
+// forwarded ReadIndex in the order it made them, and the transport writes and
+// counts both in that order, so a counted answer follows every earlier read. A
+// host that leads forwards nothing and is not waited for.
+func awaitForwardsCounted(t *testing.T, c *transferCluster, drops []*dropTypeDeliverer, i int) {
+	t.Helper()
+	self, eng, answers := uint64(i+1), drops[i].engineDeliverer, &drops[i].sends.appendResps
+	before := answers.Load()
+	var asked uint64 // the term the host was last handed a Replicate in
+	if !waitUntil(transferWait, func() bool {
+		if answers.Load() != before {
+			return true
+		}
+		leaderID, term, ok := c.agreed()
+		if !ok || term == asked {
+			return false
+		}
+		if leaderID == self {
+			return true
+		}
+		if eng.DeliverMessage(transferShard, proto.Message{
+			Type: proto.Replicate, From: leaderID, To: self, ShardID: transferShard, Term: term, LogIndex: 1000, LogTerm: term,
+		}) {
+			asked = term
+			eng.NotifyWork(transferShard)
+		}
+		return false
+	}) {
+		t.Fatalf("host %d never sent the answer to a Replicate past the end of its log", i+1)
+	}
+}
+
 // Before an entry of the term commits, a linearizable read is refused at once
 // with the retryable ErrReadIndexNotReady: by the leader for its own read, and
 // by a follower itself, which forwards nothing. With replication running
@@ -225,14 +293,23 @@ func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 		}
 	}
 	for i, d := range drops {
-		if n := d.readRejects.Load(); n != 0 {
-			t.Errorf("host %d received %d refusals of forwarded reads before a commit in the term, want none forwarded", i+1, n)
+		awaitForwardsCounted(t, c, drops, i)
+		if n := d.sends.reads.Load(); n != 0 {
+			t.Errorf("host %d forwarded %d reads before a commit in the term, want none", i+1, n)
 		}
+	}
+	for _, d := range drops {
 		d.dropType.Store(notDropping)
 	}
 	leaderID, _ := c.agreedLeader(transferWait)
 	for name, reader := range readers {
 		awaitSyncReadServed(t, reader(leaderID), name+" after replication resumed")
+	}
+	// The count above sees a forwarded read: the follower's went to the leader.
+	if !waitUntil(transferWait, func() bool {
+		return slices.ContainsFunc(drops, func(d *dropTypeDeliverer) bool { return d.sends.reads.Load() != 0 })
+	}) {
+		t.Error("no host counted a forwarded read after the follower's read was served")
 	}
 
 	assertForwardedReadRefused(t, c, drops)

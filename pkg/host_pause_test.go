@@ -394,11 +394,17 @@ type heartbeatTap struct {
 	engineDeliverer
 	// beats[id] counts heartbeats sent by replica id, over all hosts.
 	beats *[4]atomic.Uint64
+	// terms[id] is the newest term of those heartbeats.
+	terms *[4]atomic.Uint64
 }
 
 func (d *heartbeatTap) DeliverMessage(shardID uint64, msg proto.Message) bool {
 	switch msg.Type {
 	case proto.Heartbeat:
+		newest := &d.terms[msg.From]
+		for seen := newest.Load(); msg.Term > seen && !newest.CompareAndSwap(seen, msg.Term); {
+			seen = newest.Load()
+		}
 		d.beats[msg.From].Add(1)
 	case proto.HeartbeatResp, proto.ReplicateResp:
 		return true
@@ -412,9 +418,9 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	// A leader no voter answers steps down after one election timeout:
 	// 300 ticks (3 s) leave time to pause it before that.
 	const electionRTT = 300
-	var beats [4]atomic.Uint64
+	var beats, terms [4]atomic.Uint64
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
-		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
+		return &heartbeatTap{engineDeliverer: eng, beats: &beats, terms: &terms}
 	}, func(cfg *config.Config) {
 		cfg.ElectionRTT = electionRTT
 	})
@@ -434,10 +440,6 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
 	}
 
-	var before [4]uint64
-	for id := range before {
-		before[id] = beats[id].Load()
-	}
 	// Without a transfer target PauseShard waits one election timeout, as long
 	// as the leader takes to step down. A short ctx ends that wait early and
 	// still leaves the shard pausing; the second call waits for the pause.
@@ -468,22 +470,23 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}) {
 		t.Fatalf("paused leader %d was never silent for %v: %d heartbeats received so far", leaderID, quiet, last)
 	}
-	// The same tap sees the heartbeats of the leader the others elect, more
-	// than any of them sent before the pause. They elect it by timeout, so the
-	// wait is counted in ticks: a randomized timeout is under 2*electionRTT of
-	// them, 6 s at the nominal rate. A process stalled in every 100 ms period of
-	// its CPU quota runs as few as one tick a period (15 a second were
-	// measured), so each tick is allowed 100 ms.
+	// The same tap sees the heartbeats of the leader the others elect, in a
+	// newer term than the paused one's: a late heartbeat of an earlier leader
+	// does not count. They elect it by timeout, so the wait is counted in
+	// ticks: a randomized timeout is under 2*electionRTT of them, 6 s at the
+	// nominal rate. A process stalled in every 100 ms period of its CPU quota
+	// runs as few as one tick a period (15 a second were measured), so each
+	// tick is allowed 100 ms.
 	const electWait = 2 * electionRTT * 100 * time.Millisecond
 	if !waitUntil(electWait, func() bool {
 		for id := uint64(1); id <= 3; id++ {
-			if id != leaderID && beats[id].Load() > before[id] {
+			if id != leaderID && terms[id].Load() > term {
 				return true
 			}
 		}
 		return false
 	}) {
-		t.Fatal("no heartbeat of a new leader was received after the pause")
+		t.Fatalf("no heartbeat of another leader in a term after %d was received after the pause", term)
 	}
 }
 
