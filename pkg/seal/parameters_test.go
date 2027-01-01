@@ -81,7 +81,11 @@ func (c *countingStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRoot
 // for every AEAD of the build, and that a rotation and a purge keep it.
 func TestParameters_InitializeRecordsEveryName(t *testing.T) {
 	ctx := context.Background()
-	for _, alg := range []SymmetricAlgorithm{AlgAES128GCM, AlgAES192GCM, AlgAES256GCM, AlgChaCha20Poly1305, AlgXChaCha20Poly1305} {
+	for id := range 256 {
+		alg := SymmetricAlgorithm(id)
+		if !alg.Valid() {
+			continue // not in this build
+		}
 		t.Run(alg.String(), func(t *testing.T) {
 			if refusedInFIPSMode(t, alg) {
 				return
@@ -416,12 +420,13 @@ func TestParameters_ShapeIsRefused(t *testing.T) {
 }
 
 // TestParameters_ChaChaNameFollowsTheMode checks that an earlier epoch under a
-// ChaCha20 name is refused in FIPS mode with the error of a configuration, and
-// loads outside it.
+// ChaCha20 name is refused with the error of a configuration in FIPS mode and by
+// a build without the cipher, and loads otherwise.
 func TestParameters_ChaChaNameFollowsTheMode(t *testing.T) {
 	sealed, _, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
 	sealed.Epoch, sealed.KnownEpochs = 2, []uint64{1, 2}
-	sealed.Parameters = defaultRecord(defaultEpoch(1, AlgChaCha20Poly1305), defaultEpoch(2, AlgAES256GCM))
+	sealed.Parameters = defaultRecord(
+		EpochParameters{From: 1, AEAD: "ChaCha20-Poly1305", KDF: "HKDF-SHA-256"}, defaultEpoch(2, AlgAES256GCM))
 	named := BarrierConfig{Algorithm: AlgChaCha20Poly1305, DeploymentID: 1}
 	want := named.Validate()
 	if err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(sealed); !errors.Is(err, want) {

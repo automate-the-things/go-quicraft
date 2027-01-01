@@ -3453,7 +3453,7 @@ func sealedStateMACAt(version byte, rootKey []byte, deploymentID uint64, s *Seal
 	// As long as the output of the MAC's hash (RFC 2104 section 3).
 	macKey := make([]byte, macHash().Size())
 	if _, err := io.ReadFull(hkdf.New(kdfHash, rootKey, nil, []byte(info)), macKey); err != nil {
-		return nil, &Error{Strategy: "state-mac", Err: err}
+		return nil, fmt.Errorf("quicraft/seal: derive the key of the state MAC: %w", err)
 	}
 	defer enclave.Wipe(macKey)
 
