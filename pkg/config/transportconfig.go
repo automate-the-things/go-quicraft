@@ -65,7 +65,9 @@ const (
 	// of one snapshot chunk when MaxSnapshotSendRate is set: between them it
 	// is what the rate passes in one second. Every chunk repeats the path and
 	// the membership of the snapshot, and a frame is at least twice as large
-	// as these. With no rate set the data of every chunk but the last is
+	// as these. It is also large enough that a receiver takes the number of
+	// chunks, which makes a snapshot above 32 GiB need larger ones at the least
+	// rate. With no rate set the data of every chunk but the last is
 	// MaxSnapshotSendChunkSize.
 	MinSnapshotSendChunkSize = 64 * 1024       // 64 KB
 	MaxSnapshotSendChunkSize = 2 * 1024 * 1024 // 2 MB
@@ -253,13 +255,15 @@ type TransportConfig struct {
 	// up; the receiver logs "per-peer receive memory budget exhausted". Size
 	// the budget to at least the largest snapshot (Config.MaxSnapshotSize,
 	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
-	// plus what the file path and the membership in each of its files take.
+	// plus the encoded length of its membership and of the path and record of
+	// each of its files, which are kept once.
 	//
-	// The fixed record of each chunk and one buffer for each transfer count
-	// against an allowance on top of the budget: one sixty-fourth of it, and
-	// 512 KiB for each of MaxConcurrentSnapshotReceives. A membership that
-	// needs a larger buffer takes the rest from the budget until the transfer
-	// ends.
+	// Beside the budget a host can use an allowance and a reserve. The
+	// allowance is one sixty-fourth of the budget and takes the fixed record
+	// of each chunk; once it is full the records count against the budget. The
+	// reserve is a fixed 4.64 MiB for each of MaxConcurrentSnapshotReceives:
+	// the window a frame is read through, and what the largest membership
+	// takes in memory beyond its encoded length.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
 	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus

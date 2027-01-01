@@ -125,13 +125,14 @@ func TestSnapshotBudgetRestoredAfterCompleteTransfer(t *testing.T) {
 }
 
 // TestMaxAdmissibleChunkCountBoundedByBudget pins that the declared ChunkCount
-// ceiling follows the memory budget instead of a fixed 1<<20. The fixed
-// ceiling is not a memory bound: a peer declaring it and sending minimum-size
-// chunks commits the receiver to ChunkCount * minSnapshotChunkResidentBytes.
+// ceiling follows the memory budget, and the allowance of one sixty-fourth beside
+// it, instead of a fixed 1<<20. The fixed ceiling is not a memory bound: a peer
+// declaring it and sending minimum-size chunks commits the receiver to
+// ChunkCount * minSnapshotChunkResidentBytes.
 func TestMaxAdmissibleChunkCountBoundedByBudget(t *testing.T) {
 	small := newSnapshotReceiver(4, 100*minSnapshotChunkResidentBytes, 0, 0, newTestHandler())
-	if got := small.maxAdmissibleChunkCount(); got != 100 {
-		t.Fatalf("chunk-count ceiling for a 100-chunk budget = %d, want 100", got)
+	if got := small.maxAdmissibleChunkCount(); got != 101 {
+		t.Fatalf("chunk-count ceiling for a budget of 100 chunks and its allowance = %d, want 101", got)
 	}
 
 	large := newSnapshotReceiver(4, int64(defaultMaxSnapshotChunkCount)*minSnapshotChunkResidentBytes*2, 0, 0, newTestHandler())
@@ -142,7 +143,8 @@ func TestMaxAdmissibleChunkCountBoundedByBudget(t *testing.T) {
 }
 
 // TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget pins the admission
-// check: a header declaring more chunks than the budget can hold is refused at
+// check: a header declaring more chunks than the budget, 64 here, and its
+// allowance, one here, can hold is refused at
 // the header, before any memory is committed.
 func TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget(t *testing.T) {
 	handler := newTestHandler()
@@ -159,7 +161,7 @@ func TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget(t *testing.T) {
 	}
 	tr.snapshotRecv.metrics = rec
 
-	hdr := SnapshotHeader{ShardID: 7, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 65}
+	hdr := SnapshotHeader{ShardID: 7, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 66}
 	if hdr.ChunkCount >= defaultMaxSnapshotChunkCount {
 		t.Fatal("the declared count must be inside the fixed ceiling so only the budget clamp can reject it")
 	}
