@@ -1655,6 +1655,7 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 // current form only when the write is persisted and the algorithms are known:
 //
 //   - without a StatePersister there is no write;
+//   - a strategy that encrypts for the barrier leaves nothing to describe;
 //   - when neither s nor the sealed root key in force records an algorithm, the
 //     cipher is only what the configuration says. The StateMAC covers the 0, so
 //     nothing has checked that choice, and writing it down would refuse the
@@ -1665,7 +1666,7 @@ func (b *Barrier) writesCurrentFormLocked(s *SealedRootKey) bool {
 	if s.HKDFVersion == sealedRootKeyVersion {
 		return true
 	}
-	return b.config.StatePersister != nil &&
+	return b.config.StatePersister != nil && b.hwEncryptor == nil &&
 		(s.Algorithm != 0 || b.recordsAlgorithmLocked())
 }
 
