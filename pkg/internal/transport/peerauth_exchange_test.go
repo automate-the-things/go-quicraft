@@ -1273,30 +1273,55 @@ func connWithStreamLimit(t *testing.T, limit int64) (dialConn, acceptConn *quic.
 	return dialConn, acceptConn
 }
 
-// TestPeerExchange_StreamLeavesTheLimit: once the exchange has passed, each end
-// can open every stream the other end's limit allows it. The proof stream is
-// the dialer's, so it holds a place until the acceptor is done with it in both
-// directions.
+// TestPeerExchange_StreamLeavesTheLimit: once the exchange has passed, the
+// dialer's connection can open every stream the acceptor's limit allows it. The
+// proof stream is the dialer's, so it counts against that limit alone, until
+// the acceptor is done with it in both directions. Against a dialer written by
+// hand that ends the stream in both directions, only the acceptor can keep the
+// place taken; the other case is the exchange of two real ends.
+//
+// What the dialer leaves unread takes no place in any limit. That it reads the
+// stream to its end as well is shown by
+// TestPeerExchange_BytesAfterTheLastFrameRefused and
+// TestPeerExchange_StreamNeverEndedTimesOut.
 func TestPeerExchange_StreamLeavesTheLimit(t *testing.T) {
 	const limit = 2
-	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
-		dialConn, acceptConn := connWithStreamLimit(t, limit)
-		dErr, aErr := runOn(t, dialConn, acceptConn, v.real(true), v.real(false))
-		if dErr != nil || aErr != nil {
-			t.Fatalf("dialer %v, acceptor %v", dErr, aErr)
-		}
-		conn := acceptConn
-		if dialer {
-			conn = dialConn
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for i := range limit {
-			if _, err := conn.OpenStreamSync(ctx); err != nil {
-				t.Fatalf("open stream %d of %d after the exchange: %v", i+1, limit, err)
+	for _, v := range exchangeVersions() {
+		ended := scripted(true, func(s *quic.Stream) error {
+			if err := v.frames(s, true); err != nil {
+				return err
 			}
+			if err := s.Close(); err != nil {
+				return err
+			}
+			if rest, err := io.ReadAll(s); err != nil || len(rest) != 0 {
+				return fmt.Errorf("read the end of the stream: %d bytes, %w", len(rest), err)
+			}
+			return nil
+		})
+		for _, tc := range []struct {
+			name string
+			dial exchangeSide
+		}{
+			{"acceptor", ended},
+			{"both ends", v.real(true)},
+		} {
+			t.Run(v.name+"/"+tc.name, func(t *testing.T) {
+				dialConn, acceptConn := connWithStreamLimit(t, limit)
+				dErr, aErr := runOn(t, dialConn, acceptConn, tc.dial, v.real(false))
+				if dErr != nil || aErr != nil {
+					t.Fatalf("dialer %v, acceptor %v", dErr, aErr)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				for i := range limit {
+					if _, err := dialConn.OpenStreamSync(ctx); err != nil {
+						t.Fatalf("open stream %d of %d after the exchange: %v", i+1, limit, err)
+					}
+				}
+			})
 		}
-	})
+	}
 }
 
 // TestPeerExchange_BytesAfterTheLastFrameRefused: each end closes its side of
