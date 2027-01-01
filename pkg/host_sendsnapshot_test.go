@@ -502,15 +502,18 @@ func TestSnapshotStream_ChunkSizeWithAndWithoutARate(t *testing.T) {
 
 // TestSnapshotStream_HalfOfAFrameIsData streams a snapshot whose membership,
 // repeated in every chunk, is larger than what the least rate passes in a
-// second. With any rate at least half of each frame is data.
+// second, and one whose membership passes 2 MiB. With any rate at least half of each frame is data.
 func TestSnapshotStream_HalfOfAFrameIsData(t *testing.T) {
 	msg := randomSnapshotMsg(t, 5<<20+123)
-	msg.Snapshot.Membership = longMembership(400)
-	for _, rate := range []int64{64 << 10, 200_000, 1_000_000, 100 << 20} {
-		chunks := streamedChunks(t, rate, msg)
-		for _, c := range chunks[:len(chunks)-1] {
-			if frame := c.Size() + transport.FrameHeaderSize; 2*len(c.Data) < frame {
-				t.Fatalf("at %d B/s chunk %d carries %d bytes of data in a frame of %d", rate, c.ChunkID, len(c.Data), frame)
+	for _, members := range []int{400, 10_000} {
+		msg.Snapshot.Membership = longMembership(members)
+		for _, rate := range []int64{64 << 10, 200_000, 1_000_000, 100 << 20} {
+			chunks := streamedChunks(t, rate, msg)
+			for _, c := range chunks[:len(chunks)-1] {
+				if frame := c.Size() + transport.FrameHeaderSize; 2*len(c.Data) < frame {
+					t.Fatalf("at %d B/s with %d members chunk %d carries %d bytes of data in a frame of %d",
+						rate, members, c.ChunkID, len(c.Data), frame)
+				}
 			}
 		}
 	}

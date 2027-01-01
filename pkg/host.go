@@ -1248,8 +1248,8 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	// Stream snapshot chunks directly to the transport. The producer reads
 	// one chunk at a time from the open file, and SendSnapshotStreaming
 	// writes it to the wire immediately, so at most one chunk
-	// (at most 2MB) is held in memory at any point rather than the entire
-	// snapshot file.
+	// (2 MiB, more only where a send rate meets a membership of more than that)
+	// is held in memory at any point rather than the entire snapshot file.
 	//
 	// For a plaintext artifact source IS src, so the check src.Verify makes
 	// runs over the bytes being streamed. For a decrypted one it was already
