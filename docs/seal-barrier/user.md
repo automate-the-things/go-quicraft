@@ -67,6 +67,8 @@ epoch on, `MAC` from the next time the barrier writes its sealed root key, which
 with a `StatePersister` is the next unseal. Older epochs keep their derivation and
 stay readable. A barrier with both unset keeps using what the sealed root key
 names. Another name is refused by `NewBarrier` with `*UnsupportedParameterError`.
+Neither has an effect while the sealed root key keeps the form `HKDFV2`; see the
+table below.
 
 The sealed root key also names the algorithms of every epoch and of the MAC over
 it, in `SealedRootKey.Parameters`. The barrier writes that record itself, and a
@@ -90,6 +92,21 @@ purges too. The unseal succeeds with a wrong `Algorithm`, and only reading data
 shows the mistake. The sealed root key does not record the wrong value, so set
 the right one and load it again. What the barrier encrypted in between opens only
 under the wrong one.
+
+`HKDFV2` has no place for the name of a key derivation or a MAC. While a sealed
+root key keeps that form, a set `KDF` or `MAC` is not used: epochs are derived with
+`HKDF-SHA-256`, and the MAC is `HMAC-SHA-256`. Both settings apply once the form is
+`HKDFV3`, `MAC` from the write that changes the form and `KDF` from the next epoch.
+To get there:
+
+- without a `StatePersister`: set one and unseal;
+- without a recorded algorithm: unseal with `Algorithm` set, and read existing data
+  to make sure that it is the right one. Then set `Algorithm` in the copy
+  `SealedRootKeyData` returns, stamp the copy with `StampSealedStateMAC`, store it,
+  seal the barrier, load the copy with `SetSealedRootKey` and unseal with a
+  `StatePersister`;
+- with a hardware strategy that encrypts for the barrier, or the strategy `none`:
+  there is no way. A sealed root key in `HKDFV2` stays in it.
 
 A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
 keep a verified backup if you may have to go back.

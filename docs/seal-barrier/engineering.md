@@ -561,6 +561,12 @@ default settings, which keep the recorded names; to return to the defaults, set
 them by name. Without a `StatePersister` a loaded barrier writes nothing, so both
 fields have no effect on it.
 
+Nor do they have one while a blob keeps the form `HKDFV2`, which has no place for
+the names. `writeFormLocked` decides both with the form: it takes the names only
+when it writes `HKDFV3`, and a rotation derives the new epoch's key with the
+algorithms it returns. A key is thus never derived with a name its blob does not
+record. The marker of the strategy `none` leaves the barrier with the default names.
+
 `state_mac.kdf`, the derivation of the MAC's key, takes the configured `KDF` in
 the write that creates the next epoch. A failed write changes no name.
 `StampSealedStateMAC` fills in and accepts the names the barrier holds, not the
@@ -759,8 +765,8 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
-| `KDF` | `string` | unset: `HKDF-SHA-256` for a new barrier, the recorded name for a loaded one | the derivation of epoch keys, from the next epoch on. See [§2](#the-configured-kdf-and-mac) |
-| `MAC` | `string` | unset: `HMAC-SHA-256` for a new barrier, the recorded name for a loaded one | the MAC over the sealed root key, from its next write on. See [§2](#the-configured-kdf-and-mac) |
+| `KDF` | `string` | unset: `HKDF-SHA-256` for a new barrier, the recorded name for a loaded one | the derivation of epoch keys, from the next epoch on; no effect while the sealed root key is `HKDFV2`. See [§2](#the-configured-kdf-and-mac) |
+| `MAC` | `string` | unset: `HMAC-SHA-256` for a new barrier, the recorded name for a loaded one | the MAC over the sealed root key, from its next write on; no effect while the sealed root key is `HKDFV2`. See [§2](#the-configured-kdf-and-mac) |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
