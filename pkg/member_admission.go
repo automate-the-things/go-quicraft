@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -79,6 +80,10 @@ const (
 // errForwardedEntryType refuses a forwarded entry of a type no member may
 // forward, which Raft refuses too.
 var errForwardedEntryType = errors.New("the entry's type is not one a member may forward")
+
+// errEntryCheckNoReturn refuses an entry whose check neither returned nor
+// panicked with a value.
+var errEntryCheckNoReturn = errors.New("the entry check panicked with nil or called runtime.Goexit")
 
 // forwardedEntryKind returns the kind of a forwarded entry, and false for an
 // entry of a type Raft does not take from a proposer: one that carries the
@@ -158,17 +163,27 @@ func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto
 }
 
 // askEntry asks the Entry check about e, for the sender asked names. A check
-// that panics refuses.
+// that does not return normally refuses, whatever it panicked with: recover
+// returns nil for panic(nil) in a program that runs with GODEBUG=panicnil=1.
 func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err error) {
 	kind, ok := forwardedEntryKind(e)
 	if !ok {
 		return errForwardedEntryType
 	}
 	asked.Kind, asked.Command = kind, e.Cmd
+	normalReturn := false
 	defer func() {
-		if r := recover(); r != nil {
+		r, abnormal := supervise.ClassifyExit(recover(), normalReturn)
+		switch {
+		case !abnormal:
+		case r == any(supervise.ErrGoexit):
+			// recover returned nil, which does not tell the two apart.
+			err = errEntryCheckNoReturn
+		default:
 			err = fmt.Errorf("the entry check panicked: %v", r)
 		}
 	}()
-	return h.admitEntry(asked)
+	err = h.admitEntry(asked)
+	normalReturn = true
+	return err
 }
