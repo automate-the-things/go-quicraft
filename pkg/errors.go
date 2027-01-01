@@ -668,6 +668,13 @@ var ErrNodeIdentityChanged = transport.ErrNodeIdentityChanged
 // naming the identity in force and the refused one.
 type NodeIdentityChangedError = transport.NodeIdentityChangedError
 
+// NoRevAvailContradictionError reports a peer certificate that RFC 9608 Section
+// 3 makes invalid: it has the noRevAvail extension and also the CA flag, a CRL
+// location or an OCSP location. Serial names the certificate and Conflict the
+// contradiction. The error of a dial that refused such a peer wraps it, so
+// errors.As matches it in the ConnectionInfo.Err of OnConnectionFailed.
+type NoRevAvailContradictionError = transport.NoRevAvailContradictionError
+
 // PeerVerifier is the host's peer-verification hook, set with
 // WithPeerVerifier. Prove returns the proof this node sends on one connection,
 // made over binding, the 32-byte TLS exporter value of its direction; the
