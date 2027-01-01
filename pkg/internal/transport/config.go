@@ -213,6 +213,10 @@ var (
 	// ErrInvalidMaxSnapshotReceiveRate is returned when MaxSnapshotReceiveRate <= 0.
 	ErrInvalidMaxSnapshotReceiveRate = errors.New("transport: max snapshot receive rate must be > 0")
 
+	// ErrInvalidMaxSnapshotSendRate is returned when MaxSnapshotSendRate is
+	// neither 0 (no limit) nor at least config.MinMaxSnapshotReceiveRate.
+	ErrInvalidMaxSnapshotSendRate = errors.New("transport: max snapshot send rate must be 0 or at least 64 KB/s")
+
 	// ErrInvalidDialTimeout is returned when DialTimeout is negative after
 	// defaulting: a transport whose every dial context is born expired.
 	ErrInvalidDialTimeout = errors.New("transport: dial timeout must be > 0")
@@ -295,6 +299,11 @@ type Config struct {
 	// MaxSnapshotReceiveRate is the maximum bytes per second for inbound
 	// snapshot data. Default: 256 MB/s.
 	MaxSnapshotReceiveRate int64
+
+	// MaxSnapshotSendRate is the bytes per second this host sends in
+	// snapshots, over all transfers that run at once (see
+	// snapshotSendBudget). Zero, the default, is no limit.
+	MaxSnapshotSendRate int64
 
 	// MaxConcurrentSnapshotRecv is the maximum number of concurrent
 	// inbound snapshot transfers. Default: 4.
@@ -646,6 +655,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxSnapshotReceiveRate <= 0 {
 		return ErrInvalidMaxSnapshotReceiveRate
+	}
+	if c.MaxSnapshotSendRate != 0 && c.MaxSnapshotSendRate < config.MinMaxSnapshotReceiveRate {
+		return ErrInvalidMaxSnapshotSendRate
 	}
 	if c.DialTimeout <= 0 {
 		return ErrInvalidDialTimeout
