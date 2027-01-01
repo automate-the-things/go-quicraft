@@ -1617,7 +1617,10 @@ peer sees the TLS alert `bad_certificate`.
 - **Presence counts.** The rule looks for the extension or the OCSP access
   method, not for a usable location, and it does not use the `x509.Certificate`
   fields that list only URIs. An authority information access extension that
-  cannot be read is refused too, because it can hide an OCSP location.
+  does not have the form of RFC 5280 §4.2.2.1 is refused too, because it can hide
+  an OCSP location. It must list at least one entry, and each entry must be one
+  object identifier and one `GeneralName`, with nothing after them. crypto/x509
+  accepts some certificates that break this rule.
 - **It comes before the revocation check.** A certificate it refuses is not
   looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes
   nothing: the configured revocation check runs as for any other leaf.
@@ -1625,6 +1628,7 @@ peer sees the TLS alert `bad_certificate`.
   peers refuse it.
 
 Tests: `TestNoRevAvailContradiction_RefusedInHandshake`,
+`TestNoRevAvailContradiction_AccessInformationEntries`,
 `TestNoRevAvailContradiction_ProductionListener`,
 `TestNoRevAvailContradiction_ProductionDial`.
 
