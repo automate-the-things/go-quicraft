@@ -387,11 +387,14 @@ func NewSoftwareStrategyFIPS(ctx context.Context, passphrase []byte, iterations 
 func NewSoftwareStrategyWithParams(ctx context.Context, passphrase []byte, time, memory uint32, threads uint8) (*SoftwareStrategy, error)
 func NewDeferredSoftwareStrategy() *SoftwareStrategy
 func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams) (*SoftwareStrategy, error)
+func NewDeferredSoftwareStrategyFromParameters(p PassphraseParameters) (*SoftwareStrategy, error)
 func NewNoneStrategy() *NoneStrategy
 
 func (s *SoftwareStrategy) KDFVersion() KDFVersion  // which algorithm
 func (s *SoftwareStrategy) KDFParams() KDFParams    // which work factor
 func (s *SoftwareStrategy) DeferredPassphrase() bool
+
+func (s *SealedRootKey) PassphraseParameters() (PassphraseParameters, error) // what this key was sealed with
 ```
 
 - The three bound constructors take a `context.Context` because they seal a
@@ -405,28 +408,46 @@ func (s *SoftwareStrategy) DeferredPassphrase() bool
   from `Credentials.Secret` at seal/unseal time, for flows where the strategy is
   built before an operator has supplied anything. It derives with the defaults.
 - `NewDeferredSoftwareStrategyWithParams` is that constructor with an explicit
-  work factor, and the only way to get both deferred binding and a tuned work
-  factor.
+  work factor.
+- `NewDeferredSoftwareStrategyFromParameters` takes the work factor from a sealed
+  root key's own record. It returns `*UnsupportedParameterError` for a name this
+  build does not have, `ErrInvalidSealedParameters` for fields that do not fit
+  the derivation, and `ErrKDFNotFIPSApproved` for Argon2id in FIPS mode.
 - Sealed format (`SealedRootKey.Ciphertext`):
   `[KDFSalt:32 ‖ Nonce:12 ‖ EncryptedRootKey ‖ Tag:16]`.
 
-**Preserving a work factor across a strategy replacement.** `KDFParams()` reads
-the factor off the strategy in hand; `NewDeferredSoftwareStrategyWithParams`
-carries it into the replacement. They are designed to compose in one line, with
-no branch on the algorithm:
+**The costs are recorded.** `SealedRootKey.Metadata` of this strategy is the KDF
+version byte and, behind it, a JSON record of the derivation
+([`engineering.md`](engineering.md#the-record-of-the-passphrase-derivation)).
+`UnsealRootKey` derives with the recorded values, so a strategy with any costs
+opens the blob, and a change of the defaults does not lock anyone out.
+
+**Keeping the costs across a passphrase change.** A new strategy seals with its
+own costs, not with those of the blob it opened. Carry them over, so that a
+hardened deployment does not fall back to the defaults:
+
+```go
+p, err := sealed.PassphraseParameters()
+// handle err
+replacement, err := seal.NewDeferredSoftwareStrategyFromParameters(p)
+```
+
+`PassphraseParameters` reads and does not authenticate: only an unseal shows that
+the record is genuine. It returns `ErrBarrierNotInit` for a nil blob,
+`ErrStrategyMismatch` for one of another strategy, `ErrKDFUnsupportedVersion`
+for a missing or unknown version byte, `*UnsupportedParameterError` for an
+unknown name, and `ErrInvalidSealedParameters` for a blob without a record or
+with a malformed one.
+
+**A blob of a build up to v1.0.0-rc.2 has the version byte alone** and can only be
+unsealed by a strategy with the costs it was sealed with. Read them off the
+strategy in hand, with no branch on the algorithm:
 
 ```go
 replacement, err := seal.NewDeferredSoftwareStrategyWithParams(old.KDFVersion(), old.KDFParams())
 ```
 
-This is not optional hardening. **A sealed blob records the KDF version byte and
-never the params**, so a blob sealed at a non-default factor can only be unsealed
-by a strategy carrying the same factor; the live strategy object is the only
-place that number exists. A replacement built at the defaults silently moves a
-hardened deployment toward the weaker setting, on the credential that wraps the
-root key. Taking `(version, params)` together, rather than mirroring the bound
-constructors' split signatures, stops a caller that is merely copying settings
-from picking the wrong algorithm and failing on the FIPS leg only.
+The next `SealRootKey` writes the record. An unseal does not.
 
 **`tpm2`, `pkcs11`, `awskms`, `gcpkms`, `azurekv` and `vault` are go-xkms's;
 `shamir` is go-qrdb's.** This repository defines the `StrategyID` type and
@@ -439,7 +460,7 @@ func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm // always 
 func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error) // exact name; ErrUnsupportedAlgorithm
 func HasAESNI() bool
 func FIPSEnabled() bool
-func DeriveKey(passphrase, salt []byte, version KDFVersion, params KDFParams) ([]byte, error)
+func DeriveKey(passphrase, salt []byte, version KDFVersion, params KDFParams) ([]byte, error) // ErrKDFWeakParams, ErrKDFExcessiveParams
 func DefaultKDFVersion() KDFVersion
 func DefaultKDFParams() KDFParams
 func DefaultFIPSKDFParams() KDFParams
@@ -521,7 +542,10 @@ holds. The sentinel and typed errors of the package are listed in
   over another field set, or no tag, is refused with
   `ErrSealedStateUnauthenticated`.
 - **`KDFVersion`**: `KDFArgon2id` (1) and `KDFPbkdf2SHA256` (2). Both identifiers
-  stay defined in every build because they appear in data already on disk.
+  stay defined in every build because they appear in data already on disk. The
+  byte alone is the earlier form of a passphrase-sealed root key's `Metadata`;
+  today the record of the costs follows it. A build up to v1.0.0-rc.2 does not
+  open a root key sealed with the record.
 - **Aliases**: `EpochBarrier`, `NewEpochBarrier` and `MustNewEpochBarrier` are
   supported, not legacy names.
 - A signature change to `SealingStrategy`, `SymmetricEncrypter` or

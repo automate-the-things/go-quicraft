@@ -293,13 +293,23 @@ configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
 configured, except the marker of the strategy `none`. With `Parameters` a zero
 `Algorithm` is refused, because it must be the AEAD the last entry names. The
 built-in software strategy neither sets nor reads `Version` and `KDFVersion`. It
-keeps its KDF version in `Metadata[0]` (below), so a blob unseals after a
+keeps its KDF version in `Metadata` (below), so a blob unseals after a
 FIPS-mode change when the recorded KDF is allowed in the new mode.
 
 The software strategy names itself in `SealedRootKey.Strategy` and refuses a
 blob whose field is empty or names another strategy with `ErrStrategyMismatch`.
-It records its KDF version in `SealedRootKey.Metadata[0]`.
-That byte is required: `UnsealRootKey` refuses metadata shorter than it, and a
+`SealedRootKey.Metadata` of this strategy has two forms, told apart by its
+length:
+
+| `Metadata` | Associated data of the wrap | Costs of the derivation | Written by |
+|---|---|---|---|
+| KDF version byte and a JSON record | strategy name and `Metadata` | the recorded ones | every `SealRootKey` |
+| KDF version byte alone | strategy name | the strategy's | builds up to v1.0.0-rc.2 |
+
+Both open. An unseal keeps the form, and the next `SealRootKey` writes the record
+([the record](../seal-barrier/engineering.md#the-record-of-the-passphrase-derivation)).
+A build up to v1.0.0-rc.2 does not open the form with the record.
+The version byte is required: `UnsealRootKey` refuses metadata shorter than it, and a
 version byte naming no known KDF, with `ErrKDFUnsupportedVersion` before any key
 derivation runs. There is no fallback to the strategy's configured KDF: restore
 the genuine blob.
@@ -582,8 +592,9 @@ the owning package's `testdata/golden/`.
 | sealed root key as JSON (`HKDFV3`, with `Parameters`) | `encoding/json` over `SealedRootKey` | `encoding/json`, then `(*Barrier).SetSealedRootKey` and `Unseal` | `pkg/seal/testdata/golden/sealed-root-key-json.bin` |
 | sealed state MAC (version 3) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
 
-The bytes v1.0.0-rc.2 wrote in the earlier form of the last two stay beside them
-as `sealed-root-key-json.v1.0.0-rc.2.bin` and `sealed-state-mac.v1.0.0-rc.2.bin`.
+The bytes v1.0.0-rc.2 wrote in the earlier form of the last three stay beside them
+as `sealed-root-key.v1.0.0-rc.2.bin`, `sealed-root-key-json.v1.0.0-rc.2.bin` and
+`sealed-state-mac.v1.0.0-rc.2.bin`.
 
 ### Regenerating a fixture
 

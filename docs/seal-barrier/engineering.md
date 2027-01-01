@@ -175,17 +175,20 @@ func NewSoftwareStrategyFIPS(ctx context.Context, passphrase []byte, iterations 
 func NewSoftwareStrategyWithParams(ctx context.Context, passphrase []byte, time, memory uint32, threads uint8) (*SoftwareStrategy, error)
 func NewDeferredSoftwareStrategy() *SoftwareStrategy
 func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams) (*SoftwareStrategy, error)
+func NewDeferredSoftwareStrategyFromParameters(p PassphraseParameters) (*SoftwareStrategy, error)
 
 func (s *SoftwareStrategy) KDFVersion() KDFVersion
 func (s *SoftwareStrategy) KDFParams() KDFParams
 func (s *SoftwareStrategy) DeferredPassphrase() bool
+
+func (s *SealedRootKey) PassphraseParameters() (PassphraseParameters, error)
 ```
 
-`KDFParams` and `NewDeferredSoftwareStrategyWithParams` exist as a pair, so a
-consumer can preserve a work factor across a strategy replacement rather than
-reset it. One reads the factor off the strategy in hand, the other carries it
-into the replacement. See `api.md` ("Strategies") for why a sealed blob cannot
-supply the factor instead.
+`PassphraseParameters` and `NewDeferredSoftwareStrategyFromParameters` exist as a
+pair, so a consumer can keep the costs of a sealed root key across a passphrase
+change rather than reset them. `KDFParams` and
+`NewDeferredSoftwareStrategyWithParams` do the same from the strategy in hand,
+which is the only source for a blob of the earlier form.
 
 ### Algorithms, KDF, FIPS
 
@@ -616,8 +619,8 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
 | `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of the current epoch; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
-| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version has none, or does not fit the blob's epochs; also from the two stamp functions |
-| `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
+| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version has none, or does not fit the blob's epochs; also from the two stamp functions. For the passphrase strategy: the record in `Metadata` is malformed, or `PassphraseParameters` finds none |
+| `*UnsupportedParameterError` | a record names an AEAD, KDF, MAC or hash the build does not have; `Kind` is `aead`, `kdf`, `mac` or `hash`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
 | `ErrPlaintextTooLarge` | frame exceeds the algorithm's maximum message size |
@@ -633,7 +636,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrContextAADUnsupported` | `RequireContextAAD` set and the barrier cannot bind |
 | `ErrAADProbeRoundTrip` / `ErrAADProbeNotBound` | logged, never returned: the behavioural AAD probe failed. The barrier reports `ContextBindingUnsupported`; the caller sees `ErrContextAADUnsupported` when `RequireContextAAD` is set, otherwise `ErrHardwareMode` on the first non-empty context |
 | `ErrUnsupportedAlgorithm` / `ErrAlgorithmNotFIPSApproved` / `ErrFIPSUnavailable` | `BarrierConfig.Validate` failures |
-| `ErrKDFNotFIPSApproved` / `ErrKDFUnsupportedVersion` / `ErrKDFWeakParams` / `ErrKDFInvalidSalt` / `ErrKDFInvalidPassphrase` | KDF selection and work-factor failures |
+| `ErrKDFNotFIPSApproved` / `ErrKDFUnsupportedVersion` / `ErrKDFWeakParams` / `ErrKDFExcessiveParams` / `ErrKDFInvalidSalt` / `ErrKDFInvalidPassphrase` | KDF selection and work-factor failures |
 | `ErrNoRootKeyAvailable` | no-encryption mode has no root key: `RootKey`, `RootKeyProtected`, `StampSealedStateMAC`, `NoneStrategy.UnsealRootKeyProtected`; also `StampSealedStateMACWithRootKey` without a usable root key |
 | `ErrInvalidKeySize` | key size does not match the algorithm |
 | `ErrInvocationBudgetUnknown` | logged, never returned: the cause recorded when a restart cannot re-establish a provable budget |
@@ -749,15 +752,54 @@ The Argon2id defaults are above the enforced floor because the sealed root key i
 a high-value offline target; the cost is one derivation per `Initialize` or
 `Unseal`.
 
-`DeriveKey` enforces a work-factor floor and returns `ErrKDFWeakParams` below
-it: Argon2id `time >= 2`, `memory >= 32 MiB`, `threads >= 1`; PBKDF2-SHA256
-`iterations >= 100000`; and for any KDF `KeyLen >= 16`. A salt shorter than 16
-bytes is refused with `ErrKDFInvalidSalt`.
+`DeriveKey` keeps the costs between a floor and a ceiling, and refuses others
+before it derives anything:
 
-The KDF version is stored in `SealedRootKey.Metadata[0]`, enabling cross-version
-unseal: when the stored version matches the strategy's, the strategy's params
-are used; when they differ, defaults for the *stored* version are. A sealed
-root key whose metadata is shorter than the version byte, or whose version byte
+| | Floor (`ErrKDFWeakParams`) | Ceiling (`ErrKDFExcessiveParams`) |
+|---|---|---|
+| Argon2id | `time >= 2`, `memory >= 32 MiB`, `threads >= 1` | `time <= 100`, `memory <= 4 GiB` |
+| PBKDF2-SHA256 | `iterations >= 100000` | `iterations <= 100000000` |
+| both | `KeyLen >= 16` | |
+
+A salt shorter than 16 bytes is refused with `ErrKDFInvalidSalt`. The bounds
+apply when sealing and when unsealing. The ceiling is there because unsealing
+reads the costs from the blob before anything in it is authenticated: it bounds
+the memory and the time an edited blob can ask for. Costs near the ceiling are
+still allowed, so a host needs the memory the record names to unseal.
+
+#### The record of the passphrase derivation
+
+`SealedRootKey.Metadata` of the strategy `passphrase` is the KDF version byte
+followed by one JSON object:
+
+```text
+0x01 {"aead":"AES-256-GCM","algorithm":"Argon2id","time":4,"memory_kib":131072,"threads":4,"key_length":32}
+0x02 {"aead":"AES-256-GCM","algorithm":"PBKDF2","iterations":600000,"hash":"SHA-256","key_length":32}
+```
+
+- `aead` is the AEAD that wraps the root key. Its key size is `key_length`:
+  `AES-128-GCM`, `AES-192-GCM` or `AES-256-GCM`.
+- The salt is not in the record. It is the first 32 bytes of `Ciphertext`.
+- The record has one encoding. Unknown, missing and repeated fields, a field of
+  the other derivation, another order, white space, a number that does not fit
+  its type and a version byte of the other derivation are refused with
+  `ErrInvalidSealedParameters`; a name this build does not have with
+  `*UnsupportedParameterError`. Both come before the derivation.
+- The associated data of the wrap is the strategy's name followed by the whole
+  `Metadata`, and the state MAC covers `Metadata` too. A record that was changed
+  to other valid costs does not unseal (`ErrDecryptionFailed`).
+- Unsealing derives with the recorded values, whatever the strategy's own are.
+  In FIPS mode a record that names Argon2id is refused with
+  `ErrKDFNotFIPSApproved`.
+
+**The earlier form is the version byte alone**, written by builds up to
+v1.0.0-rc.2. Its associated data is the strategy's name. It names no costs: when
+the version is the strategy's, the strategy's costs are used; when they differ,
+the defaults of the *stored* version are. Cutting the record off a blob does not
+turn it into the earlier form, because the associated data is another one. An
+unseal leaves the form as it is; the next `SealRootKey` writes the record.
+
+A sealed root key whose metadata is shorter than the version byte, or whose version byte
 names no known KDF, is refused with `ErrKDFUnsupportedVersion` (wrapped in
 `UnsealError`) before any key derivation runs; there is no fallback to the
 strategy's own KDF. A sealed root key whose `Strategy` field is empty is
@@ -860,7 +902,7 @@ type SealedRootKey struct {
     Epoch       uint64
     Salt        []byte              // 32 bytes, not secret
     Ciphertext  []byte              // the wrapped root key
-    Metadata    []byte              // strategy-specific; for StrategyPassphrase [0] is the KDF version
+    Metadata    []byte              // strategy-specific; for StrategyPassphrase the KDF version byte and the record of the costs
     KnownEpochs []uint64            // ascending, for DEK re-derivation
     KDFVersion  int                 // informational, NOT MACed; unseal reads Metadata[0]
     HKDFVersion HKDFVersion         // HKDFV3, or HKDFV2 without Parameters
