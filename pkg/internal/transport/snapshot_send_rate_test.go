@@ -124,7 +124,7 @@ func (p *pacedTransfer) end(clock *drivenClock, err error) {
 // (shardID, 2).
 func sendPaced(tr *QUICTransport, clock *drivenClock, shardID, n uint64, rate int64) *pacedTransfer {
 	p := &pacedTransfer{}
-	data := make([]byte, SnapshotSendChunkSize(rate))
+	data := make([]byte, snapshotSendChunkSize(rate))
 	go func() {
 		p.end(clock, tr.SendSnapshotStreaming(
 			SnapshotHeader{ShardID: shardID, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: n},
@@ -208,7 +208,7 @@ func TestSnapshotSend_RateHoldsOverTwoTransfers(t *testing.T) {
 	settle(t, clock, a)
 	b := sendPaced(tr, clock, 2, long, leastRate)
 
-	chunk := float64(SnapshotSendChunkSize(leastRate))
+	chunk := float64(snapshotSendChunkSize(leastRate))
 	for settle(t, clock, a, b) > 0 {
 		sentA, sentB := a.written.Load(), b.written.Load()
 		elapsed := clock.Now().Sub(start)
@@ -353,7 +353,7 @@ func TestSnapshotSend_ZeroIsNoLimit(t *testing.T) {
 		}
 	}
 	awaitSnapshots(t, received, int64(transfers))
-	if got := SnapshotSendChunkSize(0); got != config.MaxSnapshotSendChunkSize {
+	if got := tr.SnapshotSendChunkSize(); got != config.MaxSnapshotSendChunkSize {
 		t.Fatalf("chunk size with no rate = %d, want %d", got, config.MaxSnapshotSendChunkSize)
 	}
 }
@@ -525,8 +525,8 @@ func TestSnapshotSendChunkSize(t *testing.T) {
 		{1 << 62, 2 << 20},
 	} {
 		t.Run(fmt.Sprint(tt.rate), func(t *testing.T) {
-			if got := SnapshotSendChunkSize(tt.rate); got != tt.want {
-				t.Fatalf("SnapshotSendChunkSize(%d) = %d, want %d", tt.rate, got, tt.want)
+			if got := snapshotSendChunkSize(tt.rate); got != tt.want {
+				t.Fatalf("snapshotSendChunkSize(%d) = %d, want %d", tt.rate, got, tt.want)
 			}
 		})
 	}

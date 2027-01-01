@@ -121,12 +121,20 @@ var _ transport.Metrics = (*recordingTransportMetrics)(nil)
 // no network, no peer, no timing dependency.
 func newTestTransport(t *testing.T, metrics transport.Metrics) *transport.QUICTransport {
 	t.Helper()
+	return newTestTransportAtRate(t, metrics, 0)
+}
+
+// newTestTransportAtRate is newTestTransport with a snapshot send rate.
+func newTestTransportAtRate(t *testing.T, metrics transport.Metrics, sendRate int64) *transport.QUICTransport {
+	t.Helper()
 	cfg := transport.Config{
 		ListenAddress:    "127.0.0.1:0",
 		AdvertiseAddress: "127.0.0.1:0",
 		DeploymentID:     1,
 		MTLSConfig:       testMTLSConfig(t),
 		Metrics:          metrics,
+
+		MaxSnapshotSendRate: sendRate,
 	}
 	tr, err := transport.NewQUICTransport(cfg, nil, registry.NewRegistry())
 	if err != nil {
@@ -374,6 +382,78 @@ func TestTransportSender_BarrierFor(t *testing.T) {
 // ---------------------------------------------------------------------------
 // doSendSnapshot
 // ---------------------------------------------------------------------------
+
+// TestSnapshotStream_ChunkSizeWithAndWithoutARate streams one snapshot on hosts
+// with different send rates: a chunk is 2 MiB with no rate and what the rate
+// passes in a second with one, and the header declares the chunks that follow.
+func TestSnapshotStream_ChunkSizeWithAndWithoutARate(t *testing.T) {
+	data := make([]byte, 5<<20+123)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatalf("read random bytes: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "snapshot.dat")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	msg := testInstallSnapshotMsg(t, path, 0, 1)
+	noData := msg
+	noData.Snapshot.Filepath, noData.Snapshot.FileSize = "", 0
+
+	for _, tt := range []struct {
+		name string
+		rate int64
+		want int
+	}{
+		{"no rate", 0, 2 << 20},
+		{"least rate", 64 << 10, 64 << 10},
+		{"between", 1_000_000, 1_000_000},
+		{"fast", 100 << 20, 2 << 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			size := newTestTransportAtRate(t, nil, tt.rate).SnapshotSendChunkSize()
+			if size != tt.want {
+				t.Fatalf("chunk size = %d, want %d", size, tt.want)
+			}
+			src, err := openVerifiedSnapshotFile(osSnapshotFS{}, path)
+			if err != nil {
+				t.Fatalf("open snapshot: %v", err)
+			}
+			defer func() { _ = src.Close() }()
+
+			var got []byte
+			var chunks uint64
+			header, produce := outboundSnapshot(src, msg, uint64(size), func() error { return nil })
+			if err := produce(func(c proto.SnapshotChunk) error {
+				if c.ChunkID != chunks || c.ChunkCount != header.ChunkCount {
+					t.Fatalf("chunk %d of %d sent as chunk %d of %d", c.ChunkID, c.ChunkCount, chunks, header.ChunkCount)
+				}
+				chunks++
+				if want := min(tt.want, len(data)-len(got)); len(c.Data) != want {
+					t.Fatalf("chunk %d carries %d bytes, want %d", c.ChunkID, len(c.Data), want)
+				}
+				got = append(got, c.Data...)
+				return nil
+			}); err != nil {
+				t.Fatalf("stream: %v", err)
+			}
+			if chunks != header.ChunkCount {
+				t.Fatalf("%d chunks sent, the header declares %d", chunks, header.ChunkCount)
+			}
+			if !bytes.Equal(got, data) {
+				t.Fatal("the chunks do not carry the snapshot")
+			}
+
+			header, produce = outboundSnapshot(nil, noData, uint64(size), nil)
+			sent := 0
+			if err := produce(func(proto.SnapshotChunk) error { sent++; return nil }); err != nil {
+				t.Fatalf("stream with no data file: %v", err)
+			}
+			if header.ChunkCount != 1 || sent != 1 {
+				t.Fatalf("a snapshot with no data file: %d chunks declared, %d sent, want 1", header.ChunkCount, sent)
+			}
+		})
+	}
+}
 
 // TestDoSendSnapshot_PlaintextSendFailureRejects verifies that when the
 // transport cannot deliver the snapshot the leader is told the transfer was
