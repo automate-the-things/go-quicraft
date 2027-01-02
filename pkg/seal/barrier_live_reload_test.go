@@ -127,3 +127,56 @@ func TestRotateAtTheMaximumEpochRefusesBeforeOpeningTheRootKey(t *testing.T) {
 		t.Fatalf("refused Rotate persisted state %d time(s)", *persists-before)
 	}
 }
+
+// TestLiveReloadFormReachesTheWriteOfAFailedUnseal checks that a barrier whose
+// strategy encrypts for it, and which adopted the earlier form of the generation
+// it holds, writes that form when an unseal fails.
+func TestLiveReloadFormReachesTheWriteOfAFailedUnseal(t *testing.T) {
+	ctx := context.Background()
+	s := &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}}
+	src := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := src.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	backup := src.SealedRootKeyData()
+	backup.LoadGeneration = 2
+	restamp(t, s, 1, backup)
+	held := src.SealedRootKeyData()
+	held.LoadGeneration = 3
+	restamp(t, s, 1, held)
+
+	p := &recordingPersister{}
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = p.persist
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(held); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	if err := b.SetSealedRootKey(backup); err != nil {
+		t.Fatalf("SetSealedRootKey below the claim: %v", err)
+	}
+	carried, calls := p.snapshot()
+	if calls != 1 || carried.LoadGeneration != 3 {
+		t.Fatalf("%d writes, the last %+v, want one with load generation 3", calls, carried)
+	}
+	checkRecord(t, "the carried claim", carried, held.Parameters)
+
+	if err := b.SetSealedRootKey(earlierForm(t, s, 1, held)); err != nil {
+		t.Fatalf("SetSealedRootKey of the earlier form: %v", err)
+	}
+	checkEarlierForm(t, "after the reload", b.SealedRootKeyData(), held.Algorithm)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := b.Unseal(ctx, refusingStrategy{s}, Credentials{}); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("Unseal with a refusing strategy = %v, want ErrDecryptionFailed", err)
+	}
+	last, calls := p.snapshot()
+	if calls != 2 || last.FailedAttempts != 1 || last.LoadGeneration != 3 {
+		t.Fatalf("%d writes, the last %+v, want a second one with load generation 3 and 1 failed attempt", calls, last)
+	}
+	checkEarlierForm(t, "the write of the failed unseal", last, held.Algorithm)
+}
