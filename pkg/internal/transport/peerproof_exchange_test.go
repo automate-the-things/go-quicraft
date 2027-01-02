@@ -21,7 +21,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -844,6 +846,136 @@ func TestPeerProof_ConnectionLostNotReported_Transport(t *testing.T) {
 			})
 		})
 	}
+}
+
+// closingReader passes reads on to r and runs closes before the first read that
+// starts once it has handed out after bytes.
+type closingReader struct {
+	r      io.Reader
+	after  int
+	closes func()
+}
+
+func (r *closingReader) Read(p []byte) (int, error) {
+	if r.after <= 0 && r.closes != nil {
+		r.closes()
+		r.closes = nil
+	}
+	n, err := r.r.Read(p)
+	r.after -= n
+	return n, err
+}
+
+// TestPeerProofFrame_StreamAndConnectionEndBeforeTheRead: the peer's stream has
+// ended, or was reset, and the connection has closed as well before this end
+// reads the rest of a frame, so the read reports the connection and not the end
+// of the stream. An end that is known to be inside the frame is a malformed
+// frame all the same. Where it may be at the end of a whole frame, because the
+// header was not read or the frame is complete, the connection was lost, as it
+// was when no frame was begun or the stream was reset.
+func TestPeerProofFrame_StreamAndConnectionEndBeforeTheRead(t *testing.T) {
+	eachFrameVersion(t, func(t *testing.T, dialer bool, version byte, limit uint32) {
+		const longer = 2 * peerFrameScratch
+		whole := peerProofFrameBytes(FlagPeerProof, longer, append([]byte{version}, make([]byte, longer-1)...))
+		for _, tc := range []struct {
+			name  string
+			sent  []byte
+			read  int // the bytes of the frame read before the connection closes
+			reset bool
+			lost  bool
+		}{
+			{name: "part of the header", sent: whole[:2]},
+			{name: "header short of a byte", sent: whole[:FrameHeaderSize-1]},
+			{name: "first piece of the payload", sent: whole[:FrameHeaderSize+2], read: FrameHeaderSize},
+			{name: "later piece of the payload", sent: whole[:len(whole)-1], read: FrameHeaderSize + peerFrameScratch},
+			{name: "no frame begun", lost: true},
+			{name: "header not read", sent: whole[:FrameHeaderSize+2], lost: true},
+			{name: "whole frame not read", sent: whole, lost: true},
+			{name: "rest of a whole frame", sent: whole, read: FrameHeaderSize, lost: true},
+			{name: "stream reset", sent: whole[:2], reset: true, lost: true},
+		} {
+			for _, second := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/second frame=%v", tc.name, second), func(t *testing.T) {
+					dialConn, acceptConn := connWithStreamLimit(t, 1)
+					conn, peer := acceptConn, dialConn
+					if dialer {
+						conn, peer = dialConn, acceptConn
+					}
+					ctx, cancel := context.WithTimeout(conn.Context(), peerProofTestDeadline)
+					defer cancel()
+					x := &peerExchange{ctx: ctx, conn: conn, inbound: !dialer, win: DefaultWireWindow()}
+
+					first := peerProofFrameBytes(FlagPeerProof, 2, []byte{version, 'p'})
+					send := func(s *quic.Stream) {
+						t.Helper()
+						sent := tc.sent
+						if second {
+							sent = slices.Concat(first, sent)
+						}
+						if _, err := s.Write(sent); err != nil {
+							t.Fatalf("write the frames: %v", err)
+						}
+						if tc.reset {
+							s.CancelWrite(0)
+						} else if err := s.Close(); err != nil {
+							t.Fatalf("end the stream: %v", err)
+						}
+					}
+					if !dialer {
+						s, err := peer.OpenStreamSync(ctx)
+						if err != nil {
+							t.Fatalf("open the proof stream: %v", err)
+						}
+						send(s)
+					}
+					release, err := x.open()
+					if err != nil {
+						t.Fatalf("open: %v", err)
+					}
+					defer release()
+					if dialer {
+						// The acceptor learns of the stream with the first byte on it.
+						if _, err := x.stream.Write([]byte{0}); err != nil {
+							t.Fatalf("write the first byte: %v", err)
+						}
+						s, err := peer.AcceptStream(ctx)
+						if err != nil {
+							t.Fatalf("accept the proof stream: %v", err)
+						}
+						send(s)
+					}
+
+					if second && !tc.reset {
+						if _, err := readPeerFrame(x.stream, x.win, version, limit); err != nil {
+							t.Fatalf("read the first frame: %v", err)
+						}
+					}
+					r := &closingReader{r: x.stream, after: tc.read, closes: func() {
+						ended := make(chan struct{})
+						any(x.stream).(interface{ SetReceiveFinalSizeCallback(func(int64)) }).
+							SetReceiveFinalSizeCallback(func(int64) { close(ended) })
+						select {
+						case <-ended:
+						case <-ctx.Done():
+							t.Error("the end of the stream never arrived")
+						}
+						_ = peer.CloseWithError(0, "going away")
+						<-conn.Context().Done()
+					}}
+					_, err = readPeerFrame(r, x.win, version, limit)
+					if err == nil {
+						t.Fatal("a frame was read from the closed connection")
+					}
+					err = x.fail(PeerVerificationNoProof, err)
+					if !tc.lost {
+						wantReason(t, sideName(dialer), err, PeerVerificationNoProof)
+					} else if !errors.Is(err, errPeerProofConnLost) {
+						t.Fatalf("err = %v, want errPeerProofConnLost", err)
+					}
+				})
+			}
+		}
+	})
 }
 
 // pastDeadlineCtx reports a deadline already passed once passed is set,
