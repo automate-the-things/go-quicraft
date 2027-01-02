@@ -80,47 +80,86 @@ func TestQuiescedFollowerWaitsThreeLivenessIntervals(t *testing.T) {
 	}
 }
 
-// TestTickQuiescedRateLimit_ReportsWhileFullThenOnce asserts the reports of a
+// quiescedReports ticks a quiesced follower of leader 2 for one election
+// timeout and returns the sizes it reported to the leader.
+func quiescedReports(t *testing.T, r *raft) []uint64 {
+	t.Helper()
+	var sizes []uint64
+	for range r.electionTimeout {
+		r.tickFunc(r)
+		for _, m := range r.drainMessages() {
+			if m.Type != proto.RateLimit || m.To != 2 {
+				t.Fatalf("quiesced follower sent type %d to %d, want only reports to leader 2", m.Type, m.To)
+			}
+			sizes = append(sizes, m.Hint)
+		}
+	}
+	if r.state != follower || !r.quiesce.active {
+		t.Fatalf("replica is %s, quiesced %v, want a quiesced follower", r.state, r.quiesce.active)
+	}
+	return sizes
+}
+
+// TestTickQuiescedRateLimit_ReportsWhileFullThenTwice asserts the reports of a
 // quiesced follower: one per election timeout while it is above its limit,
-// one more once it is below, then none.
-func TestTickQuiescedRateLimit_ReportsWhileFullThenOnce(t *testing.T) {
+// two more once it is below the release level, then none. The second of the
+// two is the last that can reach the leader before the last report of a full
+// log expires there.
+func TestTickQuiescedRateLimit_ReportsWhileFullThenTwice(t *testing.T) {
 	r := newTestRaftRateLimited(1, 1000)
 	r.becomeFollower(1, 2)
 	r.drainMessages()
 	r.quiesce.active = true
 
-	// interval ticks one election timeout and returns the sizes reported.
-	interval := func() []uint64 {
-		var sizes []uint64
-		for range r.electionTimeout {
-			r.tickFunc(r)
-			for _, m := range r.drainMessages() {
-				if m.Type != proto.RateLimit || m.To != 2 {
-					t.Fatalf("quiesced follower sent type %d to %d, want only reports to leader 2", m.Type, m.To)
-				}
-				sizes = append(sizes, m.Hint)
-			}
-		}
-		if r.state != follower || !r.quiesce.active {
-			t.Fatalf("replica is %s, quiesced %v, want a quiesced follower", r.state, r.quiesce.active)
-		}
-		return sizes
-	}
-
 	r.rl.Set(5000)
 	for i := 1; i <= 3; i++ {
-		if got := interval(); len(got) != 1 || got[0] != 5000 {
+		if got := quiescedReports(t, r); len(got) != 1 || got[0] != 5000 {
 			t.Fatalf("interval %d while full: reports %v, want one of 5000", i, got)
 		}
 	}
 	r.rl.Set(10)
-	if got := interval(); len(got) != 1 || got[0] != 10 {
-		t.Fatalf("first interval below the limit: reports %v, want one of 10", got)
-	}
-	for i := 2; i <= 4; i++ {
-		if got := interval(); len(got) != 0 {
-			t.Fatalf("interval %d below the limit: reports %v, want none", i, got)
+	for i := 1; i <= 2; i++ {
+		if got := quiescedReports(t, r); len(got) != 1 || got[0] != 10 {
+			t.Fatalf("interval %d below the release level: reports %v, want one of 10", i, got)
 		}
+	}
+	for i := 3; i <= 5; i++ {
+		if got := quiescedReports(t, r); len(got) != 0 {
+			t.Fatalf("interval %d below the release level: reports %v, want none", i, got)
+		}
+	}
+}
+
+// TestTickQuiescedRateLimit_RepeatsStartOver asserts that a quiesced follower
+// that is no longer below the release level during its last reports owes the
+// leader all of them again: each report it sends at or above the level starts
+// a new expiry on the leader.
+func TestTickQuiescedRateLimit_RepeatsStartOver(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		held uint64
+	}{
+		{"above the limit", 5000},
+		{"at the release level", 700},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRaftRateLimited(1, 1000)
+			r.becomeFollower(1, 2)
+			r.drainMessages()
+			r.quiesce.active = true
+
+			for i, held := range []uint64{5000, 10, tc.held, 10, 10} {
+				r.rl.Set(held)
+				if got := quiescedReports(t, r); len(got) != 1 || got[0] != held {
+					t.Fatalf("interval %d: reports %v, want one of %d", i+1, got, held)
+				}
+			}
+			for i := 6; i <= 8; i++ {
+				if got := quiescedReports(t, r); len(got) != 0 {
+					t.Fatalf("interval %d: reports %v, want none", i, got)
+				}
+			}
+		})
 	}
 }
 

@@ -85,6 +85,7 @@ fixtures=(
 	pkg/testdata/golden/host-identity.bin
 	pkg/seal/testdata/golden/barrier-frame.bin
 	pkg/seal/testdata/golden/sealed-root-key.bin
+	pkg/seal/testdata/golden/sealed-root-key-json.bin
 	pkg/seal/testdata/golden/sealed-state-mac.bin
 )
 
@@ -117,7 +118,8 @@ pkg/testdata/golden/export-artifact.bin pkg/host.go snapshotArtifactVersion
 pkg/testdata/golden/host-identity.bin pkg/host_identity.go hostIdentityMagic
 pkg/seal/testdata/golden/barrier-frame.bin pkg/seal/algorithm.go AlgAES256GCM
 pkg/seal/testdata/golden/sealed-root-key.bin pkg/seal/kdf.go KDFArgon2id
-pkg/seal/testdata/golden/sealed-root-key.bin pkg/seal/barrier.go HKDFV2
+pkg/seal/testdata/golden/sealed-root-key.bin pkg/seal/barrier.go sealedRootKeyVersion
+pkg/seal/testdata/golden/sealed-root-key-json.bin pkg/seal/barrier.go sealedRootKeyVersion
 pkg/seal/testdata/golden/sealed-state-mac.bin pkg/seal/barrier.go sealedStateMACVersion
 '
 

@@ -64,13 +64,13 @@ var hostedOnlyWorkflows = []string{"ci.yml", "release.yml", "release-gates.yml",
 // The image jobs and CI Gate read the runs-on JSON that preflight's runner
 // selection step writes, hostedRunner unless it picks the self-hosted pool.
 // The preflight step `Runner labels` checks what each can pick.
-// lightRunsOn is the start of a light job's expression (ci-template v1.90.0):
-// under CI_RUNNER_POOL=balanced a push to main, a merge_group run and a pull
-// request from this repository take the self-hosted pool CI_LIGHT_RUNNER
-// names, one of three literals. Unset, or on a fork's pull request, the job
-// keeps the expression that follows it.
+// lightRunsOn is the start of preflight's expression (ci-template v1.95.0):
+// under CI_RUNNER_POOL=balanced the first attempt of a pull request from this
+// repository takes the self-hosted pool CI_LIGHT_RUNNER names, one of three
+// literals. Unset, on a re-run, a push, a fork's pull request or in a
+// merge_group run, the job keeps the expression that follows it.
 const (
-	lightRunsOn     = `github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || `
+	lightRunsOn     = `github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || `
 	preflightRunsOn = `${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && 'ubuntu-latest' || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}`
 	dockerRunsOn    = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}`
 	gateRunsOn      = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}`
@@ -99,17 +99,16 @@ var ciRunnerSelection = map[string]string{
 	"cross-arch":         dockerRunsOn,
 	"contrib-dragonboat": dockerRunsOn,
 	"fips":               dockerRunsOn,
-	// The light jobs (ci-template v1.90.0).
-	"preflight":   "${{ " + lightRunsOn + "'ubuntu-latest' }}",
-	"queue-sweep": "${{ " + lightRunsOn + "'ubuntu-latest' }}",
-	"row":         "${{ " + lightRunsOn + strings.TrimPrefix(gateRunsOn, "${{ "),
-	"ci-gate":     "${{ " + lightRunsOn + strings.TrimPrefix(gateRunsOn, "${{ "),
-	// ci-template v1.78: ubuntu-latest on github.com (python3 on the runner),
-	// or the light runner; `batch` only off github.com.
-	"template-harness": "${{ " + lightRunsOn + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+	// Preflight alone may take the light runner (ci-template v1.95.0).
+	"preflight": "${{ " + lightRunsOn + "'ubuntu-latest' }}",
+	"row":       gateRunsOn,
+	"ci-gate":   gateRunsOn,
+	// ci-template v1.78: ubuntu-latest on github.com (python3 on the runner);
+	// `batch` only off github.com.
+	"template-harness": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 	// ci-template v1.80: gitleaks scans the pull request diff on the runner
 	// template-harness takes; `batch` only off github.com.
-	"gitleaks":   "${{ " + lightRunsOn + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+	"gitleaks":   "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 	"signatures": queueSelectionRunsOn,
 }
 
@@ -304,7 +303,10 @@ func TestRunnerProblems(t *testing.T) {
 		{"the light runner on a job the template gives none", ci("signatures", ciRunnerSelection["preflight"]), "ci.yml job signatures runs on an expression"},
 		{"the light runner before a job's selection", ci("lint", "${{ "+lightRunsOn+strings.TrimPrefix(dockerRunsOn, "${{ ")), "ci.yml job lint runs on an expression"},
 		{"the light runner without its fork check", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], " && github.event.pull_request.head.repo.full_name == github.repository", "", 1)), "ci.yml job preflight runs on an expression"},
-		{"the light runner with a fourth label", ci("gitleaks", strings.Replace(ciRunnerSelection["gitleaks"], `"bigdisk-docker"]`, `"bigdisk-docker","release"]`, 1)), "ci.yml job gitleaks runs on an expression"},
+		{"the light runner in a merge_group run", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], "github.event_name == 'pull_request' && ", "(github.event_name == 'merge_group' || github.event_name == 'pull_request') && ", 1)), "ci.yml job preflight runs on an expression"},
+		{"the light runner on a re-run", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], " && github.run_attempt == 1", "", 1)), "ci.yml job preflight runs on an expression"},
+		{"the light runner back on the CI gate", ci("ci-gate", "${{ "+lightRunsOn+strings.TrimPrefix(gateRunsOn, "${{ ")), "ci.yml job ci-gate runs on an expression"},
+		{"the light runner with a fourth label", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], `"bigdisk-docker"]`, `"bigdisk-docker","release"]`, 1)), "ci.yml job preflight runs on an expression"},
 		{"another job's selection", ci("lint", gateRunsOn), "ci.yml job lint runs on an expression"},
 		{"preflight's expression on another job", ci("ci-gate", preflightRunsOn), "ci.yml job ci-gate runs on an expression"},
 		{"a selection with another overflow label", ci("image", strings.Replace(dockerRunsOn, "'bigdisk'", "'release'", 1)), "ci.yml job image runs on an expression"},

@@ -81,8 +81,8 @@ func TestWorkflowsGrantLeastPrivilege(t *testing.T) {
 	}
 }
 
-// TestScansCheckoutsDropCredentials: no scans.yml job pushes, so no
-// checkout leaves the token in the clone's git config.
+// TestScansCheckoutsDropCredentials: no scans.yml job but bump pushes, so no
+// other checkout leaves the token in the clone's git config.
 func TestScansCheckoutsDropCredentials(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "scans.yml"))
 	if err != nil {

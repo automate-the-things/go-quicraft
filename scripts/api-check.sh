@@ -19,6 +19,33 @@ fail() {
 command -v go >/dev/null 2>&1 || fail "no go toolchain on PATH; refusing to report a pass"
 command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pass"
 
+# check_version fails unless $2, the value of $1, is a semantic version without
+# its leading v. The rules below read a version by its text, so a malformed one
+# must not reach them. The case also refuses a newline, which grep cannot see.
+check_version() {
+	n='(0|[1-9][0-9]*)'
+	pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+	id='[0-9A-Za-z-]+'
+	case $2 in
+	*[!0-9A-Za-z.+-]*) ;;
+	*) printf '%s\n' "$2" | LC_ALL=C grep -Eq "^$n\\.$n\\.$n(-$pre(\\.$pre)*)?(\\+$id(\\.$id)*)?\$" && return 0 ;;
+	esac
+	fail "$1 is not MAJOR.MINOR.PATCH with an optional pre-release or build part"
+}
+
+[ -f VERSION ] || fail "no VERSION file"
+version=$(cat VERSION) || fail "cannot read VERSION"
+version=${version#v}
+check_version "VERSION '$version'" "$version"
+# The substitution above drops NUL bytes and every newline at the end, so the
+# file itself is read for what is in it beside the version: one newline or
+# nothing.
+rest=$(LC_ALL=C tr -d '0-9A-Za-z.+-' <VERSION | od -An -v -tx1 | tr -d ' \n')
+case $rest in
+'' | 0a) ;;
+*) fail "VERSION is not one line: it holds a NUL byte or more than one newline" ;;
+esac
+
 base=${API_BASE:-}
 if [ -z "$base" ]; then
 	# v1.0.N-alpha tags are cut automatically from main, so one of them already
@@ -33,23 +60,16 @@ if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"
 	exit 0
 fi
-git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1 || fail "base $base is not a commit"
+check_version "base '$base'" "${base#v}"
+# Only a tag is a released API. show-ref takes the exact ref name, where
+# rev-parse would also find a branch.
+base_ref=refs/tags/$base
+git show-ref --verify --quiet "$base_ref" || fail "base $base is not a tag"
+git rev-parse -q --verify "$base_ref^{commit}" >/dev/null 2>&1 || fail "base $base is not the tag of a commit"
 
-[ -f VERSION ] || fail "no VERSION file"
-version=$(tr -d ' \t\r\n' <VERSION)
-version=${version#v}
-
-# major prints the MAJOR of a vMAJOR.MINOR.PATCH[-pre] string.
-major() {
-	m=${1#v}
-	m=${m%%.*}
-	case $m in
-	'' | *[!0-9]*) fail "cannot read a major version from '$1'" ;;
-	esac
-	echo "$m"
-}
-base_major=$(major "$base")
-new_major=$(major "$version")
+base_major=${base#v}
+base_major=${base_major%%.*}
+new_major=${version%%.*}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -62,7 +82,7 @@ else
 fi
 
 mkdir "$tmp/base"
-git archive --format=tar "$base" | tar -x -C "$tmp/base" || fail "cannot extract $base"
+git archive --format=tar "$base_ref" | tar -x -C "$tmp/base" || fail "cannot extract $base"
 
 # public_packages lists the module's public packages, one import path a line.
 # It returns non-zero when go list fails. The explicit return is needed: set -e
@@ -130,7 +150,7 @@ before_first_stable() {
 	*) return 1 ;;
 	esac
 	case $core in
-	*[!0-9.]* | *.*.*.*) return 1 ;;
+	*+*) return 1 ;;
 	0.*.* | 1.0.* | 1.1.0) return 0 ;;
 	esac
 	return 1

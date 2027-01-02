@@ -95,7 +95,11 @@ format. Every other text links here instead of restating it.
   `SnapshotChunk`, so it does not move `proto.WireVersion`. Its payload starts
   with a proof-version byte (`0x01`); a change to the frame or to one of its two
   TLS exporter labels is a new proof version, and a peer refuses a version it
-  does not know (`docs/quic-transport/engineering.md`, "Frame flags").
+  does not know (`docs/quic-transport/engineering.md`, "Frame flags"). The
+  second version of the exchange has its own version byte in the same frame
+  layout (`0x02`, `PeerAuthenticatorVersion`), for a request of up to 65,535
+  bytes and an authenticator of up to 262,144. The reader of each version
+  refuses the frames of the other.
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
   upgraded. No later build promises to read them, and none refuses them for
@@ -138,8 +142,8 @@ format. Every other text links here instead of restating it.
   reports an in-place change and passes, since those directories are wiped.
 
 The persisted version numbers today are 1 for every format except the exported
-artifact header, the sealed-state MAC and the sealed root key's `HKDFVersion`,
-which are 2. Every decoder refuses a number it does not read.
+artifact header, which is 2, and the sealed-state MAC and the sealed root key's
+`HKDFVersion`, which are 3. Every decoder refuses a number it does not read.
 
 - Up to and including v1.0.0-rc.1 a disk layout change was made in place: the
   number did not move and the old layout was not read. From v1.0.0-rc.2 a
@@ -310,9 +314,10 @@ under the rules of questions 2 to 5.
    notes name the break, the reason and what to use instead. An approved break
    must be an entry of the list of approved breaks, with the surface, the exact
    change, the release, the reason, what to use instead and the reference of
-   the approval. A gate accepts exactly that change, an entry that matches no
-   difference fails the build, the project owner approves each change to the
-   list, and regenerating a golden file accepts no break. The list is slice 7
+   the approval. A gate accepts exactly that change. Until its release an entry that
+   matches no difference fails the build; then it stays in the list as the
+   record, for the gates that compare with older releases. The project owner
+   approves each entry, and regenerating a golden file accepts no break. The list is slice 7
    of [plan 1720](../plans/1720.md). *Why:* the
    [Go modules reference](https://go.dev/ref/mod) requires packages with one
    import path to stay backward compatible, and a `/vN` suffix from v2.

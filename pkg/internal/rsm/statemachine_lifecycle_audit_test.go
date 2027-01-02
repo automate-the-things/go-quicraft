@@ -17,6 +17,7 @@ package rsm
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,12 +37,73 @@ func newAuditStateMachine(t *testing.T) *StateMachine {
 	return s
 }
 
+// closeWatchingKV is a testKV that counts the reads that start after its Close.
+type closeWatchingKV struct {
+	*testKV
+	closed    atomic.Bool
+	lateReads atomic.Int32
+}
+
+func (kv *closeWatchingKV) noteRead() {
+	if kv.closed.Load() {
+		kv.lateReads.Add(1)
+	}
+}
+
+func (kv *closeWatchingKV) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	kv.noteRead()
+	return kv.testKV.Lookup(ctx, query)
+}
+
+// BytesLookup implements sm.NALookup, which NALookupBufContext reads through.
+func (kv *closeWatchingKV) BytesLookup(key []byte) ([]byte, error) {
+	kv.noteRead()
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return []byte(kv.data[string(key)]), nil
+}
+
+func (kv *closeWatchingKV) Close(ctx context.Context) error {
+	kv.closed.Store(true)
+	return kv.testKV.Close(ctx)
+}
+
+// waitForReaderWakeups returns once the one reader registered in readWait has
+// been woken from its wait rounds times.
+//
+// rlockContext fetches readWait.wake at the start of each round, and wakeChan
+// makes a new channel only when the field is nil. This takes the current
+// channel out without closing it, so the reader is not woken by that; a new
+// channel then means that the reader started another round, which it does only
+// after its TryRLock failed and its select returned. When the caller also
+// makes sure that nothing calls signal and that the reader's context stays
+// alive, only the poll timer can have ended that select. Two rounds or more
+// also need the timer to be armed again after it fired.
+func waitForReaderWakeups(t *testing.T, q *readWaitQueue, rounds int) {
+	t.Helper()
+	// Far more than a poll needs, for a loaded host.
+	const bound = 30 * time.Second
+	hasWake := func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return q.wake != nil
+	}
+	waitFor(t, bound, "the reader to fetch its wake channel", hasWake)
+	for range rounds {
+		q.mu.Lock()
+		q.wake = nil
+		q.mu.Unlock()
+		waitFor(t, bound, "the poll to wake the reader parked in readWait", hasWake)
+	}
+}
+
 // TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState checks the
 // Close interaction of rlockContext: Close takes the guard's write side
 // directly and never signals readWait, so a context-aware reader parked
-// behind an Update must still be woken (by its poll) once Close releases the
-// guard, and must return ErrClosed rather than run against the closed state
-// machine. Both read entry points are covered.
+// behind it must be woken by its poll, and once Close has released the guard
+// it must return ErrClosed rather than run against the closed state machine.
+// Close gets the guard only after the poll has woken the reader twice.
+// Both read entry points are covered.
 func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -58,8 +120,26 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newAuditStateMachine(t)
-			s.lockApply()
+			kv := &closeWatchingKV{testKV: newTestKV()}
+			s, err := NewStateMachine(1, 1, sm.NewCreateFunc(func(_, _ uint64) sm.StateMachine { return kv }),
+				t.TempDir(), testPolicy(100, 100, 0), nil, false)
+			if err != nil {
+				t.Fatalf("NewStateMachine = %v", err)
+			}
+			// Close queues behind this read hold. TryRLock fails only once its
+			// writer is pending, and from then on no reader gets the guard
+			// before Close does.
+			s.readGuard.RLock()
+			closed := make(chan error, 1)
+			go func() { closed <- s.Close() }()
+			waitFor(t, 2*time.Second, "Close to wait for the guard", func() bool {
+				if s.readGuard.TryRLock() {
+					s.readGuard.RUnlock()
+					return false
+				}
+				return true
+			})
+
 			// A cancellable context that is never cancelled: the reader takes
 			// the registered (queued) path and waits for the guard alone.
 			ctx, cancel := context.WithCancel(context.Background())
@@ -69,13 +149,13 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 			waitFor(t, 2*time.Second, "the reader to register in readWait", func() bool {
 				return s.readWait.waiters.Load() > 0
 			})
-
-			closed := make(chan error, 1)
-			go func() { closed <- s.Close() }()
-			// Close queues as a writer behind the held Update; releasing the
-			// Update lets Close take the guard ahead of the woken reader.
-			time.Sleep(5 * time.Millisecond)
-			s.unlockApply()
+			// Registered does not mean parked: the reader may still stand
+			// before its first retry, which would succeed once Close is done.
+			// Hold Close back until the poll has woken the reader twice;
+			// nothing signals readWait here and ctx stays alive.
+			waitForReaderWakeups(t, &s.readWait, 2)
+			// Let Close go on. It does not signal readWait either.
+			s.readGuard.RUnlock()
 
 			select {
 			case err := <-closed:
@@ -87,11 +167,19 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 			}
 			select {
 			case err := <-errs:
-				if err != nil && !errors.Is(err, ErrClosed) {
-					t.Fatalf("read after Close = %v, want ErrClosed or a read that completed before it", err)
+				if !errors.Is(err, ErrClosed) {
+					t.Fatalf("a read parked behind Close = %v, want ErrClosed", err)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("a reader parked in readWait was never woken after Close released the guard")
+			}
+			// The state machine itself saw no read after its Close either.
+			if n := kv.lateReads.Load(); n != 0 {
+				t.Fatalf("%d reads ran on the closed state machine, want 0", n)
+			}
+			// A read that starts after Close is refused too.
+			if err := tc.read(s, ctx); !errors.Is(err, ErrClosed) {
+				t.Fatalf("a second read after Close = %v, want ErrClosed", err)
 			}
 			waitFor(t, 2*time.Second, "readWait to drain", func() bool {
 				return s.readWait.waiters.Load() == 0

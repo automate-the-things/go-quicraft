@@ -34,7 +34,7 @@ var releaseOnPushTerms = []string{
 // failed release. They are the only ones that run after a failed or skipped job.
 var releaseReportConditions = map[string]string{
 	"cut-off":       "${{ always() && contains(needs.*.result, 'cancelled') }}",
-	"failure-issue": "${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.result == 'success' || needs.plan.outputs.finished != '') }}",
+	"failure-issue": "${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.outputs.published == 'true' || needs.plan.outputs.finished != '') }}",
 }
 
 // releaseTriggerProblems checks when the workflow in raw starts and when its
@@ -153,7 +153,7 @@ func TestReleaseOnPushStartsOnlyOnAGreenMainPush(t *testing.T) {
 		"publish unless cancelled":     {publish, publish + "    if: ${{ !cancelled() }}\n", after},
 		"publish in capitals":          {publish, publish + "    if: ${{ needs.sign.result == 'success' || ALWAYS () }}\n", after},
 		"a new job that always runs":   {"  gates:\n", "  extra:\n    needs: plan\n    if: always()\n    runs-on: ubuntu-latest\n    steps: []\n\n  gates:\n", "job extra runs if"},
-		"another report condition":     {"needs.publish.result == 'success' || ", "", "job failure-issue runs if"},
+		"another report condition":     {"needs.publish.outputs.published == 'true' || ", "", "job failure-issue runs if"},
 		"another cut-off condition":    {"always() && contains(needs.*.result, 'cancelled')", "always()", "job cut-off runs if"},
 		"a need that is no job":        {"    needs: [plan, gates, build, sign]\n", "    needs: [plan, gates, build, sign, tests]\n", "job publish needs [plan gates build sign tests]"},
 		"needs in a circle":            {"    needs: plan\n", "    needs: [plan, publish]\n", "job gates needs [plan publish]"},

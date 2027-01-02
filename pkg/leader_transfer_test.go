@@ -148,22 +148,41 @@ func (c *transferCluster) leader(i int) (uint64, uint64) {
 	return id, term
 }
 
+// lastLogTerm is the term of the last entry in the log of host i's replica,
+// committed or not, or 0 for a log without one.
+func (c *transferCluster) lastLogTerm(i int) uint64 {
+	log := c.hosts[i].engine.GetNode(transferShard).LogReader()
+	_, last := log.IndexRange()
+	term, err := log.Term(last)
+	if err != nil {
+		return 0 // the log changed between the two calls
+	}
+	return term
+}
+
+// agreed returns the leader and term every host names; ok is false while they
+// do not name the same ones.
+func (c *transferCluster) agreed() (leaderID, term uint64, ok bool) {
+	leaderID, term = c.leader(0)
+	if leaderID == 0 {
+		return 0, 0, false
+	}
+	for i := 1; i < len(c.hosts); i++ {
+		if id, tm := c.leader(i); id != leaderID || tm != term {
+			return 0, 0, false
+		}
+	}
+	return leaderID, term, true
+}
+
 // agreedLeader waits until every host names the same leader at the same
 // term, and returns them.
-func (c *transferCluster) agreedLeader(timeout time.Duration) (uint64, uint64) {
+func (c *transferCluster) agreedLeader(timeout time.Duration) (leaderID, term uint64) {
 	c.t.Helper()
-	var leaderID, term uint64
 	if !waitUntil(timeout, func() bool {
-		leaderID, term = c.leader(0)
-		if leaderID == 0 {
-			return false
-		}
-		for i := 1; i < len(c.hosts); i++ {
-			if id, tm := c.leader(i); id != leaderID || tm != term {
-				return false
-			}
-		}
-		return true
+		var ok bool
+		leaderID, term, ok = c.agreed()
+		return ok
 	}) {
 		c.t.Fatalf("replicas never agreed on a leader")
 	}
@@ -704,7 +723,7 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		}
 	})
 
-	leaderID, _ := c.agreedLeader(transferWait)
+	leaderID, _ := promptedLeader(c)
 	x := 1 + int(leaderID)%3 // a follower
 	y := 1 + x%3             // the third replica
 	if uint64(y) == leaderID {

@@ -55,15 +55,21 @@ REVIEWER = "codex-reviewer[bot]"
 API = "https://api.github.test/repos/o/r"
 GH = "https://github.com"
 REPO = "o/r"
-# v5.21.0 (ruling 2029 (b)): the body the review App posts on a head with no code file.
+# v5.21.0: the body the review App posts on a head with no code file.
 NO_CODE_BODY = ("No code changed (ruling 2029): CI and build files, generated files and documents are not reviewed; "
                 "CI Gate is green at $EVENT_SHA")
 
 
 def v5205(src):
-    """v5.20.5 (Tenant order): on GitHub the codex job runs only on a round or carry event."""
+    """v5.20.5: on GitHub the codex job runs only on a round or carry event."""
     m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
     return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
+
+
+def v5260(src):
+    """v5.26.0: on GitHub an open or a reopen runs the codex job too."""
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (22, 1)
 
 
 NOROUND = ("\n|| !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'"
@@ -360,7 +366,7 @@ CODE = ("main.go", "pkg/x/y.go", "src/a.c", "inc/a.h", "app/src/main/kotlin/A.kt
         # v5.21.0 (second review, C): json, yaml and toml are not code only at the root or under a named CI, build or
         # docs entry.
         "deploy/values.yaml", "x/y.json")
-# v5.21.0 (ruling 2029 (a)): CI and build files, dependency manifests and locks are not code.
+# v5.21.0: CI and build files, dependency manifests and locks are not code.
 NON_CODE = ("README.md", "docs/a/b.png", "docs/x.txt", ".changelog/123.txt", "CHANGELOG.md",
             "LICENSE", "LICENSE.APACHE", "ROADMAP.md", ".github/workflows/ci.yml", ".github/dependabot.yml",
             ".github/ISSUE_TEMPLATE/bug.md", ".github/CODEOWNERS", ".github/PULL_REQUEST_TEMPLATE.md",
@@ -510,9 +516,10 @@ def main():
     check(review_runs(src, context("ready_for_review" if v5205(src) else "opened", (), "false", "false")),
           "J1 a non-code PR runs the review job without labels")
     check(not review_runs(src, context("opened", (), "false", "false", draft=True)), "J2 a non-code draft does not")
-    check(not review_runs(src, context("opened", ready, "true", "false")), "J3 a code PR off a row branch does not")
+    # v5.21.0 reviews any branch on GitHub, and v5.26.0 on an open too.
+    check(review_runs(src, context("opened", ready, "true", "false")) == v5260(src), "J3 a code PR off a row branch does not (v5.26.0: an open does)")
     check(review_runs(src, context("synchronize", ready, "true", "true")), "J4 a labelled code row PR does")
-    # v5.21.0 (Tenant): on GitHub a code head is reviewed with no label and on any branch.
+    # v5.21.0: on GitHub a code head is reviewed with no label and on any branch.
     check(review_runs(src, context("synchronize", (), "true", "true")), "J5 an unlabelled code row PR does too (v5.21.0)")
     check(not review_runs(src, context("opened", ready, "", "")), "J6 no scope answer: no review job")
     check(not review_runs(src, context("labeled", (), "false", "false", label="dept:software")),
