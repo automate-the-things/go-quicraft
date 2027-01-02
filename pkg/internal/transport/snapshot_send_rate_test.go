@@ -37,6 +37,9 @@ const leastRate = config.MinMaxSnapshotReceiveRate
 // that has to run), never on the paced time, which the tests drive.
 const sendTestTimeout = 30 * time.Second
 
+// headerFrameBytes is the frame that opens a transfer, as it is on the wire.
+const headerFrameBytes = int64(SnapshotHeaderSize + FrameHeaderSize)
+
 // drivenClock is a snapshotSendClock that stands still until the test moves it.
 type drivenClock struct {
 	mu      sync.Mutex
@@ -112,7 +115,7 @@ func (c *drivenClock) advanceToNext(t *testing.T) {
 type pacedTransfer struct {
 	started  atomic.Bool  // the stream is open and the first chunk was asked for
 	written  atomic.Int64 // chunks written
-	bytes    atomic.Int64 // their frames, as encoded
+	bytes    atomic.Int64 // their frames and the header's, as encoded
 	produced atomic.Bool  // no chunk follows; the turn is still held
 	ended    atomic.Bool  // err and endedAt are set
 	err      error
@@ -152,6 +155,7 @@ func sendPacedOf(tr *QUICTransport, clock *drivenClock, shardID, n uint64, membe
 		p.end(clock, tr.SendSnapshotStreamingOf(
 			SnapshotHeader{ShardID: shardID, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: n}, &repeated, len(data),
 			func(emit func(proto.SnapshotChunk) error) error {
+				p.bytes.Add(headerFrameBytes)
 				p.started.Store(true)
 				defer p.produced.Store(true)
 				for i := range n {
@@ -167,6 +171,17 @@ func sendPacedOf(tr *QUICTransport, clock *drivenClock, shardID, n uint64, membe
 			}))
 	}()
 	return p
+}
+
+// runPaced runs send to its end, which it returns, while it moves the clock.
+func runPaced(t *testing.T, clock *drivenClock, send func() error) error {
+	t.Helper()
+	p := &pacedTransfer{}
+	go func() { p.end(clock, send()) }()
+	for settle(t, clock, p) > 0 {
+		clock.advanceToNext(t)
+	}
+	return p.err
 }
 
 // turnsWaitedFor returns how many transfers wait for a turn.
@@ -497,6 +512,57 @@ func TestSnapshotSend_RateForMoreChunksThanAdmitted(t *testing.T) {
 	}
 }
 
+// TestSnapshotSend_LargestMembershipFitsTheFormat sends full chunks that each
+// repeat the longest membership there is, at a rate that holds nothing up. The
+// data gives way to it, so the frames fit the format and the receiver gets them.
+func TestSnapshotSend_LargestMembershipFitsTheFormat(t *testing.T) {
+	tr, received := pacedPair(t, 1<<40, wallClock{}, 1)
+	p := sendPacedOf(tr, newDrivenClock(), 1, 2, largestMembership())
+	pollUntil(t, sendTestTimeout, time.Millisecond, "the transfer did not end", p.ended.Load)
+	if p.err != nil {
+		t.Fatalf("the transfer ended with %v", p.err)
+	}
+	if frame := p.bytes.Load() / 2; frame != int64(MaxFrameSize)+FrameHeaderSize {
+		t.Errorf("the frames have %d bytes, want the %d the format lets one have", frame, MaxFrameSize+FrameHeaderSize)
+	}
+	awaitSnapshots(t, received, 1)
+}
+
+// TestSnapshotSend_MoreThanTheFormatHoldsIsNotBegun sends snapshots no receiver
+// takes, however often they are sent: one whose chunks repeat more than a frame
+// holds, and one of more chunks than a receiver admits. Neither opens a stream,
+// with a rate and without one.
+func TestSnapshotSend_MoreThanTheFormatHoldsIsNotBegun(t *testing.T) {
+	oversize := proto.Membership{Addresses: map[uint64]string{1: strings.Repeat("a", int(MaxFrameSize))}}
+	for _, rate := range []int64{0, 1 << 40} {
+		tr, received := pacedPair(t, rate, wallClock{}, 1)
+		for _, tt := range []struct {
+			name     string
+			repeated proto.SnapshotChunk
+			want     error
+		}{
+			{"frame", proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1, Membership: oversize}, ErrPayloadTooLarge},
+			{"chunks", proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: defaultMaxSnapshotChunkCount + 1}, ErrSnapshotChunkCount},
+		} {
+			header := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: tt.repeated.ChunkCount}
+			for path, send := range map[string]func() error{
+				"SendSnapshot": func() error { return tr.SendSnapshot([]proto.SnapshotChunk{tt.repeated}) },
+				"SendSnapshotStreamingOf": func() error {
+					return tr.SendSnapshotStreamingOf(header, &tt.repeated, tr.SnapshotSendChunkSize(&tt.repeated, 0),
+						func(func(proto.SnapshotChunk) error) error { return errors.New("the snapshot was begun") })
+				},
+			} {
+				if err := send(); !errors.Is(err, tt.want) {
+					t.Errorf("%s, %s at %d B/s ended with %v, want %v", path, tt.name, rate, err, tt.want)
+				}
+			}
+		}
+		if n := received.snapshotCount.Load(); n != 0 {
+			t.Errorf("%d snapshots arrived", n)
+		}
+	}
+}
+
 // TestSnapshotSend_FrameThatFitsTheWaitIsSent sends a snapshot in frames of
 // 600 KiB at the least rate. None takes longer than 15 seconds while the
 // transfer runs alone, so it is sent, and the next one waits until it is over.
@@ -536,10 +602,12 @@ func TestSnapshotSend_FrameThatFitsTheWaitIsSent(t *testing.T) {
 func TestSnapshotSend_FrameLargerThanDeclaredIsRefused(t *testing.T) {
 	clock := newDrivenClock()
 	tr, _ := pacedPair(t, leastRate, clock, 1)
-	err := tr.SendSnapshotStreaming(SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1},
-		func(emit func(proto.SnapshotChunk) error) error {
-			return emit(proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1, Membership: longMembership(400)})
-		})
+	err := runPaced(t, clock, func() error {
+		return tr.SendSnapshotStreaming(SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1},
+			func(emit func(proto.SnapshotChunk) error) error {
+				return emit(proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1, Membership: longMembership(400)})
+			})
+	})
 	if !errors.Is(err, errSnapshotFrameTooLarge) {
 		t.Fatalf("the transfer ended with %v, want errSnapshotFrameTooLarge", err)
 	}
@@ -729,8 +797,10 @@ func TestSnapshotSend_FailedTransferGivesItsTurnBack(t *testing.T) {
 		if err == nil {
 			t.Fatal("a transfer to an unknown replica did not fail")
 		}
-		err = tr.SendSnapshotStreaming(SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1},
-			func(func(proto.SnapshotChunk) error) error { return errProducer })
+		err = runPaced(t, clock, func() error {
+			return tr.SendSnapshotStreaming(SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1},
+				func(func(proto.SnapshotChunk) error) error { return errProducer })
+		})
 		if !errors.Is(err, errProducer) {
 			t.Fatalf("the transfer ended with %v, want the error of its producer", err)
 		}
@@ -744,8 +814,8 @@ func TestSnapshotSend_FailedTransferGivesItsTurnBack(t *testing.T) {
 		}))
 	}()
 	for waits := 0; settle(t, clock, p) > 0; waits++ {
-		if waits == 2 {
-			t.Fatal("a chunk waited more than once")
+		if waits == 3 {
+			t.Fatal("the header or a chunk waited more than once")
 		}
 		clock.advanceToNext(t)
 	}
@@ -756,6 +826,58 @@ func TestSnapshotSend_FailedTransferGivesItsTurnBack(t *testing.T) {
 		t.Fatal("SendSnapshot did not wait for the rate")
 	}
 	awaitSnapshots(t, received, 1)
+}
+
+// TestSnapshotSend_HeaderCountsInTheBudget sends short snapshots one after
+// another on both paths, and transfers whose producer fails before its first
+// chunk. The rate passes the whole header frame of each, as it does the chunks.
+func TestSnapshotSend_HeaderCountsInTheBudget(t *testing.T) {
+	const rounds = 16
+	errProducer := errors.New("the producer failed")
+	chunk := proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1, ChunkSize: 1, Data: []byte("a")}
+	repeated := chunk
+	repeated.Data = nil
+	meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, ChunkCount: 1}
+	for name, tt := range map[string]struct {
+		send  func(*QUICTransport) error
+		bytes int64
+		want  error
+	}{
+		"SendSnapshot": {
+			func(tr *QUICTransport) error { return tr.SendSnapshot([]proto.SnapshotChunk{chunk}) },
+			headerFrameBytes + snapshotFrameBytes(&chunk), nil,
+		},
+		"SendSnapshotStreamingOf": {
+			func(tr *QUICTransport) error {
+				return tr.SendSnapshotStreamingOf(meta, &repeated, len(chunk.Data),
+					func(emit func(proto.SnapshotChunk) error) error { return emit(chunk) })
+			},
+			headerFrameBytes + snapshotFrameBytes(&chunk), nil,
+		},
+		"failed after its header": {
+			func(tr *QUICTransport) error {
+				return tr.SendSnapshotStreamingOf(meta, &repeated, len(chunk.Data),
+					func(func(proto.SnapshotChunk) error) error { return errProducer })
+			},
+			headerFrameBytes, errProducer,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newDrivenClock()
+			tr, _ := pacedPair(t, leastRate, clock, 1)
+			start := clock.Now()
+			for range rounds {
+				if err := runPaced(t, clock, func() error { return tt.send(tr) }); !errors.Is(err, tt.want) {
+					t.Fatalf("the transfer ended with %v, want %v", err, tt.want)
+				}
+			}
+			// Each piece is rounded up to a nanosecond.
+			want := time.Duration(rounds * tt.bytes * int64(time.Second) / leastRate)
+			if took := clock.Now().Sub(start); took < want || took > want+time.Microsecond {
+				t.Errorf("%d transfers of %d bytes took %v, want %v", rounds, tt.bytes, took, want)
+			}
+		})
+	}
 }
 
 // TestSnapshotSendBudget_EndedWaitIsNotCharged ends a wait early, as a
@@ -785,7 +907,8 @@ func TestSnapshotSendBudget_EndedWaitIsNotCharged(t *testing.T) {
 }
 
 // TestSnapshotSendDataSize holds a frame, with all it repeats, to what the rate
-// passes in a second, within its bounds, and at least half of it to data.
+// passes in a second, within its bounds, at least half of it to data, and the
+// whole of it to what the format lets a frame hold.
 func TestSnapshotSendDataSize(t *testing.T) {
 	for _, tt := range []struct {
 		rate, repeated int64
@@ -801,7 +924,15 @@ func TestSnapshotSendDataSize(t *testing.T) {
 		{1 << 62, 200, 2<<20 - 200},
 		{leastRate, 3 << 20, 3 << 20},
 		{1 << 62, 3 << 20, 3 << 20},
-		{1 << 62, 9 << 20, 8 << 20},
+		// The frame is as long as the format lets one be.
+		{1 << 62, 8 << 20, 8 << 20},
+		{1 << 62, 9 << 20, 7<<20 + FrameHeaderSize},
+		{leastRate, 9 << 20, 7<<20 + FrameHeaderSize},
+		{0, 9 << 20, 2 << 20},
+		{0, 15 << 20, 1<<20 + FrameHeaderSize},
+		// Nothing fits beside it, and the transfer is refused.
+		{1 << 62, 17 << 20, 1},
+		{0, 17 << 20, 1},
 	} {
 		if got := snapshotSendDataSize(tt.rate, tt.repeated, 0); got != tt.want {
 			t.Errorf("snapshotSendDataSize(%d, %d) = %d, want %d", tt.rate, tt.repeated, got, tt.want)
