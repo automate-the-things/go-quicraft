@@ -481,7 +481,14 @@ func WithPeerAuthenticator(a PeerAuthenticator) HostOption {
 // members differently refuses here what one of them may not send. A check runs
 // after the sender's node identity is verified and before any replica of this
 // host takes what was sent. Each refusal is counted by
-// IncUnauthorizedMessageDropped under the reason refused_entry.
+// IncUnauthorizedMessageDropped, under the reason refused_entry for a refused
+// entry and refused_leader for a message or a snapshot of a member that may not
+// lead.
+//
+// The checks run on the path that receives, so they answer from memory and do
+// not wait. MemberAdmission.Leader must admit every member that is a voter or
+// is about to be one: a shard whose only electable member is refused has no
+// leader until the answer changes.
 //
 // The checks are set once, for every shard of the host. Set the same ones on
 // every host of a shard: an entry is refused by the first host that receives

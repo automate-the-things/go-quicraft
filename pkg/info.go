@@ -210,7 +210,8 @@ type ShardInfo struct {
 
 // ReplicaRole is a member's role in a shard. ReplicaProgress.Role is
 // ReplicaRoleVoter, ReplicaRoleObserver or ReplicaRoleWitness and no other
-// value; ForwardedEntry.Role can also be ReplicaRoleUnknown.
+// value; ForwardedEntry.Role and LeadershipClaim.Role can also be
+// ReplicaRoleUnknown.
 type ReplicaRole string
 
 const (
@@ -222,7 +223,8 @@ const (
 	// ReplicaRoleWitness is a voting member that carries no payload.
 	ReplicaRoleWitness ReplicaRole = "witness"
 	// ReplicaRoleUnknown is the role of a member that the configuration this
-	// replica has does not name yet.
+	// replica has applied does not name with the node identity of the member's
+	// connection: one it does not know yet, or one removed or replaced since.
 	ReplicaRoleUnknown ReplicaRole = "unknown"
 )
 

@@ -659,6 +659,36 @@ does not trust every member alike sets `WithMemberAdmission`.
   message left empty still goes on, because it wakes a leader from quiesce. The
   proposer is told nothing and sees its own deadline.
 
+## Which members may lead
+
+Raft decides votes without looking at the candidate's role, because a voter that
+lags may not have the change that promoted it. So an observer whose host runs
+another build can campaign, and an up-to-date log can win it the votes.
+`MemberAdmission.Leader` lets the embedder refuse that.
+
+- It is asked in `authorizeInbound` and `admitSnapshotSender`, after the sender
+  binding and before the address of the sender is learned, a message reaches
+  Raft or a snapshot reaches the disk.
+- `leadershipClasses` in `pkg/member_admission.go` gives each message type its
+  class. What only a candidate or a leader sends is always asked about:
+  `Replicate`, `RequestVote`, `RequestPreVote`, `InstallSnapshot`, `Heartbeat`,
+  `ReadIndexResp`, `Quiesce`, `TimeoutNow`, `LeaderExecResp`, and `RateLimit` in
+  the form a leader sends. Every other type is asked about when its term is
+  above this replica's, because Raft takes a higher term from any message: an
+  answer could otherwise depose the leader. A new message type needs a class, or
+  `TestMemberAdmission_EveryMessageTypeHasAClass` fails.
+- The gate reads the term from `Peer.Term`, without the shard's lock. It can be
+  behind Raft's and only grows, so a stale one asks once too often and never
+  lets a higher term through.
+- `LeadershipClaim.Role` is information. It comes from a view of the membership
+  that is read again when the replica has applied more, at most once in 100 ms,
+  so a heartbeat copies no membership. A replica that lags can name an older
+  role, and the messages this check guards are the only ones that bring it up to
+  date. Answer from `Peer` or from fixed configuration, not from `Role` alone.
+- An error, a panic and a `runtime.Goexit` in the check each refuse. The sender
+  is not told.
+- Without the check the receive path does one nil comparison for it.
+
 ## Observability
 
 **Metrics.** `SecurityMetrics.IncUnauthorizedMessageDropped(shardID, from,
@@ -669,8 +699,10 @@ removes),
 `removed_identity` (a removed keypair claiming another replica ID; alert on
 it), `misrouted`, `unknown_member` (the benign window before a config change
 reaches this replica), `identity_mismatch` (a forged sender or a stale identity
-after a key change; never routine), `missing_identity` and `refused_entry` (an
-entry the `WithMemberAdmission` check refused, counted once for each entry). A
+after a key change; never routine), `missing_identity`, `refused_entry` (an
+entry the `WithMemberAdmission` check refused, counted once for each entry) and
+`refused_leader` (a message or a snapshot of a member that check does not let
+lead). A
 message for a shard that is not loaded here is dropped at DEBUG and not counted.
 There is no dedicated membership collector; watch the voting-member count
 against the 64 cap.

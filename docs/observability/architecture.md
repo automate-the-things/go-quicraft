@@ -95,7 +95,7 @@ code beside the counter.
 |---|---|
 | `TransportMetrics.IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
 | `TransportMetrics.IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting` |
-| `SecurityMetrics.IncUnauthorizedMessageDropped` | `removed_replica`, `removed_identity`, `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`, `refused_entry` |
+| `SecurityMetrics.IncUnauthorizedMessageDropped` | `removed_replica`, `removed_identity`, `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`, `refused_entry`, `refused_leader` |
 
 Implementations treat `reason` as a metric label and never derive new label
 values from it. An unbounded label is a cardinality explosion, and this is the
@@ -116,6 +116,7 @@ so `IncUnauthorizedMessageDropped` separates the cases:
 | `removed_replica` | A removed replica that has not yet learned of its removal. Usually benign. |
 | `missing_identity` | Committed membership records no identity for a replica the configuration names. Admission requires one on every host with a transport, so the configuration was written without it; wipe and re-bootstrap. |
 | `refused_entry` | An authenticated member forwarded an entry the host's `WithMemberAdmission` check refused. Counted once for each entry, not for each message. |
+| `refused_leader` | The host's `WithMemberAdmission` check does not let the sender lead, and it sent a message only a candidate or a leader sends, one above this replica's term, or a snapshot. Beside a shard without a leader, the check refuses a member that must lead. |
 | `misrouted` | A message addressed to a different replica of this shard. |
 
 The label values `address_mismatch` and `shared_address` are retired and will
