@@ -887,12 +887,20 @@ const dropLogInterval = 10 * time.Second
 // transport.LogSampled). The sampled line reports how many drops it stands
 // for; countUnauthorizedDrop still counts each one.
 func (h *hostMessageHandler) warnDrop(msg string, args ...any) {
+	if n, sampled := h.sampleDrop(); sampled {
+		slog.Warn(msg, append(args, "drops_since_last_log", n)...)
+	}
+}
+
+// sampleDrop notes one per-message authorization drop and reports whether a line
+// is due for it, and then how many drops that line stands for.
+func (h *hostMessageHandler) sampleDrop() (drops int64, sampled bool) {
 	n := h.dropsSinceLog.Add(1)
 	if !transport.LogSampled(&h.dropLogStamp, dropLogInterval) {
-		return
+		return 0, false
 	}
 	h.dropsSinceLog.Add(-n)
-	slog.Warn(msg, append(args, "drops_since_last_log", n)...)
+	return n, true
 }
 
 // countUnauthorizedDrop records a message this handler refused, when metrics

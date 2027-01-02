@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
@@ -32,6 +33,10 @@ type MemberAdmission struct {
 	// The receive path waits for it: the entries of a message are asked about
 	// one after the other, those of different connections at the same time. It
 	// must answer from memory, must not wait, and must not call this Host.
+	//
+	// The Error method of the error it returns is called for the log, later and
+	// on another goroutine, so the error must not refer to the Command it was
+	// asked about.
 	Entry func(ForwardedEntry) error
 }
 
@@ -85,9 +90,18 @@ const (
 // forward, which Raft refuses too.
 var errForwardedEntryType = errors.New("the entry's type is not one a member may forward")
 
-// errEntryCheckNoReturn refuses an entry whose check neither returned nor
-// panicked with a value.
-var errEntryCheckNoReturn = errors.New("the entry check panicked with nil or called runtime.Goexit")
+// errCheckNoReturn refuses what a check was asked about when the check neither
+// returned nor panicked with a value.
+var errCheckNoReturn = errors.New("the check panicked with nil or called runtime.Goexit")
+
+// checkPanicError refuses what a check was asked about when the check panicked.
+// The value's String or Error method is the embedder's code, so the text is made
+// when it is asked for and not on the goroutine that receives.
+type checkPanicError struct{ value any }
+
+func (e checkPanicError) Error() string {
+	return fmt.Sprintf("the check panicked: %v", e.value)
+}
 
 // forwardedEntryKind returns the kind of a forwarded entry, and false for an
 // entry of a type Raft does not take from a proposer: one that carries the
@@ -160,16 +174,42 @@ func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto
 	for _, r := range refusals {
 		kept = append(kept, msg.Entries[next:r.index]...)
 		next = r.index + 1
-		h.warnDrop("rejected forwarded entry: "+unauthorizedDropDescriptions[dropRefusedEntry],
-			"shard", msg.ShardID,
-			"from", msg.From,
-			"role", asked.Role,
-			"reason", dropRefusedEntry,
-			"error", r.err,
-		)
-		h.countUnauthorizedDrop(msg.ShardID, msg.From, dropRefusedEntry)
+		h.refuseByCheck("rejected forwarded entry: ", dropRefusedEntry, msg, asked.Role, r.err)
 	}
 	msg.Entries = append(kept, msg.Entries[next:]...)
+}
+
+// refuseByCheck counts a drop a check decided and logs it at the rate of the
+// other drops. The line is a contained diagnostic: its error is the embedder's,
+// and an Error method that waits, panics or ends its goroutine must not hold
+// what was accepted beside the refusal, or the goroutine that receives.
+func (h *hostMessageHandler) refuseByCheck(what, reason string, msg *proto.Message, role ReplicaRole, err error) {
+	h.countUnauthorizedDrop(msg.ShardID, msg.From, reason)
+	n, sampled := h.sampleDrop()
+	if !sampled {
+		return
+	}
+	shardID, from, msgType := msg.ShardID, msg.From, msg.Type // msg is the receive path's again
+	supervise.LogContained(func() {
+		slog.Warn(what+unauthorizedDropDescriptions[reason],
+			"shard", shardID,
+			"from", from,
+			"type", proto.MessageTypeName(msgType),
+			"role", role,
+			"reason", reason,
+			"error", refusalText(err),
+			"drops_since_last_log", n,
+		)
+	})
+}
+
+// refusalText returns the text of a check's error, or a text that says there is
+// none when its Error method does not return. Without that the line, and the
+// number of drops it stands for, would be lost.
+func refusalText(err error) string {
+	text := "the text of the check's error is not available: its Error method did not return"
+	supervise.RunEachQuiet(1, func(int) { text = err.Error() })
+	return text
 }
 
 // entryRefusal is a refused entry of a message, by its index there.
@@ -184,11 +224,11 @@ type entryRefusal struct {
 // The check runs on a helper goroutine while this one waits: a check that calls
 // runtime.Goexit ends the goroutine it runs on, and the caller's is the one that
 // receives from the peer. One helper serves all entries, and only such a check
-// makes RunEach start another.
+// makes RunEachQuiet start another.
 func (h *hostMessageHandler) askEntries(asked ForwardedEntry, entries []proto.Entry) []entryRefusal {
 	var refusals []entryRefusal
-	supervise.RunEach(len(entries), func(i int) {
-		err := errEntryCheckNoReturn // stands when askEntry does not return
+	supervise.RunEachQuiet(len(entries), func(i int) {
+		err := errCheckNoReturn // stands when askEntry does not return
 		defer func() {
 			if err != nil {
 				refusals = append(refusals, entryRefusal{index: i, err: err})
@@ -199,16 +239,22 @@ func (h *hostMessageHandler) askEntries(asked ForwardedEntry, entries []proto.En
 	return refusals
 }
 
-// askEntry asks the Entry check about e, for the sender asked names. A check
-// that panics refuses, whatever it panicked with: recover returns nil for
-// panic(nil) in a program that runs with GODEBUG=panicnil=1. After a
+// askEntry asks the Entry check about e, for the sender asked names. After a
 // runtime.Goexit in the check, askEntry does not return.
-func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err error) {
+func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) error {
 	kind, ok := forwardedEntryKind(e)
 	if !ok {
 		return errForwardedEntryType
 	}
 	asked.Kind, asked.Command = kind, e.Cmd
+	return askCheck(h.admitEntry, asked)
+}
+
+// askCheck returns the answer of check about asked. A check that panics refuses,
+// whatever it panicked with: recover returns nil for panic(nil) in a program
+// that runs with GODEBUG=panicnil=1. After a runtime.Goexit in the check,
+// askCheck does not return.
+func askCheck[T any](check func(T) error, asked T) (err error) {
 	normalReturn := false
 	defer func() {
 		r, abnormal := supervise.ClassifyExit(recover(), normalReturn)
@@ -216,16 +262,12 @@ func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err
 		case !abnormal:
 		case r == any(supervise.ErrGoexit):
 			// recover returned nil, which does not tell the two apart.
-			err = errEntryCheckNoReturn
+			err = errCheckNoReturn
 		default:
-			err = fmt.Errorf("the entry check panicked: %v", r)
+			err = checkPanicError{value: r}
 		}
 	}()
-	if err = h.admitEntry(asked); err != nil {
-		// Error is the embedder's code too, so it is called here and not by
-		// the log on the goroutine that receives.
-		err = errors.New(err.Error())
-	}
+	err = check(asked)
 	normalReturn = true
 	return err
 }

@@ -30,7 +30,8 @@
 //   - RunResilient runs a shutdown or cleanup path to completion on helper
 //     goroutines, so no abnormal exit inside it can leave its caller waiting;
 //     RunEach runs a sequence of callbacks the same way, each one isolated
-//     from the others and from the caller.
+//     from the others and from the caller, and RunEachQuiet does so for a
+//     caller that reports the abnormal exits itself.
 //   - LogContained emits a diagnostic on the contained-diagnostics worker,
 //     a single goroutine behind a bounded queue, never on the caller's.
 //
@@ -174,6 +175,15 @@ func Supervise(wg *sync.WaitGroup, stopC <-chan struct{}, loop, stopped func()) 
 // panic or a Goexit gives one contained diagnostic (LogContained) naming the
 // panic value or ErrGoexit, emitted after the outcome is published.
 func RunResilient(fn func()) {
+	runResilient(fn, func(v any) {
+		slog.Error("user code ended a resilient run; resuming it",
+			"panic", fmt.Sprint(v))
+	})
+}
+
+// runResilient is RunResilient with what a run that ended abnormally is
+// reported by, as a contained diagnostic; nil reports nothing.
+func runResilient(fn func(), report func(value any)) {
 	for {
 		normal := make(chan bool, 1)
 		go func() {
@@ -183,11 +193,8 @@ func RunResilient(fn func()) {
 				// The outcome is published first: nothing below may keep the
 				// caller waiting.
 				normal <- ok
-				if abnormal {
-					LogContained(func() {
-						slog.Error("user code ended a resilient run; resuming it",
-							"panic", fmt.Sprint(v))
-					})
+				if abnormal && report != nil {
+					LogContained(func() { report(v) })
 				}
 			}()
 			fn()
@@ -212,23 +219,31 @@ func RunResilient(fn func()) {
 // operation that produced it keeps that contract in every respect but the
 // goroutine's identity.
 func RunEach(n int, call func(i int)) {
+	runEach(n, call, RunResilient)
+}
+
+// RunEachQuiet is RunEach without the diagnostics. It is for a caller that
+// reports the calls that did not end normally itself, at a rate of its own: one
+// whose calls a remote peer can cause would otherwise let that peer fill the
+// queue every other diagnostic of the process waits in. The caller must learn
+// of such a call from a defer inside it.
+func RunEachQuiet(n int, call func(i int)) {
+	runEach(n, call, func(fn func()) { runResilient(fn, nil) })
+}
+
+// runEach makes the calls of RunEach inside run, RunResilient or its quiet form.
+func runEach(n int, call func(i int), run func(fn func())) {
 	if n <= 0 {
 		return
 	}
 	next := 0
-	RunResilient(func() {
+	run(func() {
 		for next < n {
 			i := next
 			next++
 			call(i)
 		}
 	})
-}
-
-// RunEachQuiet is RunEach for a caller that reports a call that did not end
-// normally itself.
-func RunEachQuiet(n int, call func(i int)) {
-	RunEach(n, call)
 }
 
 // DiagnosticQueueCapacity is how many contained diagnostics may wait for the
