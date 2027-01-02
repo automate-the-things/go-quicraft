@@ -16,6 +16,7 @@ package transport
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -35,6 +36,13 @@ const snapshotFrameSeconds = int64(config.SnapshotChunkReadTimeout / (2 * time.S
 // taken in (see snapshotSendBudget).
 const snapshotQuantumsPerFrame = 4
 
+const (
+	// maxSnapshotFrameBytes is the longest a frame is on the wire.
+	maxSnapshotFrameBytes = int64(MaxFrameSize) + FrameHeaderSize
+	// snapshotHeaderFrameBytes is the frame that opens a transfer.
+	snapshotHeaderFrameBytes = int64(SnapshotHeaderSize + FrameHeaderSize)
+)
+
 // SnapshotSendChunkSize returns how many data bytes each chunk but the last of
 // a snapshot this host sends carries. repeated is a chunk of that snapshot
 // without data: what every chunk repeats, above all the path and the
@@ -47,6 +55,9 @@ const snapshotQuantumsPerFrame = 4
 // It is longer where a snapshot of size bytes would otherwise need more chunks
 // than a receiver admits, which is above 32 GiB. With no rate the data alone is
 // config.MaxSnapshotSendChunkSize.
+//
+// Next to several MiB that every chunk repeats, the data is less than that, so
+// that the whole frame fits what the format lets a frame hold.
 //
 // A sender takes the size once for each transfer, because the header declares
 // the number of chunks before the first is sent.
@@ -82,10 +93,13 @@ func snapshotSendFrameBase(bytesPerSec int64) int64 {
 
 // snapshotSendDataSize is SnapshotSendChunkSize for the rate bytesPerSec and a
 // snapshot of size bytes whose frames repeat that many bytes. No chunk carries
-// more data than maxSnapshotChunkDataLen, the most a receiver takes.
+// more data than maxSnapshotChunkDataLen, the most a receiver takes, or than
+// leaves its frame within maxSnapshotFrameBytes. Where that is none at all, or
+// makes too many chunks, beginSnapshotSend refuses the transfer.
 func snapshotSendDataSize(bytesPerSec, repeated int64, size uint64) int {
+	most := max(min(int64(maxSnapshotChunkDataLen), maxSnapshotFrameBytes-repeated), 1)
 	if bytesPerSec <= 0 {
-		return config.MaxSnapshotSendChunkSize
+		return int(min(config.MaxSnapshotSendChunkSize, most))
 	}
 	frame := max(snapshotSendFrameBase(bytesPerSec), 2*repeated)
 	// Rounded up without a sum that could overflow.
@@ -93,7 +107,7 @@ func snapshotSendDataSize(bytesPerSec, repeated int64, size uint64) int {
 	if size%defaultMaxSnapshotChunkCount != 0 {
 		fewEnough++
 	}
-	return int(min(max(uint64(frame-repeated), fewEnough), uint64(maxSnapshotChunkDataLen)))
+	return int(min(max(uint64(frame-repeated), fewEnough), uint64(most)))
 }
 
 // snapshotSendClock is the time a snapshotSendBudget paces by.
@@ -118,7 +132,8 @@ func (wallClock) After(d time.Duration) (<-chan time.Time, func()) {
 }
 
 // snapshotSendBudget holds everything one host sends in snapshots to one rate
-// (Config.MaxSnapshotSendRate). A nil budget is no limit.
+// (Config.MaxSnapshotSendRate): every frame of a transfer whole, the one that
+// opens it included. A nil budget is no limit.
 //
 // A transfer first takes a turn (begin): as many run at once as leave each
 // frame its snapshotFrameSeconds, and a further one waits before it opens its
@@ -323,7 +338,17 @@ func (b *snapshotSendBudget) costOf(n int64) time.Duration {
 // meanwhile. A frame the rate cannot pass in snapshotFrameSeconds even with no
 // other transfer fails at once with a SnapshotSendRateTooLowError and is
 // counted: the receiver would give such a transfer up, every time it is tried.
-func (t *QUICTransport) beginSnapshotSend(shardID, replicaID uint64, frame int64) (func(), error) {
+//
+// With and without a rate, a transfer that no receiver takes however often it is
+// tried fails first: one with a frame longer than the format has, or of more
+// chunks than a receiver admits.
+func (t *QUICTransport) beginSnapshotSend(shardID, replicaID, chunks uint64, frame int64) (func(), error) {
+	if frame > maxSnapshotFrameBytes {
+		return nil, &snapshotFrameLimitError{shardID: shardID, replicaID: replicaID, frameBytes: frame}
+	}
+	if chunks > defaultMaxSnapshotChunkCount {
+		return nil, &SnapshotChunkCountError{Declared: chunks, Max: defaultMaxSnapshotChunkCount}
+	}
 	if t.snapshotSend == nil {
 		return func() {}, nil
 	}
@@ -345,9 +370,36 @@ func (t *QUICTransport) beginSnapshotSend(shardID, replicaID uint64, frame int64
 	return t.snapshotSend.begin(frame, t.stopC)
 }
 
+// snapshotFrameLimitError reports a snapshot that was not sent because what each
+// of its chunks repeats leaves no room for data in a frame.
+type snapshotFrameLimitError struct {
+	shardID    uint64
+	replicaID  uint64
+	frameBytes int64
+}
+
+// Error returns a human-readable description with the limit.
+func (e *snapshotFrameLimitError) Error() string {
+	return fmt.Sprintf(
+		"transport: snapshot of shard %d for replica %d not sent: its frames of %d bytes pass the limit of %d",
+		e.shardID, e.replicaID, e.frameBytes, maxSnapshotFrameBytes)
+}
+
+// Is reports whether target matches the sentinel ErrPayloadTooLarge.
+func (e *snapshotFrameLimitError) Is(target error) bool {
+	return target == ErrPayloadTooLarge
+}
+
 // errSnapshotFrameTooLarge ends a transfer that emits a frame larger than the
 // one it took its turn for: how many transfers run at once rests on that size.
 var errSnapshotFrameTooLarge = errors.New("transport: snapshot chunk frame is larger than its transfer declared")
+
+// awaitSnapshotHeaderShare waits until the frame that opens a transfer may be
+// written to stream (see snapshotSendBudget.wait). It counts like any other, so
+// transfers that are short, or fail right after it, do not pass the rate.
+func (t *QUICTransport) awaitSnapshotHeaderShare(stream *quic.Stream) error {
+	return t.snapshotSend.wait(snapshotHeaderFrameBytes, t.stopC, stream.Context().Done())
+}
 
 // awaitSnapshotShare waits until chunk, with the frame around it, may be
 // written to stream (see snapshotSendBudget.wait). largest is the size the
