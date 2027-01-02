@@ -397,6 +397,30 @@ func TestAPICheckGate(t *testing.T) {
 			}
 		})
 	}
+	t.Run("failed VERSION read cannot run", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0-rc.1")
+		r.removePlanted("1.1.0-rc.2")
+		tr, err := exec.LookPath("tr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A read can fail after returning data. Keep the old pipeline's
+		// final formatting step working to reproduce its false pass.
+		r.write("bin/tr", "#!/bin/sh\n"+
+			"if [ \"$2\" = ' \\n' ]; then exec \"$REAL_TR\" \"$@\"; fi\n"+
+			"\"$REAL_TR\" \"$@\"\n"+
+			"echo 'injected VERSION read failure' >&2\nexit 1\n")
+		bin := filepath.Join(r.dir, "bin")
+		if err := os.Chmod(filepath.Join(bin, "tr"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out := r.run(apidiff, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "REAL_TR="+tr)
+		if code != 2 || !strings.Contains(out, "cannot read VERSION") || !strings.Contains(out, "injected VERSION read failure") {
+			t.Fatalf("exit %d, want 2 reporting the VERSION read failure:\n%s", code, out)
+		}
+	})
+
 	// The bytes of VERSION count, not the text a shell variable keeps of them.
 	for _, tc := range []struct {
 		name, body string
@@ -443,17 +467,32 @@ func TestAPICheckGate(t *testing.T) {
 			}
 		})
 	}
-	t.Run("a tag is compared and not the branch of the same name", func(t *testing.T) {
+	t.Run("an exact tag wins over competing refs", func(t *testing.T) {
 		t.Parallel()
 		r := newAPIGateRepo(t, "v1.1.0")
 		r.removePlanted("1.1.1")
 		r.git("commit", "-q", "-a", "-m", "removal")
 		r.git("branch", "v1.1.0")
+		r.git("update-ref", "refs/v1.1.0", "HEAD")
 		for _, env := range [][]string{nil, {"API_BASE=v1.1.0"}} {
 			code, out := r.run(apidiff, env...)
 			if code != 1 || !strings.Contains(out, "Planted: removed") {
 				t.Fatalf("env %v: exit %d, want 1 naming the removal since the tag:\n%s", env, code, out)
 			}
+		}
+	})
+
+	t.Run("unprefixed version tag needs an explicit base", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "1.1.0")
+		r.removePlanted("1.1.1")
+		code, out := r.run(apidiff)
+		if code != 0 || !strings.Contains(out, "no release tag") {
+			t.Fatalf("automatic base: exit %d, want 0 with no release tag:\n%s", code, out)
+		}
+		code, out = r.run(apidiff, "API_BASE=1.1.0")
+		if code != 1 || !strings.Contains(out, "since 1.1.0:") || !strings.Contains(out, "Planted: removed") {
+			t.Fatalf("explicit base: exit %d, want 1 naming the removal since the tag:\n%s", code, out)
 		}
 	})
 
