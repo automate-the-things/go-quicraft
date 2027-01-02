@@ -34,8 +34,10 @@ Each node's leaf must:
 4. Not contradict itself about revocation. A certificate with the `noRevAvail`
    extension must not also have the CA flag, a CRL distribution point, a
    freshest-CRL extension or an OCSP location: RFC 9608 makes that certificate
-   invalid, and the other nodes refuse it. This holds without
-   `RevocationConfig` too, and for intermediate certificates.
+   invalid, and the other nodes refuse it. They also refuse it when its
+   `Authority Information Access` extension is empty or malformed, which includes
+   a malformed name in an entry. This holds without `RevocationConfig` too, and
+   for intermediate certificates.
 
 Earlier versions accepted a certificate that breaks rule 4. Look at each leaf and
 intermediate certificate before you upgrade:
@@ -47,9 +49,12 @@ openssl x509 -noout -text -in cert.pem
 If the output has `X509v3 No Revocation Available` (an older OpenSSL prints
 `2.5.29.56`), it must not have `CA:TRUE`, `X509v3 CRL Distribution Points`,
 `X509v3 Freshest CRL`, or an `OCSP` entry under `Authority Information Access`.
-If it does, re-issue the certificate without one of the two, on the same key. Do
-that before the first node is upgraded, because an upgraded node refuses the old
-certificate.
+An `Authority Information Access` extension that `openssl` prints empty or cannot
+read is refused too, and so is a URI or a DNS name in it with a byte outside
+ASCII, which `openssl` prints as it is. If the certificate has one of these,
+re-issue it on the same key, without `noRevAvail` or with the other extension
+corrected or left out. Do that before the first node is upgraded, because an
+upgraded node refuses the old certificate.
 
 ```go
 cfg.TransportConfig.MTLSConfig = &config.MTLSConfig{

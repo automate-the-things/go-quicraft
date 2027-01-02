@@ -1641,7 +1641,11 @@ peer sees the TLS alert `bad_certificate`.
   fields that list only URIs. An authority information access extension that
   does not have the form of RFC 5280 §4.2.2.1 is refused too, because it can hide
   an OCSP location. It must list at least one entry, and each entry must be one
-  object identifier and one `GeneralName`, with nothing after them. crypto/x509
+  object identifier and one `GeneralName`, with nothing after them. The contents
+  of the name must have the form its tag names (RFC 5280 §4.2.1.6): for example,
+  a URI is an IA5String and an IP address has 4 or 16 bytes. Of an `x400Address`
+  only the encoding of its elements is checked. The syntax of a DNS name, a URI
+  or an email address is not checked, and an empty one is accepted. crypto/x509
   accepts some certificates that break this rule.
 - **It comes before the revocation check.** A certificate it refuses is not
   looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes

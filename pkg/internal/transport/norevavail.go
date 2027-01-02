@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"net"
 
 	"golang.org/x/crypto/cryptobyte"
 	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
@@ -72,8 +73,9 @@ func noRevAvailConflict(cert *x509.Certificate) string {
 
 // ocspConflict looks for an OCSP location, of any name form, in the value of an
 // authority information access extension. A value that does not have the form of
-// RFC 5280 Section 4.2.2.1 is a conflict too: it can hide such a location.
-// crypto/x509 accepts some of those values.
+// RFC 5280 Section 4.2.2.1 is a conflict too: it can hide such a location. That
+// includes a location whose name is malformed (see readGeneralName), whatever
+// its method is. crypto/x509 accepts some of those values.
 //
 // An empty list is such a value: the RFC asks for at least one entry.
 func ocspConflict(value []byte) string {
@@ -87,7 +89,7 @@ func ocspConflict(value []byte) string {
 		var entry, method cryptobyte.String
 		if !list.ReadASN1(&entry, cryptobyte_asn1.SEQUENCE) ||
 			!entry.ReadASN1(&method, cryptobyte_asn1.OBJECT_IDENTIFIER) || !wellFormedOID(method) ||
-			!skipGeneralName(&entry) || !entry.Empty() {
+			!readGeneralName(&entry) || !entry.Empty() {
 			return unreadable
 		}
 		if bytes.Equal(method, ocspMethod) {
@@ -112,28 +114,144 @@ func wellFormedOID(content []byte) bool {
 	return len(content) > 0 && start
 }
 
-// skipGeneralName reads one GeneralName (RFC 5280 Section 4.2.1.6) and reports
-// whether there was one. It checks the tag and the length, not the name itself:
-// the method alone decides about an entry.
-func skipGeneralName(in *cryptobyte.String) bool {
+// readGeneralName reads one GeneralName (RFC 5280 Section 4.2.1.6) and reports
+// whether there was one and its contents have the form its tag names.
+//
+// It accepts an empty string and a directoryName without a relative name. The
+// section forbids a CA to put an empty name in a subject alternative name, but
+// says that "an empty string is a valid IA5String" and that the behavior of
+// clients that encounter such a certificate "is not defined by this profile".
+func readGeneralName(in *cryptobyte.String) bool {
 	var name cryptobyte.String
 	var tag cryptobyte_asn1.Tag
 	if !in.ReadAnyASN1(&name, &tag) {
 		return false
 	}
 	switch tag {
-	case cryptobyte_asn1.Tag(0).ContextSpecific().Constructed(), // otherName
-		cryptobyte_asn1.Tag(1).ContextSpecific(),               // rfc822Name
-		cryptobyte_asn1.Tag(2).ContextSpecific(),               // dNSName
-		cryptobyte_asn1.Tag(3).ContextSpecific().Constructed(), // x400Address
-		cryptobyte_asn1.Tag(4).ContextSpecific().Constructed(), // directoryName
-		cryptobyte_asn1.Tag(5).ContextSpecific().Constructed(), // ediPartyName
-		cryptobyte_asn1.Tag(6).ContextSpecific(),               // uniformResourceIdentifier
-		cryptobyte_asn1.Tag(7).ContextSpecific(),               // iPAddress
-		cryptobyte_asn1.Tag(8).ContextSpecific():               // registeredID
+	case cryptobyte_asn1.Tag(0).ContextSpecific().Constructed():
+		return isOtherName(name)
+	case cryptobyte_asn1.Tag(1).ContextSpecific(), // rfc822Name
+		cryptobyte_asn1.Tag(2).ContextSpecific(), // dNSName
+		cryptobyte_asn1.Tag(6).ContextSpecific(): // uniformResourceIdentifier
+		return isIA5String(name)
+	case cryptobyte_asn1.Tag(3).ContextSpecific().Constructed():
+		return isX400Address(name)
+	case cryptobyte_asn1.Tag(4).ContextSpecific().Constructed():
+		return isDirectoryName(name)
+	case cryptobyte_asn1.Tag(5).ContextSpecific().Constructed():
+		return isEDIPartyName(name)
+	case cryptobyte_asn1.Tag(7).ContextSpecific(): // iPAddress
+		// The longer form with a mask is for name constraints only.
+		return len(name) == net.IPv4len || len(name) == net.IPv6len
+	case cryptobyte_asn1.Tag(8).ContextSpecific(): // registeredID
+		return wellFormedOID(name)
+	}
+	return false
+}
+
+// isIA5String reports whether content is the content of an IA5String. It does
+// not check the syntax of the address, DNS name or URI in it.
+func isIA5String(content []byte) bool {
+	for _, b := range content {
+		if b > 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// isOtherName reports whether name is the content of an otherName: an object
+// identifier and one value of any type, explicitly tagged [0].
+func isOtherName(name cryptobyte.String) bool {
+	var value cryptobyte.String
+	return readOID(&name) &&
+		name.ReadASN1(&value, cryptobyte_asn1.Tag(0).ContextSpecific().Constructed()) && name.Empty() &&
+		isOneElement(value)
+}
+
+// isX400Address reports whether name is a row of complete DER elements. Nothing
+// more of an x400Address is checked: not which elements there are, and not what
+// is in them.
+func isX400Address(name cryptobyte.String) bool {
+	for !name.Empty() {
+		var element cryptobyte.String
+		var tag cryptobyte_asn1.Tag
+		if !name.ReadAnyASN1(&element, &tag) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDirectoryName reports whether name is the content of a directoryName: one
+// Name, a sequence of sets of attributes. A set has at least one attribute, and
+// an attribute is an object identifier and one value of any type.
+func isDirectoryName(name cryptobyte.String) bool {
+	var rdns cryptobyte.String
+	if !name.ReadASN1(&rdns, cryptobyte_asn1.SEQUENCE) || !name.Empty() {
+		return false
+	}
+	for !rdns.Empty() {
+		var rdn cryptobyte.String
+		if !rdns.ReadASN1(&rdn, cryptobyte_asn1.SET) || rdn.Empty() {
+			return false
+		}
+		for !rdn.Empty() {
+			var attribute cryptobyte.String
+			if !rdn.ReadASN1(&attribute, cryptobyte_asn1.SEQUENCE) || !readOID(&attribute) || !isOneElement(attribute) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isEDIPartyName reports whether name is the content of an ediPartyName: an
+// optional nameAssigner [0] and a partyName [1], each with one DirectoryString.
+// Both tags are explicit, because a DirectoryString is a CHOICE.
+func isEDIPartyName(name cryptobyte.String) bool {
+	var assigner, party cryptobyte.String
+	var assigned bool
+	return name.ReadOptionalASN1(&assigner, &assigned, cryptobyte_asn1.Tag(0).ContextSpecific().Constructed()) &&
+		(!assigned || isDirectoryString(assigner)) &&
+		name.ReadASN1(&party, cryptobyte_asn1.Tag(1).ContextSpecific().Constructed()) && name.Empty() &&
+		isDirectoryString(party)
+}
+
+// isDirectoryString reports whether der is one DirectoryString (RFC 5280
+// Section 4.1.2.4). Its type asks for at least one character. Which characters
+// there are is not checked.
+func isDirectoryString(der cryptobyte.String) bool {
+	var text cryptobyte.String
+	var tag cryptobyte_asn1.Tag
+	if !der.ReadAnyASN1(&text, &tag) || !der.Empty() || text.Empty() {
+		return false
+	}
+	switch tag {
+	case cryptobyte_asn1.T61String, // teletexString
+		cryptobyte_asn1.PrintableString,
+		cryptobyte_asn1.Tag(28), // universalString
+		cryptobyte_asn1.UTF8String,
+		cryptobyte_asn1.Tag(asn1.TagBMPString):
 		return true
 	}
 	return false
+}
+
+// readOID reads one object identifier and reports whether there was one that is
+// well formed.
+func readOID(in *cryptobyte.String) bool {
+	var id cryptobyte.String
+	return in.ReadASN1(&id, cryptobyte_asn1.OBJECT_IDENTIFIER) && wellFormedOID(id)
+}
+
+// isOneElement reports whether der is one complete element of any type. It does
+// not look into the element. It reads with encoding/asn1, because cryptobyte
+// refuses a tag number above 30, which a value of any type may have.
+func isOneElement(der []byte) bool {
+	var element asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &element)
+	return err == nil && len(rest) == 0
 }
 
 // extension returns the extension of cert with the identifier id, or nil.
