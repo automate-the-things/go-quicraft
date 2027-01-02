@@ -294,29 +294,30 @@ storage, in the place of each of its replicas; see
 [Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The new replica catches up from its peers and loses nothing they hold.
 
-**No peers: authorized repair, then a new replica.** `Repair` makes the directory
-open again. It does not bring back what it cuts: every replica in the cut log
-shard has lost acknowledged entries, and none of them goes on under its old
-replica ID. The replicas of the other log shards are not touched.
+**No peers: export the lost replica, then a new replica.** When no other voter of
+a shard is healthy, this store is the source. Every replica in the cut log shard
+has lost acknowledged entries, and none of them goes on under its old replica ID.
+The replicas of the other log shards are not touched.
 
-1. Copy the data directory. Repair cannot be undone.
-2. Repair, with the node stopped, as shown below, and open the host.
-3. For each shard whose replica was in the cut log shard, restore the shard from
-   what that replica still holds. Send it no client traffic. Take a snapshot
-   (`SyncRequestSnapshot`), export it (`ExportSnapshot`), and import it under a
-   new replica ID as the only member, as the
+1. Stop the node and copy the data directory. Do this before a repair: a repaired
+   store may no longer show its loss, and the export then refuses it.
+2. For each shard whose replica was in the damaged log shard, call
+   `quicraft.ExportLostReplica`
+   ([Export a lost replica](../snapshots/user.md#export-a-lost-replica)). It reads
+   the same clean prefix a repair keeps, changes nothing, and records who admitted
+   the loss in `data-loss-admission.json` beside the export.
+3. Import each export under a new replica ID as the only member, as the
    [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
    describes. Then add the other members again.
-4. Record who accepted the loss of the entries behind the damage, and why. Keep
-   the copy of step 1 until the restored data has been read back.
+4. Keep the copy of step 1 until the restored data has been read back.
 
-Planned (#1463): the start of a replica in the cut log shard is refused, and a
-call for the operator, `ExportLostReplica`, replaces the start and the snapshot
-of step 3. It reads the stopped store without changing it, with or without the
-repair, makes the export up to the last entry the store proves, and records who
-admitted the loss in `data-loss-admission.json` beside the export.
+**Authorized repair** makes the directory open again for the shards of the other
+log shards. It gives back no replica of the cut log shard: these are lost. Do not
+start them again; remove them and bring each back under a new replica ID. Repair
+cannot be undone. Planned (#1463): the start of a replica in the cut log shard is
+refused.
 
-The repair:
+With the node stopped:
 
 ```go
 var corrupt *waldb.SegmentCorruptionError

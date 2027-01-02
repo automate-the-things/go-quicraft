@@ -44,7 +44,8 @@ func (o *SnapshotOption) Validate() error
 ```
 
 `ExportPath` writes the files `snapshot.dat` and `snapshot.meta`. They are not an
-import artifact: `ImportSnapshot` accepts only what `ExportSnapshot` wrote.
+import artifact: `ImportSnapshot` accepts only what `ExportSnapshot` or
+`ExportLostReplica` wrote.
 
 An export must name its destination: `Exported` without `ExportPath` is refused
 at the request with `*SnapshotOptionError` for the field `ExportPath`, as is a
@@ -94,6 +95,67 @@ export cannot be imported. On any error, discard what `w` received.
 `MaxSnapshotSize` is, and refuses a larger artifact with
 `*SnapshotTooLargeError`. The export does not warn you. If your snapshots can
 exceed 4 GiB, do not rely on export and import as your only backup.
+
+### Export a lost replica
+
+```go
+func ExportLostReplica(ctx context.Context, cfg LostExportConfig) (DataLossAdmission, error)
+
+type LostExportConfig struct {
+    WALDir       string // of the stopped host
+    ShardID      uint64
+    ReplicaID    uint64
+    DeploymentID uint64 // copied into the record
+
+    Barrier         Barrier // nil for a store without encryption
+    SnapshotBarrier Barrier // nil means Barrier
+
+    Artifact           string // a new file; empty returns the facts only
+    CreateStateMachine sm.CreateFunc
+    WorkDir            string // missing or empty; the state is built here
+    AdmittedBy         string
+    Reason             string
+
+    Logger *slog.Logger // nil means slog.Default()
+}
+
+const DataLossAdmissionFile = "data-loss-admission.json"
+```
+
+A package function, not a `Host` method: it reads the store of a stopped, lost
+replica under the lock a host takes and changes neither the store nor the
+snapshot. The artifact has the format of `ExportSnapshot`, with the index and term
+of the last entry the store proves: the last one that is readable and has no
+missing index before it. Entries above the saved commit index are included.
+
+| | |
+|---|---|
+| Request | the lost replica, the barriers of its store, and, for an artifact, where to write it, the state machine factory, an empty directory to build in, and who admits the loss and why |
+| Response | the `DataLossAdmission`. With `Artifact` empty it has the facts only, nothing is written, and the fields below `Artifact` are not used |
+| Errors | `*LostExportError` for a replica that must not be exported. `ErrInvalidConfig`: no factory, no `WorkDir` or one that is not empty, `WorkDir` or `Artifact` inside `WALDir`, or a state machine that opened existing data. `ErrInvalidSMType`. `fs.ErrExist`: the artifact or a `DataLossAdmissionFile` is already there. `waldb.ErrNotWALDirectory`. `ErrCanceled` / `ErrTimeout`. Also the errors of the state machine, the store and the files. After an error no artifact is left, unless removing it failed too: the error then says so, and a complete artifact keeps its `DataLossAdmissionFile` |
+| Permission | none in this library; the caller authenticates `AdmittedBy` |
+
+`DataLossAdmission` is the content of `DataLossAdmissionFile`, as JSON:
+
+| Field | JSON | Meaning |
+|---|---|---|
+| `AdmittedBy`, `Reason` | `admitted_by`, `reason` | who admits the loss and why; absent in the facts |
+| `Time` | `time` | when the store was read, in UTC |
+| `DeploymentID`, `ShardID`, `ReplicaID` | `deployment_id`, `shard_id`, `replica_id` | the lost replica |
+| `Cause` | `cause` | how the store shows the loss: `DataLossCommitAboveLog` (`commit above the log`), `DataLossAcknowledgedEntries` (`lost acknowledged entries`), `DataLossRepair` (`repair`) or `DataLossEmptyDirectory` (`empty directory`) |
+| `Index`, `Term` | `index`, `term` | the last entry in the export |
+| `SnapshotIndex` | `snapshot_index` | the replica's snapshot, 0 without one |
+| `CommitIndex` | `commit_index` | the last saved commit index the store can still read; with `Damage` it can be lower than the one that was saved, or 0 |
+| `Damage` | `damage`, with `wal_shard`, `segment_id`, `offset`, `reason` | where the log's damage begins (`WALShard`, `SegmentID`, `Offset`, `Reason`); absent when the log reads to its end. Also set for a last write that a crash interrupted: `Reason` is then empty and `reason` absent, and this alone is no loss |
+| `ArtifactSHA256` | `artifact_sha256` | the hash of the whole artifact file, in hex |
+
+The file and its name are durable before the artifact gets its trailer, and an
+artifact without a trailer cannot be imported. The record is also logged at
+ERROR.
+
+`LostExportError` has `ShardID`, `ReplicaID`, `Refusal` and `Err`, the cause if
+there is one. The `LostExportRefusal` values are in
+[user.md](user.md#export-a-lost-replica), with what to do about each.
 
 ### Import a snapshot
 
@@ -200,7 +262,7 @@ the typed errors `*SnapshotFailedError`, `*SnapshotTooLargeError`,
 `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`,
 `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`,
 `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`,
-`*ImportWireVersionError`, `*ReplicaRetiredError`.
+`*ImportWireVersionError`, `*LostExportError`, `*ReplicaRetiredError`.
 
 ### Events and failure reporting
 

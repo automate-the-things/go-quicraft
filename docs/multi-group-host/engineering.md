@@ -323,6 +323,13 @@ survivors join the restored replica as new replicas (step 6); none of them
 imports. `ImportSnapshot` logs a warning naming this rule on every import with
 a new member list.
 
+**When no survivor is healthy**, no replica can take part in steps 1 and 2. Make
+the artifact with `ExportLostReplica` from the store of a stopped, lost replica
+instead, as [Export a lost replica](../snapshots/user.md#export-a-lost-replica)
+describes, and go on with step 3. There is no boundary `B` then: where steps 5
+and 6 compare with `B`, use the `Index` of the returned record, and keep every
+lost store until the restored data has been checked.
+
 Procedure:
 
 1. **Find the most up-to-date survivor** by `ShardInfo.LastApplied` or its

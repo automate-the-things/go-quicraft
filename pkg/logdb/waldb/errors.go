@@ -33,6 +33,11 @@ var (
 	// help, and the caller must split the record into smaller writes.
 	ErrRecordTooLarge = errors.New("waldb: record exceeds maximum segment size")
 
+	// ErrNotWALDirectory is returned by ReadClosedReplica for a directory
+	// without a WAL format marker. It is no store, or a store that lost the
+	// marker or was written by a build that wrote none.
+	ErrNotWALDirectory = errors.New("waldb: directory holds no WAL format marker")
+
 	// ErrClosed is returned when an operation is attempted on a closed segment.
 	ErrClosed = errors.New("waldb: segment closed")
 

@@ -122,6 +122,94 @@ backup.
 `*SnapshotTooLargeError`. The export does not warn you. If your snapshots can
 exceed 4 GiB, do not rely on export and import as your only backup.
 
+## Export a lost replica
+
+`ExportSnapshot` needs a running shard. When no voter of a shard is healthy,
+`quicraft.ExportLostReplica` makes the artifact from the store of a stopped,
+lost replica instead. It needs no `Host` and starts no replica. go-quicraft ships
+no command for it: call it from a tool of your application, as you do
+`waldb.Repair`.
+
+**The export can lack acknowledged writes.** What lay behind the damage, or only
+on other replicas, is gone. It can also hold a write that was never
+acknowledged, because it takes the whole readable log and not only the committed
+part. The person who admits this is named in the call.
+
+1. Stop every host of the shard, and keep every store as it is until the restored
+   data has been read back. Work before any `waldb.Repair`: a repaired store may
+   no longer show its loss, and the export then refuses it.
+2. Compare the stores. A run without `Artifact` writes nothing and returns the
+   facts:
+
+   ```go
+   facts, err := quicraft.ExportLostReplica(ctx, quicraft.LostExportConfig{
+       WALDir: walDir, ShardID: shardID, ReplicaID: replicaID,
+       DeploymentID: deploymentID,
+       Barrier:      barrier, // unsealed; nil for a store without encryption
+   })
+   // facts.Term, facts.Index, facts.CommitIndex, facts.Cause, facts.Damage
+   ```
+
+   Choose the store with the highest `Term` and, among equal terms, the highest
+   `Index`. A `CommitIndex` above `Index` counts committed entries that this store
+   has lost. With `Damage`, a `CommitIndex` that is not above `Index` does not
+   show that nothing committed was lost: a higher one may have been saved behind
+   the damage.
+3. Export that one, with the factory you pass to `StartShard`:
+
+   ```go
+   rec, err := quicraft.ExportLostReplica(ctx, quicraft.LostExportConfig{
+       WALDir: walDir, ShardID: shardID, ReplicaID: replicaID,
+       DeploymentID:       deploymentID,
+       Barrier:            barrier,
+       Artifact:           "/srv/restore/shard-7/lost.snap", // a new file
+       CreateStateMachine: create,
+       WorkDir:            "/srv/restore/shard-7-work", // empty or missing
+       AdmittedBy:         operator, // the person you authenticated
+       Reason:             "both other hosts burned out",
+   })
+   ```
+
+   Give each export a directory of its own: the record of the admission,
+   `data-loss-admission.json`, is written beside the artifact and never replaces
+   another one. It is on disk before the artifact is complete. The call also
+   returns it and logs it at ERROR. Put it in your application's audit log too:
+   go-quicraft cannot check the name.
+4. Import the artifact with `WithImportMembership` under a **new** replica ID, as
+   the only member, on exactly one host that holds no data for the shard
+   ([Import a snapshot](#import-a-snapshot)). Read the data back, then add the
+   other replicas one at a time under new replica IDs. No replica returns under
+   an old ID.
+5. Remove `WorkDir`. It and the artifact hold application data in plaintext, also
+   when the store was encrypted.
+
+The replica's snapshot is read at the path its record names, so its
+`NodeHostDir` or `DataDir` must be mounted where it was. The store directory must
+be writable, because the call takes the lock a host takes. An on-disk state
+machine must keep its data in the directory its `Open` gets, which is `WorkDir`
+here. One that opens existing data elsewhere is refused with `ErrInvalidConfig`.
+If the shard's snapshots have a barrier of their own (`WithShardBarriers`), pass
+it as `SnapshotBarrier`.
+
+Each refusal is a `*LostExportError` and leaves no artifact:
+
+| `Refusal` | What to do |
+|---|---|
+| `LostExportDirInUse` | a host has the directory open (`ErrDirLocked`); stop it |
+| `LostExportNoLoss` | the store shows no loss. After a repair that proves nothing: use the copy made before it. Otherwise start the replica as usual, and if the shard has lost its majority but this replica is sound, follow the [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum) |
+| `LostExportNothingStored` | the store holds neither a snapshot nor a log entry of this replica; check the IDs, or use another store |
+| `LostExportGap` | entries are missing right above the snapshot, or at the start of the log, or the log is older than the snapshot; use another store or a backup |
+| `LostExportSnapshotDamaged` | the snapshot file is missing or fails its recorded size or hash; use another store or a backup |
+| `LostExportBarrier` | the barrier is missing, sealed or has another key |
+| `LostExportWitness` | a witness holds no application data; use a voter's or an observer's store |
+| `LostExportRetired` | `RemoveData` removed this replica for good |
+| `LostExportNotAdmitted` | `AdmittedBy` or `Reason` is empty |
+
+If the call ends with an error, it removes what it wrote beside the artifact. A
+crash can leave both files; remove them. The import refuses an artifact that is
+not complete. The call never empties `WorkDir`: after any error, and not only
+after a crash, empty it before you run the call again.
+
 ## Import a snapshot
 
 **Read this first.** An import replaces the replica's snapshot, membership and

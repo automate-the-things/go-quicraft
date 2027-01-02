@@ -1789,6 +1789,88 @@ func (e *ImportMembershipUnsafeError) Is(target error) bool {
 	return target == ErrImportMembershipUnsafe
 }
 
+// LostExportRefusal is the reason ExportLostReplica refuses a replica.
+type LostExportRefusal uint8
+
+// The refusals of ExportLostReplica.
+const (
+	// LostExportDirInUse: a host has the store open. Err matches ErrDirLocked.
+	LostExportDirInUse LostExportRefusal = iota + 1
+	// LostExportNoLoss: the store shows no loss. Start the replica, or export
+	// it with Host.ExportSnapshot.
+	LostExportNoLoss
+	// LostExportNothingStored: the store has neither a snapshot nor an entry
+	// of the replica.
+	LostExportNothingStored
+	// LostExportGap: entries are missing between the snapshot and the log, or
+	// at the start of a log without a snapshot.
+	LostExportGap
+	// LostExportSnapshotDamaged: the replica's snapshot is missing or does not
+	// have its recorded size or hash.
+	LostExportSnapshotDamaged
+	// LostExportBarrier: the store or the snapshot is encrypted and the
+	// barrier is missing, sealed or has another key.
+	LostExportBarrier
+	// LostExportWitness: the replica is a witness and holds no commands.
+	LostExportWitness
+	// LostExportRetired: RemoveData has removed the replica for good.
+	LostExportRetired
+	// LostExportNotAdmitted: LostExportConfig.AdmittedBy or Reason is empty.
+	LostExportNotAdmitted
+)
+
+// String describes the refusal.
+func (r LostExportRefusal) String() string {
+	switch r {
+	case LostExportDirInUse:
+		return "a host has the store open"
+	case LostExportNoLoss:
+		return "the store shows no loss; start the replica instead"
+	case LostExportNothingStored:
+		return "the store has neither a snapshot nor an entry of the replica"
+	case LostExportGap:
+		return "entries are missing between the snapshot and the log"
+	case LostExportSnapshotDamaged:
+		return "the snapshot is missing or does not match its record"
+	case LostExportBarrier:
+		return "the data is encrypted and the barrier is missing, sealed or has another key"
+	case LostExportWitness:
+		return "the replica is a witness and holds no commands"
+	case LostExportRetired:
+		return "the replica was removed for good"
+	case LostExportNotAdmitted:
+		return "the export needs the name of the person who admits the loss and a reason"
+	default:
+		return fmt.Sprintf("unknown refusal %d", uint8(r))
+	}
+}
+
+// LostExportError is returned by ExportLostReplica for a replica it does not
+// export. No artifact was written.
+type LostExportError struct {
+	// ShardID is the shard of the refused replica.
+	ShardID uint64
+	// ReplicaID is the refused replica.
+	ReplicaID uint64
+	// Refusal is the reason.
+	Refusal LostExportRefusal
+	// Err is the underlying error, nil when there is none.
+	Err error
+}
+
+// Error names the replica and the reason.
+func (e *LostExportError) Error() string {
+	msg := fmt.Sprintf("quicraft: shard %d replica %d: lost replica export refused: %s",
+		e.ShardID, e.ReplicaID, e.Refusal)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+// Unwrap returns the underlying error, if any.
+func (e *LostExportError) Unwrap() error { return e.Err }
+
 // ImportWireVersionError is returned by Host.ImportSnapshot when the
 // artifact's membership commits the shard to a wire version outside the
 // importing host's wire window (Host.WireWindow). The import is refused

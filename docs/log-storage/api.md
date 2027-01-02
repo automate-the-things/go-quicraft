@@ -339,6 +339,46 @@ segments still returns, beside the error, a `RepairResult` whose
 `*RecoveryError`, the listed removals are not proven durable and may not
 survive a crash: run the repair again before the node is started.
 
+### Read a closed store
+
+```go
+func ReadClosedReplica(dir string, shardID, replicaID uint64, opts ...Option) (ClosedReplica, error)
+
+type ClosedReplica struct {
+    Retired       bool // removed for good; every other field is zero
+    HasSnapshot   bool
+    Snapshot      logdb.Snapshot
+    HasState      bool
+    State         logdb.State
+    HasBootstrap  bool
+    Bootstrap     logdb.Bootstrap
+    HasHold       bool
+    Hold          logdb.LogHold
+    Entries       []logdb.Entry // without a missing index
+    FirstAboveGap uint64        // lowest index above a missing one, or 0
+    Damage        *ClosedReplicaDamage
+}
+type ClosedReplicaDamage struct {
+    ShardIndex int
+    SegmentID  uint64
+    CleanEnd   int64
+    Refusal    error // why Open refuses; nil for an interrupted write
+}
+```
+
+Reads what a store holds for one replica, also a store that `Open` refuses because
+of damage. It writes no record, cuts and deletes nothing, and purges no key. It ends
+where `Repair` would cut, so it returns the same entries before and after a repair.
+`quicraft.ExportLostReplica` is built on it
+([snapshots](../snapshots/user.md#export-a-lost-replica)).
+
+It takes the directory's `LOCK` and is refused with `fsutil.ErrDirLocked` while
+another opener holds it. A directory without a WAL format marker is refused with
+`ErrNotWALDirectory`. Of the options only `WithBarrier` and `WithFS` are used; the
+block size is the one the directory records. A sealed barrier is refused with
+`ErrBarrierContextUnresolved` and a wrong key with `*WALDecryptError`. The entries
+are held in memory.
+
 ### Re-encrypt a WAL
 
 ```go
@@ -435,7 +475,7 @@ Sentinels: `ErrCorruptedRecord`, `ErrMidSegmentCorruption`,
 `ErrNonFinalSegmentCorruption`, `ErrAcknowledgedDataLost`,
 `ErrRecordSequenceRegression`, `ErrUnknownPayloadType`,
 `ErrUnsupportedMembershipVersion`, `ErrUnsupportedSnapshotCompression`,
-`ErrWALFormatMissing`, `ErrWALFormatMalformed`,
+`ErrNotWALDirectory`, `ErrWALFormatMissing`, `ErrWALFormatMalformed`,
 `ErrWALFormatUnsupportedVersion`, `ErrWALGeometryMismatch`,
 `ErrRetiredRegistryMalformed`, `ErrCompactionFloorsMalformed`,
 `ErrBarrierContextUnsupported`,

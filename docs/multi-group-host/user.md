@@ -339,11 +339,10 @@ When the shard has lost its majority, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
 instead. A shard of two voters needs both, so the loss of either one is such a
 case. When no voter is healthy, what a lost replica still holds is the source:
-see [Recover a damaged segment](../log-storage/user.md#recover-a-damaged-segment).
-Planned (#1463): a call for the operator, `ExportLostReplica`, makes the export
-from the store of a
-lost replica without starting it, up to the last entry the store proves, and
-records who admitted the loss in `data-loss-admission.json` beside the export.
+`ExportLostReplica` makes the export from its store without starting it, up to the
+last entry the store proves, and records who admitted the loss in
+`data-loss-admission.json` beside the export
+([Export a lost replica](../snapshots/user.md#export-a-lost-replica)).
 
 ## Read and write
 
@@ -903,7 +902,10 @@ Exactly one host restores: before trying again on another host, stop
 the fresh replica this restore created on the first and remove that replica's
 data (`SyncRemoveData`), including an on-disk state machine's own files
 ([Remove a replica for good](#remove-a-replica-for-good)). Never remove a
-survivor's data.
+survivor's data. The runbook takes its artifact from a healthy survivor. When
+there is none, make it with `ExportLostReplica` from the best of the lost stores
+([Export a lost replica](../snapshots/user.md#export-a-lost-replica)) and import it
+the same way.
 
 ## Upgrade
 
