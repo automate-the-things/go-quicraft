@@ -553,6 +553,71 @@ func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
 	}
 }
 
+// TestEngineView_LostLeadershipDoesNotWaitForTheHostNotice checks the other
+// direction: the host's own view still says that the replica leads, while its
+// raft peer does not lead any more. engineView must not report the leadership
+// that is over.
+func TestEngineView_LostLeadershipDoesNotWaitForTheHostNotice(t *testing.T) {
+	c := newTransferCluster(t)
+	oldLeader, oldTerm := c.agreedLeader(transferWait)
+	h := c.hosts[oldLeader-1]
+	node := h.engine.GetNode(transferShard)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*transferWait)
+	defer cancel()
+
+	leads := func() bool {
+		id, _ := node.LeaderAndTerm()
+		return id == oldLeader
+	}
+	// A paused replica takes no step, so once it is paused without the
+	// leadership its peer stays as it is. Only the engine's node is paused: of a
+	// shard paused by the host, ShardInfo reports no leader.
+	if !waitUntil(transferWait, func() bool {
+		if leads() {
+			_ = h.RequestLeaderTransfer(ctx, transferShard, oldLeader%3+1)
+			return false
+		}
+		if err := h.engine.PauseNode(ctx, node); err != nil {
+			t.Fatalf("PauseNode: %v", err)
+		}
+		if !leads() {
+			return true
+		}
+		h.engine.ResumeNode(node)
+		return false
+	}) {
+		t.Fatalf("replica %d never gave up the leadership", oldLeader)
+	}
+	// No report may arrive after the store below: the last one is that of the
+	// pair the peer now keeps.
+	leaderID, term := node.LeaderAndTerm()
+	ns := testLoadNode(h, transferShard)
+	if !waitUntil(transferWait, func() bool {
+		id, tm, _, _ := ns.leaderTermReady()
+		return id == leaderID && tm == term
+	}) {
+		t.Fatalf("the host never reported leader %d in term %d", leaderID, term)
+	}
+
+	h.updateNodeLeader(transferShard, oldLeader, oldTerm)
+	cached, err := h.ShardInfo(transferShard)
+	if err != nil {
+		t.Fatalf("ShardInfo: %v", err)
+	}
+	if cached.LeaderID != oldLeader || cached.Term != oldTerm || !cached.IsLeader {
+		t.Fatalf("the host's view = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
+			cached.LeaderID, cached.Term, cached.IsLeader, oldLeader, oldTerm)
+	}
+	v, err := engineView(h, transferShard)
+	if err != nil {
+		t.Fatalf("engineView: %v", err)
+	}
+	if v.LeaderID != leaderID || v.Term != term || v.IsLeader {
+		t.Fatalf("engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader false",
+			v.LeaderID, v.Term, v.IsLeader, leaderID, term)
+	}
+}
+
 // requireWitnessRefusesLocalReads checks that every local read on the running
 // witness w returns ErrInvalidOperation without a call to its state machine.
 func requireWitnessRefusesLocalReads(t *testing.T, w *witnessReplicaNode) {
