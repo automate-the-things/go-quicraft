@@ -385,11 +385,34 @@ func (v *bindingRecorder) proved() [][]byte {
 	return out
 }
 
+// sharesBinding reports whether two of the exchanges of one host proved over or
+// accepted the same binding.
+func sharesBinding(exchanges []hookExchange) bool {
+	first := make(map[string]int)
+	for i, e := range exchanges {
+		for _, binding := range [][]byte{e.proved, e.accepted.binding} {
+			if len(binding) == 0 {
+				continue
+			}
+			if j, seen := first[string(binding)]; seen && j != i {
+				return true
+			}
+			first[string(binding)] = i
+		}
+	}
+	return false
+}
+
 // provedConnection returns the proofs v and peer accepted of each other on one
-// connection, if there is a connection on which both did.
+// connection, if there is a connection on which both did. Only the bindings
+// join the two ends, so there is none when two connections of either host share
+// one.
 func (v *bindingRecorder) provedConnection(peer *bindingRecorder) (byV, byPeer acceptedProof, ok bool) {
-	others := peer.recorded()
-	for _, own := range v.recorded() {
+	owns, others := v.recorded(), peer.recorded()
+	if sharesBinding(owns) || sharesBinding(others) {
+		return acceptedProof{}, acceptedProof{}, false
+	}
+	for _, own := range owns {
 		if len(own.proved) == 0 || len(own.accepted.binding) == 0 {
 			continue
 		}
@@ -511,10 +534,18 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 	wantProved := func(name string, hook *bindingRecorder, peer []byte) {
 		t.Helper()
 		var byPeer, byHost acceptedProof
-		if !waitUntil(20*time.Second, func() (ok bool) {
-			byHost, byPeer, ok = hooks[0].provedConnection(hook)
-			return ok
-		}) {
+		shared := func() bool {
+			return sharesBinding(hooks[0].recorded()) || sharesBinding(hook.recorded())
+		}
+		matched := false
+		waitUntil(20*time.Second, func() bool {
+			byHost, byPeer, matched = hooks[0].provedConnection(hook)
+			return matched || shared()
+		})
+		if shared() {
+			t.Fatalf("two connections of host 0 or of the %s peer share a binding", name)
+		}
+		if !matched {
 			t.Fatalf("host 0 and the %s peer did not accept a proof of each other on one connection after the reload", name)
 		}
 		for _, old := range before {
