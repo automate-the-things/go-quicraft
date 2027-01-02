@@ -1171,11 +1171,13 @@ func wantRedactedClose(t *testing.T, err error) {
 }
 
 // exchangeVersion is one version of the exchange: a real end whose hook accepts
-// every peer, and the frames of such an end written and read by hand.
+// every peer, one whose hook judges the peer with verify, and the frames of such
+// an end written and read by hand.
 type exchangeVersion struct {
-	name   string
-	real   func(dialer bool) exchangeSide
-	frames func(s *quic.Stream, dialer bool) error
+	name    string
+	real    func(dialer bool) exchangeSide
+	judging func(dialer bool, verify func(ctx context.Context) error) exchangeSide
+	frames  func(s *quic.Stream, dialer bool) error
 }
 
 func exchangeVersions() []exchangeVersion {
@@ -1188,6 +1190,12 @@ func exchangeVersions() []exchangeVersion {
 		{
 			name: "version 1",
 			real: func(dialer bool) exchangeSide { return hooked(proves, dialer) },
+			judging: func(dialer bool, verify func(ctx context.Context) error) exchangeSide {
+				return hooked(hookFunc{
+					prove:  proves.prove,
+					verify: func(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error { return verify(ctx) },
+				}, dialer)
+			},
 			frames: func(s *quic.Stream, dialer bool) error {
 				if !dialer {
 					if _, err := readPeerProofFrame(s, DefaultWireWindow()); err != nil {
@@ -1205,6 +1213,16 @@ func exchangeVersions() []exchangeVersion {
 		{
 			name: "version 2",
 			real: func(dialer bool) exchangeSide { return authenticated(authenticates, dialer) },
+			judging: func(dialer bool, verify func(ctx context.Context) error) exchangeSide {
+				return authenticated(aroundAuth{inner: authenticates, around: func(ctx context.Context, call string, next func() ([]byte, error)) ([]byte, error) {
+					if call == callVerify {
+						if err := verify(ctx); err != nil {
+							return nil, err
+						}
+					}
+					return next()
+				}}, dialer)
+			},
 			frames: func(s *quic.Stream, dialer bool) error {
 				if !dialer {
 					if _, err := receiveRequest(s); err != nil {
@@ -1376,9 +1394,53 @@ func TestPeerExchange_StreamNeverEndedTimesOut(t *testing.T) {
 	})
 }
 
+// TestPeerExchange_DialerVerifyAfterTheAcceptorIsDone: the acceptor's time limit
+// does not run while the dialer judges the acceptor's last frame. The dialer's
+// Verify returns only once the acceptor's side of the exchange has, and the
+// acceptor has the shorter limit, so an acceptor that waited for that call would
+// time out. Whatever the dialer then decides is its own to report: the acceptor
+// has accepted it.
+func TestPeerExchange_DialerVerifyAfterTheAcceptorIsDone(t *testing.T) {
+	for _, v := range exchangeVersions() {
+		for _, refused := range []error{nil, errors.New("refused by the dialer")} {
+			t.Run(fmt.Sprintf("%s/refused=%v", v.name, refused != nil), func(t *testing.T) {
+				acceptorDone := make(chan struct{})
+				dial := v.judging(true, func(ctx context.Context) error {
+					select {
+					case <-acceptorDone:
+						return refused
+					case <-ctx.Done():
+						return fmt.Errorf("the acceptor is not done: %w", ctx.Err())
+					}
+				})
+				accept := func(ctx context.Context, conn *quic.Conn) error {
+					defer close(acceptorDone)
+					ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					defer cancel()
+					return v.real(false)(ctx, conn)
+				}
+				dErr, aErr := runExchange(t, 10*time.Second, dial, accept)
+				if aErr != nil {
+					t.Fatalf("acceptor: %v (dialer: %v)", aErr, dErr)
+				}
+				if refused == nil {
+					if dErr != nil {
+						t.Fatalf("dialer: %v", dErr)
+					}
+					return
+				}
+				wantReason(t, "dialer", dErr, PeerVerificationHookRefused)
+				if !errors.Is(dErr, refused) {
+					t.Fatalf("dialer: %v, want the hook's own error", dErr)
+				}
+			})
+		}
+	}
+}
+
 // TestPeerExchange_RefusedAfterTheLastFrame: a dialer that refuses the
-// acceptor's last frame does so while the acceptor waits for the end of the
-// stream. The acceptor accepted the dialer and reports no refusal of its own. A
+// acceptor's last frame can close the connection while the acceptor still waits
+// for the end of the stream. The acceptor accepted the dialer and reports no refusal of its own. A
 // dialer refused at the same point was not admitted, and reports that.
 func TestPeerExchange_RefusedAfterTheLastFrame(t *testing.T) {
 	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
