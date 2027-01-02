@@ -720,7 +720,7 @@ explicit chunking state.
 
 ### Witness replication behavior
 
-Witnesses are voting members that do not store full log entries. During
+Witnesses are voting members that store no application commands. During
 `broadcastAppend` the leader sends `Replicate` to remotes and observers, and
 metadata-only `Replicate` to witnesses via `sendWitnessAppend`:
 
