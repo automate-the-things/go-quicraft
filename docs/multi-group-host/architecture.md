@@ -190,7 +190,7 @@ Client
   | h.SyncRead(ctx, shardID, query)
   v
 Host.ReadIndex()
-  | Witnesses rejected (ErrInvalidOperation): they store no log data
+  | Witnesses rejected (ErrInvalidOperation): they store no application commands
   | Paused shard (ErrShardPaused), sealed barrier (ErrBarrierSealed)
   | Refused at once with ErrShardFailed if the failure latch has tripped
   | readKey = nextRequestKey()
@@ -497,7 +497,8 @@ Three replica roles:
   `IsObserver` is only the initial hint. The committed membership decides, so an
   observer whose `AddNode` promotion commits becomes a voter in place, with no
   restart.
-- **Witness** (`Config.IsWitness`): votes but stores no log data. It cannot
+- **Witness** (`Config.IsWitness`): votes but stores no application commands,
+  only the index and term of those entries. It cannot
   propose or serve a ReadIndex (`ErrInvalidOperation`), and it is never
   promoted.
 

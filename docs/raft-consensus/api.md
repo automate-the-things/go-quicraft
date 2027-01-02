@@ -86,7 +86,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 
 | | |
 |---|---|
-| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data), on a replica whose configured witness role disagrees with the membership, and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no application commands), on a replica whose configured witness role disagrees with the membership, and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none |
 
 `ErrReadIndexNotReady` means this replica has not yet seen an entry of the

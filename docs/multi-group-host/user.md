@@ -248,7 +248,7 @@ entry of its own term, gets `ErrRejected`: retry it.
 |---|---|
 | add a voter | `SyncRequestAddNodeWithIdentity` |
 | add an observer (replicates, does not vote) | `SyncRequestAddObserverWithIdentity` |
-| add a witness (votes, stores no data) | `SyncRequestAddWitnessWithIdentity` |
+| add a witness (votes, stores no application commands) | `SyncRequestAddWitnessWithIdentity` |
 | promote an observer to voter | `SyncRequestAddNodeWithIdentity` with the same replica ID, address and identity |
 | remove a replica | `SyncRequestRemoveNode` (async form: `RequestRemoveNode`) |
 | move leadership | `RequestLeaderTransfer(ctx, shardID, target)`; the target must be a voter |

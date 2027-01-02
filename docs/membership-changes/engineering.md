@@ -538,7 +538,7 @@ Per shard, on `config.Config`:
 |---|---|---|
 | `OrderedConfigChange` | `*bool`, nil = **true** | not consulted outside `pkg/config`; one config change in flight is enforced unconditionally |
 | `IsObserver` | `false` | this replica starts as an observer: replicates but does not vote. Initial hint only: the committed membership decides from the moment it names the replica |
-| `IsWitness` | `false` | this replica votes but stores no log data |
+| `IsWitness` | `false` | this replica votes but stores no application commands, only the index and term of those entries |
 | `Witness` | `WitnessConfig{}` | `MaxWitnesses` and `RequireFullReplicaMajority`; bootstrap seed only |
 
 `IsObserver` and `IsWitness` are **mutually exclusive**. `IsWitness` is binding;

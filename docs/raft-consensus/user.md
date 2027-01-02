@@ -270,7 +270,7 @@ reads are waiting.
 **`ErrDropped`**: the shard's proposal queue was full. Retry with back-off.
 
 **`ErrInvalidOperation` on a propose or a read**: the replica is a witness.
-Witnesses vote but store no log data, so they cannot propose or serve a read.
+Witnesses vote but store no application commands, so they cannot propose or serve a read.
 A replica whose configured witness role disagrees with the membership refuses
 both the same way.
 From `SyncReadBuf` or `StaleReadBuf` on another replica, it means that the state
