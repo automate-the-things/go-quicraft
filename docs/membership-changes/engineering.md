@@ -652,6 +652,9 @@ does not trust every member alike sets `WithMemberAdmission`.
   after it accepted it. A forwarded entry that carries the compression flag,
   another reserved bit or a type only a replica writes is taken out unasked and
   never decompressed; without a check, Raft refuses it (`ErrReservedEntryType`).
+- An error, a panic and a `runtime.Goexit` in the check each refuse the entry it
+  was asked about and no other. The check runs on a helper goroutine while the
+  receive path waits for it.
 - A refused entry is taken out of its message and the others go on in order. A
   message left empty still goes on, because it wakes a leader from quiesce. The
   proposer is told nothing and sees its own deadline.
