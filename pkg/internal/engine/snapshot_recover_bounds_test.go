@@ -116,6 +116,8 @@ func installSnapshotIntoLog(t *testing.T, node *Node, peer *raft.Peer, index, te
 	}
 	node.raftMu.Lock()
 	defer node.raftMu.Unlock()
+	// The replica voted for 2, the leader that sends it the snapshot.
+	voteForLeader(t, peer, term, 2)
 	if err := peer.Handle(msg); err != nil {
 		t.Fatalf("install snapshot into raft log: %v", err)
 	}
@@ -283,6 +285,8 @@ func TestSnapshotPool_Recovery_WaitsForInstallBeforeGatingStepWorker(t *testing.
 			Membership: proto.Membership{Addresses: map[uint64]string{node.ReplicaID(): "127.0.0.1:0", 2: "127.0.0.1:1"}},
 		},
 	}
+	// The replica voted for 2, the leader that sends it the snapshot.
+	voteForLeader(t, peer, 7, 2)
 	if err := peer.Handle(installMsg); err != nil {
 		node.raftMu.Unlock()
 		t.Fatalf("install snapshot into raft log: %v", err)

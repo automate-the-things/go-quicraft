@@ -52,6 +52,8 @@ func newPiggybackFollower(t *testing.T, ldb *testLogDB, shardID, replicaID uint6
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
+	// Every user replicates from leader 2 at term 1.
+	voteForLeader(t, peer, 1, 2)
 	return peer, lr
 }
 

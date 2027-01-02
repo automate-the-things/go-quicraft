@@ -167,6 +167,7 @@ func TestHeartbeat_FirstContactAfterElectionStillInstallsTheLeader(t *testing.T)
 
 	r := newTestRaftPreVoteDisabled(1)
 	r.becomeFollower(7, noLeader)
+	votedForLeader(r, 7, 3)
 	r.drainMessages()
 
 	if err := r.step(proto.Message{

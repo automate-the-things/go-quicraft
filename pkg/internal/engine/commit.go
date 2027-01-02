@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"fmt"
 	"log/slog"
 	"runtime"
 	"sync"
@@ -495,6 +496,13 @@ func (w *commitWorker) processBatch() {
 	// mode (logdb == nil), skip the conversion entirely to avoid
 	// allocating logdb.Entry slices and copying fields that will
 	// never be persisted.
+	// A log hold is durable before the SaveState of its update: an update
+	// whose hold was not saved leaves the batch (saveBatchLogHolds).
+	if !w.saveBatchLogHolds() {
+		w.batchUnpersisted = false
+		observe()
+		return
+	}
 	cancelled, saveErr := w.saveBatch()
 	if cancelled {
 		// Shutdown fired during the retry backoff. The batch was never
@@ -528,6 +536,7 @@ func (w *commitWorker) processBatch() {
 	// The latency spans from step worker Update production to SaveState
 	// completion; it is reported only once the batch is settled (observe).
 	persistedAt = time.Now()
+	w.endLogHolds()
 
 	// Send ordered messages now that state is persisted to stable
 	// storage. These include VoteResp, HeartbeatResp, ReplicateResp,
@@ -616,6 +625,108 @@ func (w *commitWorker) saveBatch() (cancelled bool, saveErr error) {
 		}
 	}
 	return false, saveErr
+}
+
+// logHoldUnsupported refuses the update of a replica that must be held on a
+// LogDB without logdb.LogHoldStore: the hold cannot be made durable, so the
+// replica's shard fails rather than run unheld.
+type logHoldUnsupported struct {
+	shardID   uint64
+	replicaID uint64
+}
+
+func (e *logHoldUnsupported) Error() string {
+	return fmt.Sprintf("shard %d replica %d must be held, but the log store cannot save a log hold",
+		e.shardID, e.replicaID)
+}
+
+// RefusedShard makes the refusal a shard refusal: no retry changes it.
+func (e *logHoldUnsupported) RefusedShard() uint64 { return e.shardID }
+
+// saveLogHold saves the log hold u carries, retried as SaveState is. It
+// runs before the SaveState of the same update.
+func (w *commitWorker) saveLogHold(u *proto.Update) error {
+	store, ok := w.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return &logHoldUnsupported{shardID: u.ShardID, replicaID: u.ReplicaID}
+	}
+	hold := logdb.LogHold{Index: u.LogHold.Index, Term: u.LogHold.Term, Cause: u.LogHold.Cause}
+	var err error
+	for attempt := range saveStateMaxRetries {
+		err = store.SaveLogHold(u.ShardID, u.ReplicaID, hold)
+		if err == nil || w.isSealedSaveErr(err) || isShardRefusal(err) {
+			return err
+		}
+		if attempt < saveStateMaxRetries-1 && w.retryWait(attempt) {
+			return err
+		}
+	}
+	return err
+}
+
+// saveBatchLogHolds saves the log hold of every batch update that carries
+// one, before the batch's SaveState. An update whose hold was not saved is
+// settled as a refused SaveState is (settleBatchSaveErrs) and leaves the
+// batch, its ordered messages with it. It reports whether any update is
+// left. A batch without a hold costs one pass over its updates.
+func (w *commitWorker) saveBatchLogHolds() bool {
+	if w.logdb == nil {
+		return true
+	}
+	first := -1
+	for i := range w.batch {
+		if w.batch[i].LogHold.Index != 0 {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return true
+	}
+	failed := false
+	w.saveErrs = w.saveErrs[:0]
+	for i := range w.batch {
+		var err error
+		if i >= first && w.batch[i].LogHold.Index != 0 {
+			if err = w.saveLogHold(&w.batch[i]); err != nil {
+				err = shardCause(err, w.batch[i].ShardID)
+				failed = true
+			}
+		}
+		w.saveErrs = append(w.saveErrs, err)
+	}
+	if !failed {
+		clear(w.saveErrs)
+		w.saveErrs = w.saveErrs[:0]
+		return true
+	}
+	return w.settleBatchSaveErrs()
+}
+
+// endLogHolds ends the log hold of every batch update that asks for it, once
+// the batch's SaveState returned: the entries are durable. An end that was
+// not written is taken off its update, so the peer keeps the replica held
+// and asks again (Peer.Commit).
+func (w *commitWorker) endLogHolds() {
+	if w.logdb == nil {
+		return
+	}
+	for i := range w.batch {
+		u := &w.batch[i]
+		if !u.LogHoldEnd {
+			continue
+		}
+		store, ok := w.logdb.(logdb.LogHoldStore)
+		if !ok {
+			u.LogHoldEnd = false
+			continue
+		}
+		if err := store.ClearLogHold(u.ShardID, u.ReplicaID); err != nil {
+			slog.Warn("log hold end not saved; the replica stays held",
+				"shard", u.ShardID, "replica", u.ReplicaID, "error", err)
+			u.LogHoldEnd = false
+		}
+	}
 }
 
 // commitBatchItem commits one persisted batch update to its owning node and
@@ -1423,6 +1534,13 @@ func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 		ReplicaID: piggyback.ReplicaID,
 		State:     protoStateToLogDB(&piggyback.State),
 	}}
+	if piggyback.LogHold.Index != 0 {
+		// The hold is durable before the hard state; its failure is
+		// settled as a failed SaveState is (executePiggyback).
+		if err := w.saveLogHold(piggyback); err != nil {
+			return shardCause(err, piggyback.ShardID)
+		}
+	}
 	var saveErr error
 	for attempt := range saveStateMaxRetries {
 		saveErr = w.logdb.SaveState(stateUpdate)

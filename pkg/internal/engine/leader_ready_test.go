@@ -217,6 +217,15 @@ func TestStepWorker_LeaderReady_SameLeaderReelectedAtHigherTerm(t *testing.T) {
 	f.cycle()
 	f.assertEvents(updated(1, t1), ready(1, t1))
 
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := f.peer.Handle(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
 	// Deposed by replica 2 leading a higher term, then re-elected.
 	if err := f.peer.Handle(proto.Message{
 		Type: proto.Heartbeat, From: 2, To: 1, Term: t1 + 1,

@@ -57,6 +57,9 @@ func newTestRaftQuiesce(replicaID uint64) *raft {
 func followerWithKnownLeader(t *testing.T, term uint64) *raft {
 	t.Helper()
 	r := newTestRaft(2)
+	// A log past the bootstrap entry: an empty-log replica does not follow a
+	// leader it did not vote for, and this follower has no vote.
+	r.log.append(makeEntries(1, 3, 1))
 	if err := r.step(proto.Message{
 		Type: proto.Heartbeat,
 		From: 1,
@@ -728,6 +731,7 @@ func TestRaft_QuiesceMessage_HonouredWhenEnabled(t *testing.T) {
 	if !r.quiesce.enabled {
 		t.Fatal("precondition: quiesce must be enabled")
 	}
+	votedForLeader(r, 5, 1)
 	if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: 5}); err != nil {
 		t.Fatalf("heartbeat step: %v", err)
 	}
