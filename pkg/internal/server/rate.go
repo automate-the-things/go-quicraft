@@ -21,13 +21,20 @@ import "sync/atomic"
 
 // DefaultReportInterval is the follower report interval, in ticks, an
 // InMemRateLimiter assumes until SetReportInterval names the real one.
-// A follower sends its size once per election timeout; a report is kept
-// for two intervals, so one lost report does not drop it.
+// A follower sends its size once per election timeout.
 const DefaultReportInterval uint64 = 10
 
+// ReportLifetime is the number of report intervals a follower report is kept
+// without an update, so one lost report does not drop it. A report is dropped
+// only when it is older than that (gc compares strictly), so of the reports
+// that follow it one interval apart, exactly this many reach the leader while
+// it still counts. A quiesced follower that fell below the release level
+// therefore sends this many reports before it is silent.
+const ReportLifetime = 2
+
 // gcTick is the number of ticks a follower report is kept at the default
-// report interval: two intervals.
-const gcTick = 2 * DefaultReportInterval
+// report interval.
+const gcTick = ReportLifetime * DefaultReportInterval
 
 // ChangeTickThreshold is the number of ticks a rate limit state must
 // outlast before the next transition, preventing thrashing when load
@@ -199,7 +206,7 @@ func NewInMemRateLimiter(maxSize uint64) *InMemRateLimiter {
 }
 
 // SetReportInterval sets the follower report interval in ticks. A
-// follower report is kept for two intervals; 0 selects
+// follower report is kept for ReportLifetime intervals; 0 selects
 // DefaultReportInterval. Called by the owning raft goroutine.
 func (r *InMemRateLimiter) SetReportInterval(ticks uint64) {
 	if ticks == 0 {
@@ -346,13 +353,18 @@ func (r *InMemRateLimiter) countedBytes() uint64 {
 }
 
 // BelowRelease reports whether sz is a size a limited replica is released
-// at: less than 70% of the limit, or nothing at all, which releases under any
-// limit, however small. It is the one definition of the release level: the
-// limiter applies it to the largest counted size, and a quiesced follower to
-// its own, to know when the leader needs no further report from it. Safe for
-// concurrent access.
+// at: less than 70% of the limit. A replica that holds nothing is below the
+// level of any limit, however small. It is the one definition of the release
+// level: the limiter applies it to the largest counted size, and a quiesced
+// follower to its own, to know when its last reports to the leader begin
+// (ReportLifetime). Safe for concurrent access.
 func (r *InMemRateLimiter) BelowRelease(sz uint64) bool {
-	return sz == 0 || sz < r.rl.maxSize*7/10
+	// 70% of the limit, rounded up: a whole number of bytes is below the
+	// exact value if and only if it is below the next whole number. The
+	// limit is divided first, because seven times it can pass the uint64
+	// maximum.
+	tens, rest := r.rl.maxSize/10, r.rl.maxSize%10
+	return sz < tens*7+(rest*7+9)/10
 }
 
 // limitedBy performs the raw threshold check on the largest counted size
@@ -367,9 +379,10 @@ func (r *InMemRateLimiter) limitedBy(maxSz uint64) bool {
 	return maxSz > r.rl.maxSize
 }
 
-// gc removes follower states not updated within two report intervals.
+// gc removes follower states not updated within ReportLifetime report
+// intervals.
 func (r *InMemRateLimiter) gc() {
-	ttl := 2 * r.reportInterval
+	ttl := ReportLifetime * r.reportInterval
 	for id, fs := range r.followerSizes {
 		if r.tick-fs.tick > ttl {
 			delete(r.followerSizes, id)
