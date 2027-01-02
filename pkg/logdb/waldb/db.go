@@ -388,7 +388,7 @@ type DB struct {
 	// writeGateLocked. Tests set it before any writer runs, to learn that a
 	// writer is past a gate without sleeping; it is nil otherwise.
 	gateHook func(gateStage)
-	// poisonHook, when set, is called by poison before it sets the flag.
+	// poisonHook, when set, is called by setPoisoned before it sets the flag.
 	// Tests set it before any writer runs, to hold the poison step and see
 	// what another writer does meanwhile; it is nil otherwise.
 	poisonHook func(cause error)
@@ -412,16 +412,30 @@ var errDirFlushDidNotReturn = errors.New("waldb: a directory flush ended without
 // that did not return. Idempotent; the first call logs the cause at Error
 // level. The flag is set before the log call, which may not return.
 func (db *DB) poison(cause error) {
+	if db.setPoisoned(cause) {
+		db.logPoisoned(cause)
+	}
+}
+
+// setPoisoned is poison without the log call, for a goroutine in which no log
+// handler of the application may run. It reports whether this call set the
+// flag: then the cause is the first one, and someone has to log it
+// (logPoisoned).
+func (db *DB) setPoisoned(cause error) bool {
 	if db.poisonHook != nil {
 		db.poisonHook(cause)
 	}
-	if db.poisoned.CompareAndSwap(false, true) {
-		slog.Error("waldb: fsync failure — poisoning database (fail-stop); "+
-			"all further writes will be refused, restart required",
-			"dir", db.dir,
-			"error", cause,
-		)
-	}
+	return db.poisoned.CompareAndSwap(false, true)
+}
+
+// logPoisoned logs the cause of the stop. The caller holds the true result of
+// setPoisoned, so the stop is logged once.
+func (db *DB) logPoisoned(cause error) {
+	slog.Error("waldb: fsync failure — poisoning database (fail-stop); "+
+		"all further writes will be refused, restart required",
+		"dir", db.dir,
+		"error", cause,
+	)
 }
 
 // writeGate returns the error that must abort a write operation: ErrClosed
@@ -4679,6 +4693,9 @@ type shardSyncResult struct {
 	latency time.Duration
 	synced  bool
 	err     error
+	// stopped reports that this sync's failure stopped the DB. The receiver
+	// logs the stop.
+	stopped bool
 }
 
 // syncDirtyShardsLocked fsyncs every dirty shard's active segment to stable
@@ -4691,13 +4708,15 @@ type shardSyncResult struct {
 // and the go statement establishes happens-before from the Phase 1 writes, so
 // the concurrent syncs are race-free.
 //
-// The first failed sync poisons the DB as soon as its result arrives: the other
-// syncs may take long, and no writer of another shard may get through
-// meanwhile. The stop logs, so a log handler of the application runs here, in
-// the goroutine of SaveState and after the flag is set; it may end that
-// goroutine. Every other sync is waited for even then, before the caller
-// releases the locks. No metrics collector is called: each shard's latency is
-// queued (pendingFsync) and SaveState observes it once the batch is settled.
+// The first failed sync poisons the DB in its own goroutine, before its result
+// is sent: the other syncs and the goroutine of SaveState may take long, and no
+// writer of another shard may get through meanwhile. The log call of the stop
+// runs a log handler of the application, so it is made here, in the goroutine
+// of SaveState; it may end that goroutine. Every other sync is waited for even
+// then, before the caller releases the locks. No metrics collector is called:
+// each shard's latency is queued (pendingFsync) and SaveState observes it once
+// the batch is settled. The error returned is the cause of the stop, or the
+// first one received when the DB was stopped already.
 func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
@@ -4719,14 +4738,17 @@ func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, d
 		// Parallel sync across shards — each fdatasync runs concurrently.
 		// The goroutines call no metrics collector and no log handler: a
 		// panic of one would end the process instead of reaching the caller
-		// of SaveState. The result is sent in a defer, so this loop ends even
-		// when a file system ends the goroutine inside the sync.
+		// of SaveState. The stop and the send are deferred, so both happen
+		// even when a file system ends the goroutine inside the sync.
 		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
 					r := shardSyncResult{shard: s, err: errWriteDidNotReturn}
 					defer func() {
+						if r.err != nil {
+							r.stopped = db.setPoisoned(r.err)
+						}
 						resCh <- r
 						if db.syncHook != nil {
 							db.syncHook(syncSent)
@@ -4737,7 +4759,7 @@ func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, d
 			}
 		}
 		received := 0
-		receive := func() error {
+		receive := func() shardSyncResult {
 			if db.syncHook != nil {
 				db.syncHook(syncReceive)
 			}
@@ -4746,18 +4768,21 @@ func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, d
 			if r.synced {
 				r.shard.pendingFsync = append(r.shard.pendingFsync, r.latency)
 			}
-			return r.err
+			return r
 		}
 		defer func() {
 			for received < dirtyCount {
-				_ = receive() // the DB is poisoned already
+				_ = receive() // the log call of the stop did not return
 			}
 		}()
 		var firstErr error
 		for range dirtyCount {
-			if err := receive(); err != nil && firstErr == nil {
-				firstErr = err
-				db.poison(err)
+			r := receive()
+			if r.stopped || firstErr == nil {
+				firstErr = r.err
+			}
+			if r.stopped {
+				db.logPoisoned(r.err)
 			}
 		}
 		return firstErr
