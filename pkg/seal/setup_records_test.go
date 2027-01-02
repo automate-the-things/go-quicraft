@@ -396,8 +396,13 @@ func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 // notResolvedFurther stands in a record for a member that is not resolved.
 const notResolvedFurther = "(logged form not resolved further)"
 
-// logValueLimit is the number of LogValue calls along one path.
-const logValueLimit = 100
+// logValueLimit is the number of LogValue calls along one path, and
+// logValuesAfterCut the number of all calls after the first member that is not
+// resolved. They are numbers here so that a change of a limit fails a test.
+const (
+	logValueLimit     = 100
+	logValuesAfterCut = 1000
+)
 
 // formError is an error whose logged form is what form returns. It counts the
 // calls and ends by itself at the call after the last one it allows, so that a
@@ -674,17 +679,19 @@ func TestProbeRecordLimitsLogValueCalls(t *testing.T) {
 }
 
 // TestProbeRecordEndsForABranchingForm pins that a logged form whose every group
-// holds two new errors ends as well, and that a member beside one without an end
-// is still resolved.
+// holds two new errors ends after the calls of the first path and those allowed
+// after it, that the last member of the outermost group is not resolved then, and
+// that a member beside one without an end is still resolved.
 func TestProbeRecordEndsForABranchingForm(t *testing.T) {
-	const last = 50 * logValueLimit
+	const want = logValueLimit + logValuesAfterCut
 	calls := 0
-	records := probeRecords(t, &newValueError{width: 2, last: last, calls: &calls})
-	if len(records) != 3 || !strings.Contains(records[0], notResolvedFurther) {
-		t.Errorf("%d records, want 3, the first with %q:\n%s", len(records), notResolvedFurther, shorten(records[0]))
+	records := probeRecords(t, &newValueError{width: 2, last: 2 * want, calls: &calls})
+	if len(records) != 3 || !strings.Contains(records[0], "] next="+notResolvedFurther+`]" consequence=`) {
+		t.Errorf("%d records, want 3, the first with %q as the last member of the outermost group:\n%s",
+			len(records), notResolvedFurther, shorten(records[0]))
 	}
-	if calls > last {
-		t.Errorf("LogValue ran more than %d times", last)
+	if calls != want {
+		t.Errorf("LogValue ran %d times, want %d", calls, want)
 	}
 
 	calls = 0
@@ -700,14 +707,23 @@ func TestProbeRecordEndsForABranchingForm(t *testing.T) {
 }
 
 // TestProbeRecordKeepsAFiniteForm pins that every member of a finite logged form
-// is resolved: the same error twice side by side, and the innermost member of
-// more nested groups than the limit on LogValue calls.
+// is resolved: the same error twice side by side, more members than the LogValue
+// calls allowed after one that is not resolved, and the innermost member of more
+// nested groups than the limit on LogValue calls.
 func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 	shared := &formError{last: 2, form: func(*formError) slog.Value {
 		return slog.GroupValue(slog.Any("cause", &redactedError{}))
 	}}
 	twice := &formError{last: 1, form: func(*formError) slog.Value {
 		return slog.GroupValue(slog.Any("a", shared), slog.Any("b", shared))
+	}}
+	const members = 2 * logValuesAfterCut
+	wide := &formError{last: 1, form: func(*formError) slog.Value {
+		group := make([]slog.Attr, members)
+		for i := range group {
+			group[i] = slog.Any("m", &redactedError{})
+		}
+		return slog.GroupValue(group...)
 	}}
 	const depth = 3 * logValueLimit
 	deep := &formError{last: 1, form: func(*formError) slog.Value { return nestedGroups(depth) }}
@@ -717,6 +733,7 @@ func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 		want  string
 	}{
 		{"side by side", twice, "[a=[cause=the text for logs] b=[cause=the text for logs]]"},
+		{"many members", wide, "[" + strings.Repeat("m=the text for logs ", members-1) + "m=the text for logs]"},
 		{"deep groups", deep, strings.Repeat("[in=", depth) + "the text for logs" + strings.Repeat("]", depth)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
