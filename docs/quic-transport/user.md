@@ -370,13 +370,16 @@ own one sent back to you, can pass.
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
-- **Stay well inside the dial timeout.** The whole exchange shares one
-  5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
-  `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
-  another. A signer that takes more than about 2.5 seconds refuses every peer
-  (`PeerVerificationTimedOut`). With a `PeerAuthenticator` both ends' `Begin`,
-  `Request`, `Authenticate` and `Verify` share that same timeout, over two
-  round trips. A node that restarts makes one proof, or one request and one
+- **Stay well inside the dial timeout.** Each end has a 5-second timeout of its
+  own. The dialer's starts with the dial and covers everything: the handshake,
+  the dialer's `Prove`, the acceptor's `Verify`, the acceptor's `Prove` and the
+  dialer's `Verify`, one after another. The acceptor's starts when it accepts
+  the connection, after the handshake, and covers the same calls except the
+  dialer's `Verify`. A signer that takes more than about 2.5 seconds refuses
+  every peer (`PeerVerificationTimedOut`). With a `PeerAuthenticator` the
+  dialer's timeout covers both ends' `Begin`, `Request`, `Authenticate` and
+  `Verify`, over two round trips, and the acceptor's covers all of them except
+  the dialer's `Verify`. A node that restarts makes one proof, or one request and one
   authenticator, for each peer in each direction at once, so measure your hook
   under that load.
 - **Checked once per connection.** A proof is not checked again while the
@@ -388,7 +391,9 @@ own one sent back to you, can pass.
 - **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
   fires; each event carries a `*quicraft.PeerVerificationError` naming the
   peer, the direction, the reason and the hook's own error. The peer is told
-  only that it was refused.
+  only that it was refused. The dialer's `Verify` is the last call, after the
+  acceptor has accepted the dialer: when it refuses, the event fires on the
+  dialer only, and the acceptor sees the connection close.
 
 `NewHost` refuses a nil hook (`ErrNilPeerVerifier`,
 `ErrNilPeerAuthenticator`), both hooks together (`ErrPeerHookConflict`) and a

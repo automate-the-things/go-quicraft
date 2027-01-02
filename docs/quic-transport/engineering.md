@@ -372,6 +372,19 @@ carries the messages and never reads them:
 
 Both versions:
 
+- **The end of the stream.** Each end closes its side of the stream right after
+  its last frame and, before the exchange passes, reads the other side to its
+  end (`finish`). The dialer's last frame comes before its last `Verify`, so it
+  closes before that call and reads the end after it; the acceptor closes after
+  all its hook calls. So neither end waits for a hook of the other once it has
+  the other's last frame, and the acceptor's time limit does not cover the
+  dialer's last `Verify`. A byte after the last frame is refused, and so is a
+  frame its sender ended the stream inside (`PeerVerificationNoProof`).
+- **A refusal by the dialer comes last.** The acceptor has accepted the dialer
+  by the time the dialer calls its last `Verify`. When that call refuses, the
+  dialer reports the refusal and closes the connection with `QUICErrPeerProof`.
+  The acceptor reports no refusal: its exchange has passed, or passes when the
+  close reaches it while it still waits for the end of the stream.
 - **Dial side.** `dialAndPool` runs it after the identity check and before the
   connection enters the pool or the heartbeat stream is opened, under the
   dial's own `DialTimeout` context. A refusal returns a `DialError` wrapping the
@@ -412,7 +425,11 @@ Both versions:
   `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
   `conn.Context()`, never by an error's text, and only for a step that was
   waiting for the peer's message or ran out of time; a message that arrived and
-  failed, a malformed frame and this side's own hook failing stay refusals.
+  failed, a malformed frame, a frame cut short by the end of the stream rather
+  than of the connection, and this side's own hook failing stay refusals. A
+  stream that ended before the first byte of a frame is a lost connection when
+  the connection has ended too, and a refusal while it is open: a host without a
+  hook that is stopping ends the stream so.
   A close by the peer with `QUICErrPeerProof` is the peer refusing this host
   and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
   kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
