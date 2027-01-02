@@ -311,7 +311,8 @@ func TestLoggedCauseWritesAsSlog(t *testing.T) {
 		slog.Bool("bool", true), slog.Duration("duration", time.Second), slog.Time("time", time.Unix(7, 7).UTC()),
 		slog.Any("nil", nil), slog.Any("slice", []any{1, "a", nil}), slog.Any("error", errors.New("text")),
 		slog.Any("nil pointer", (*epochReadingError)(nil)), slog.Any("panics", &panickingError{"no text"}),
-		slog.Group("group", slog.String("", "no key"), slog.Group("inner", slog.Int("a b", 1), slog.Int("c", 2))),
+		slog.Group("group", slog.String("", "no key"), slog.Group("inner", slog.Int("a b", 1), slog.Int("c", 2)),
+			slog.Any("panics twice", &panickingError{&panickingError{"no text"}})),
 	}
 	for _, a := range append(plain, slog.Attr{Key: "all", Value: slog.GroupValue(plain...)}) {
 		if got, want := text(a.Value), a.Value.String(); got != want {
