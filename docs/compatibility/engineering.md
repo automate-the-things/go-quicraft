@@ -627,7 +627,8 @@ as a new record type, adds a row here and a fixture in the same commit.
 exported API of every public package of the root module and
 `contrib/dragonboat` with the last release or candidate tag. A public package is any
 non-`main` package outside an `internal/` or `test/` directory. The base is the
-nearest `v*` tag reachable from `HEAD` that is not an `-alpha`, or `API_BASE`.
+nearest `v*` tag reachable from `HEAD` that is not an `-alpha` unless
+`API_BASE` supplies an exact tag name.
 The `v1.0.N-alpha` tags are cut automatically from `main`, so an alpha already
 holds the change to report; one is the base only when no other tag is
 reachable. The base is read with
@@ -648,10 +649,11 @@ side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
 against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
 does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
 pre-release or build part, whether or not the API changed. The `VERSION` file is
-that one line: a NUL byte or a second newline in it also exits 2, and the newline
-at its end may be missing. The base is the exact name of a tag, with its `v`; a
-branch or a commit is refused with exit 2, and where a tag and a branch have the
-same name the tag is compared.
+one line with an optional final newline. A read error, a NUL byte or a second
+newline exits 2. An explicit `API_BASE` must match the tag exactly, including
+its leading `v` if it has one. Only automatic selection requires the `v`
+prefix. A branch or a commit supplied as the base exits 2. If another ref
+shares the tag's short name, the gate compares the tag.
 
 An approval is for a security fix that has no compatible form and that the
 project owner approved. It is one line of `scripts/api-approved.txt`:
