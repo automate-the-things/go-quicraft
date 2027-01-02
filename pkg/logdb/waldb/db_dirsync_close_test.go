@@ -21,6 +21,8 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
 
 var errDirClose = errors.New("simulated directory close failure")
@@ -474,6 +476,67 @@ func TestDirectoryFlush_AbnormalEndStopsStore(t *testing.T) {
 					t.Error("the unlink counts as durable")
 				}
 			})
+		}
+	}
+}
+
+// TestPublishRegistry_AbnormalEndStopsStore ends the open and the close of the
+// directory by a panic and by runtime.Goexit after the rename has published a
+// new registry. The set in memory lacks the retirement then, so the store is
+// stopped while the registry is still locked: no writer that waits for the
+// lock rewrites the file without it, and a reopened store has the retirement.
+func TestPublishRegistry_AbnormalEndStopsStore(t *testing.T) {
+	for _, call := range []struct {
+		name string
+		run  func(db *DB) error
+	}{
+		{"RemoveNodeData", func(db *DB) error { return db.RemoveNodeData(replacedShardID, replicaA) }},
+		{"retireNodes", func(db *DB) error {
+			return db.retireNodes([]logdb.NodeInfo{{ShardID: replacedShardID, ReplicaID: replicaA}})
+		}},
+	} {
+		for _, at := range []struct {
+			name string
+			step dirStep
+		}{{"open", stepOpen}, {"close", stepClose}} {
+			for _, exit := range dirCloseExits[1:] {
+				t.Run(call.name+"/"+at.name+"/"+exit.name, func(t *testing.T) {
+					fsys := &dirStepFS{FS: defaultFS(), end: exit.end}
+					dir := t.TempDir()
+					db := openReclaimable(t, dir, WithFS(fsys))
+					stops, unlocked := 0, false
+					db.poisonHook = func(error) {
+						stops++
+						if db.retired.writeMu.TryLock() {
+							db.retired.writeMu.Unlock()
+							unlocked = true
+						}
+					}
+					fsys.arm(db.dir, at.step, 0)
+					returned := false
+					runAbnormal(t, call.name, func() {
+						_ = call.run(db)
+						returned = true
+					})
+					if !fsys.hasFired() || returned {
+						t.Fatalf("call reached: %v, returned: %v; want true, false", fsys.hasFired(), returned)
+					}
+					if stops == 0 || unlocked {
+						t.Errorf("stops = %d, registry unlocked at the stop: %v; want a stop under the lock", stops, unlocked)
+					}
+					assertStopped(t, db, true)
+					if err := db.RemoveNodeData(replacedShardID, replicaB); !errors.Is(err, ErrDBPoisoned) {
+						t.Errorf("RemoveNodeData of another replica = %v, want ErrDBPoisoned", err)
+					}
+					runAbnormal(t, "Close", func() { _ = db.Close() })
+
+					reopened := openReplacedDB(t, dir)
+					defer func() { _ = reopened.Close() }()
+					if removed, err := reopened.NodeRemoved(replacedShardID, replicaA); err != nil || !removed {
+						t.Errorf("NodeRemoved after the reopen = %v, %v; want true, nil", removed, err)
+					}
+				})
+			}
 		}
 	}
 }
