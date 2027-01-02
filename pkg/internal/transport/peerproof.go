@@ -236,16 +236,16 @@ const peerFrameScratch = 1024
 // a length makes this end allocate nothing for it.
 //
 // A frame refused for what it holds is a *peerFramingError, and so is one the
-// peer ended its stream inside. One that did not arrive whole for another
-// reason, the end of the connection for one, is not. Nor is a stream that ended
+// peer ended its stream inside (peerFrameReadError). One that did not arrive
+// whole for another reason, the end of the connection for one, is not. Nor is a stream that ended
 // before the first byte of the frame: no frame was begun, and a host without a
 // hook that is stopping ends the stream so.
 func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
 	// scratch takes the header and then each piece of the payload.
 	var scratch [peerFrameScratch]byte
 	header := scratch[:FrameHeaderSize]
-	if _, err := io.ReadFull(r, header); err != nil {
-		return nil, peerFrameReadError("header", err, errors.Is(err, io.ErrUnexpectedEOF))
+	if n, err := io.ReadFull(r, header); err != nil {
+		return nil, peerFrameReadError("header", err, int64(n), FrameHeaderSize)
 	}
 	if header[0] != MagicByte0 || header[1] != MagicByte1 {
 		return nil, peerFramingErrorf("read peer proof frame: %w", ErrInvalidMagic)
@@ -269,12 +269,12 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 	var payload []byte
 	for size := int(length); len(payload) < size; {
 		piece := scratch[:min(len(scratch), size-len(payload))]
-		if _, err := io.ReadFull(r, piece); err != nil {
+		if n, err := io.ReadFull(r, piece); err != nil {
 			if len(payload) > 0 && errors.Is(err, io.EOF) {
 				err = io.ErrUnexpectedEOF
 			}
-			// The header has arrived, so any end of the stream is inside the frame.
-			return nil, peerFrameReadError("payload", err, errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
+			return nil, peerFrameReadError("payload", err,
+				FrameHeaderSize+int64(len(payload)+n), FrameHeaderSize+int64(size))
 		}
 		if need := len(payload) + len(piece); need > cap(payload) {
 			grown := make([]byte, len(payload), min(max(need, 2*cap(payload)), size))
@@ -294,15 +294,70 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 }
 
 // peerFrameReadError returns the error of readPeerFrame for a frame whose part,
-// its header or its payload, did not arrive whole because its read failed with
-// err: a *peerFramingError when cut, that is when the peer ended its stream
-// inside the frame.
-func peerFrameReadError(part string, err error, cut bool) error {
+// its header or its payload, was not read whole because its read failed with
+// err, after got bytes of the frame. need is the length of the frame as far as
+// it is known: that of the header alone until the header has been read. The
+// error is a *peerFramingError when the peer ended its stream inside the frame.
+//
+// A read after the connection has closed returns the connection's error and
+// none of the bytes that arrived before it. The end of the stream can have
+// arrived too (peerStreamEndedError), and then it is inside the frame if it
+// comes before need. One at or past the end of an unread header says nothing:
+// the length that header declares is not known, so the frame may be whole, and
+// the connection decides.
+func peerFrameReadError(part string, err error, got, need int64) error {
+	var cut bool
+	if ended, ok := errors.AsType[*peerStreamEndedError](err); ok {
+		if end := got + ended.unread; end > 0 && end < need {
+			cut = true
+			// The frame is refused for its end, not for the connection's.
+			err = fmt.Errorf("%w, and then the connection closed: %v", io.ErrUnexpectedEOF, ended.err)
+		}
+	} else if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		cut = got > 0
+	}
 	err = fmt.Errorf("%w: read peer proof frame %s: %w", errPeerProofMissing, part, err)
 	if cut {
 		return &peerFramingError{err: err}
 	}
 	return err
+}
+
+// peerStreamEndedError is the error of a read of the proof stream that failed
+// with err, the connection's close, when the peer had ended the stream before
+// that close: unread bytes of the stream came after the last one read.
+type peerStreamEndedError struct {
+	unread int64
+	err    error
+}
+
+func (e *peerStreamEndedError) Error() string { return e.err.Error() }
+func (e *peerStreamEndedError) Unwrap() error { return e.err }
+
+// peerProofStream is the proof stream of an exchange. It counts the bytes read,
+// so that a read that fails with the connection can tell where the peer had
+// ended the stream, if it had.
+type peerProofStream struct {
+	*quic.Stream
+	read int64
+}
+
+func (s *peerProofStream) Read(p []byte) (int, error) {
+	n, err := s.Stream.Read(p)
+	s.read += int64(n)
+	if err == nil || !isQUICConnClose(err) {
+		return n, err
+	}
+	// The stream is closed with the connection: a final size it knows is handed
+	// over before the call returns, and one it does not know never is. The size
+	// of a stream the peer reset is not seen here, as its read fails with a
+	// *quic.StreamError.
+	size := int64(-1)
+	s.SetReceiveFinalSizeCallback(func(final int64) { size = final })
+	if size < 0 {
+		return n, err
+	}
+	return n, &peerStreamEndedError{unread: size - s.read, err: err}
 }
 
 // readPeerStreamEnd reads the end of the proof stream from r. A byte after the
@@ -331,7 +386,7 @@ type peerExchange struct {
 	conn    *quic.Conn
 	inbound bool
 	win     WireWindow
-	stream  *quic.Stream // the connection's first stream, once open has returned
+	stream  io.ReadWriteCloser // the connection's first stream, once open has returned
 }
 
 // fail returns the error of a step that failed with err: a
@@ -385,10 +440,11 @@ func (x *peerExchange) message(step string, call func() ([]byte, error)) ([]byte
 // end, and makes its reads and writes end with ctx. The caller calls release
 // when the exchange is over.
 func (x *peerExchange) open() (release func(), err error) {
+	var stream *quic.Stream
 	if x.inbound {
-		x.stream, err = x.conn.AcceptStream(x.ctx)
+		stream, err = x.conn.AcceptStream(x.ctx)
 	} else {
-		x.stream, err = x.conn.OpenStreamSync(x.ctx)
+		stream, err = x.conn.OpenStreamSync(x.ctx)
 	}
 	if err != nil {
 		step := "open"
@@ -397,7 +453,8 @@ func (x *peerExchange) open() (release func(), err error) {
 		}
 		return nil, x.fail(PeerVerificationNoProof, fmt.Errorf("%s the proof stream: %w", step, err))
 	}
-	return boundPeerProofStream(x.ctx, x.stream), nil
+	x.stream = &peerProofStream{Stream: stream}
+	return boundPeerProofStream(x.ctx, stream), nil
 }
 
 // sent returns the error of the step that wrote a frame and got err. A message
@@ -432,8 +489,11 @@ func (x *peerExchange) sent(err error) error {
 //
 // The dialer judges the acceptor's last frame after the acceptor has sent it. A
 // dialer that refuses it closes the connection, which can overtake the end of
-// its stream while the acceptor waits here. That refusal is the dialer's to
-// report: this end accepted the dialer, and the connection is closed already.
+// its stream while the acceptor waits here, or follow that end before the
+// acceptor's last check, whose ctx ends with the connection. Either way the
+// refusal is the dialer's to report: this end accepted the dialer, and the
+// connection is closed already, so it gives the caller no stream. x.fail tells
+// the refusal from a deadline by what ended the connection.
 func (x *peerExchange) finish(rest func() error) error {
 	if err := x.stream.Close(); err != nil {
 		return x.fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
@@ -443,18 +503,19 @@ func (x *peerExchange) finish(rest func() error) error {
 			return err
 		}
 	}
-	if err := readPeerStreamEnd(x.stream); err != nil {
-		err = x.fail(PeerVerificationNoProof, err)
-		refusal, ok := errors.AsType[*PeerVerificationError](err)
-		if x.inbound && ok && refusal.Reason == PeerVerificationRefusedByPeer {
-			return nil
-		}
-		return err
+	reason, err := PeerVerificationNoProof, readPeerStreamEnd(x.stream)
+	if err == nil {
+		reason, err = PeerVerificationTimedOut, peerProofLate(x.ctx, "the exchange")
 	}
-	if err := peerProofLate(x.ctx, "the exchange"); err != nil {
-		return x.fail(PeerVerificationTimedOut, err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	err = x.fail(reason, err)
+	refusal, ok := errors.AsType[*PeerVerificationError](err)
+	if x.inbound && ok && refusal.Reason == PeerVerificationRefusedByPeer {
+		return nil
+	}
+	return err
 }
 
 // verifyPeerOutbound runs the dialer's side of the peer-verification
@@ -619,7 +680,9 @@ func peerExchangeEnded(ctx context.Context) error {
 // the peer closed it, the network was lost, or this host is stopping. The
 // connection is not admitted, but the peer is not refused: it is not counted
 // in PeerRefusals, not logged as a protocol violation and not reported to
-// OnPeerVerificationFailed.
+// OnPeerVerificationFailed. A frame the peer is known to have ended its stream
+// inside is not this, whether the end was read or only arrived before the
+// connection closed (peerFrameReadError).
 var errPeerProofConnLost = errors.New("transport: the connection ended during the peer verification exchange")
 
 // peerProofLostGrace bounds the wait for a connection whose stream already
