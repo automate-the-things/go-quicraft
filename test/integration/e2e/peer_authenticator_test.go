@@ -136,23 +136,24 @@ func (l *refusalLog) record(info config.ConnectionInfo) {
 	l.seen = append(l.seen, refused)
 }
 
-// count returns how many refusals carry one of reasons, or all of them when
-// none is given.
-func (l *refusalLog) count(reasons ...quicraft.PeerVerificationReason) int {
+// count returns how many refusals the host reported.
+func (l *refusalLog) count() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(reasons) == 0 {
-		return len(l.seen)
-	}
-	n := 0
+	return len(l.seen)
+}
+
+// saw reports whether the host refused the peer at remote for reason on a
+// connection it accepted (inbound) or dialed.
+func (l *refusalLog) saw(remote string, inbound bool, reason quicraft.PeerVerificationReason) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for _, refused := range l.seen {
-		for _, reason := range reasons {
-			if refused.Reason == reason {
-				n++
-			}
+		if refused.Remote == remote && refused.Inbound == inbound && refused.Reason == reason {
+			return true
 		}
 	}
-	return n
+	return false
 }
 
 // newPeerHookCluster builds a cluster of len(hooks) hosts, each with its own
@@ -226,8 +227,9 @@ func TestPeerAuthenticator_ClusterElectsAndReplicates(t *testing.T) {
 
 // TestPeerAuthenticator_Version1MemberStaysOut: a member that runs the first
 // version cannot join two members that run the second. Those two elect and
-// commit; the third learns no leader and applies none of their entries. Both
-// sides report the typed error. When one of the two stops, the other steps
+// commit; the third learns no leader and applies none of their entries. For a
+// dialer of either version, both ends of the refused connection report the
+// typed error, each with the reason of its role. When one of the two stops, the other steps
 // down and gets no vote from the third, so the shard has no leader.
 func TestPeerAuthenticator_Version1MemberStaysOut(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
@@ -260,14 +262,32 @@ func TestPeerAuthenticator_Version1MemberStaysOut(t *testing.T) {
 			})
 		}
 	}
-	waitForCondition(t, defaultTimeout, "every host reports a peer of another version", func() bool {
-		for _, log := range refusals {
-			if log.count(quicraft.PeerVerificationUnknownVersion, quicraft.PeerVerificationRefusedByPeer) == 0 {
-				return false
-			}
-		}
-		return true
-	})
+
+	// The acceptor reads a frame of the other version and refuses it; the
+	// dialer learns from the close that its peer refused it. Every host dials
+	// and accepts on its one socket, so an address names the same host at both
+	// ends. The outsider campaigns, so it dials both others; of those, only
+	// the leader is sure to dial the outsider.
+	dialerRefused := func(dialer, acceptor int) bool {
+		return refusals[dialer].saw(cluster.addrs[acceptor], false, quicraft.PeerVerificationRefusedByPeer)
+	}
+	acceptorRefused := func(dialer, acceptor int) bool {
+		return refusals[acceptor].saw(cluster.addrs[dialer], true, quicraft.PeerVerificationUnknownVersion)
+	}
+	for _, member := range []int{0, 1} {
+		waitForCondition(t, defaultTimeout,
+			fmt.Sprintf("the outsider, which dialed host %d, reports that its peer refused it", member),
+			func() bool { return dialerRefused(outsider, member) })
+		waitForCondition(t, defaultTimeout,
+			fmt.Sprintf("host %d, which the outsider dialed, reports an unknown version", member),
+			func() bool { return acceptorRefused(outsider, member) })
+	}
+	waitForCondition(t, defaultTimeout,
+		"a member dialed the outsider and reports that its peer refused it, and the outsider reports an unknown version",
+		func() bool {
+			return dialerRefused(0, outsider) && acceptorRefused(0, outsider) ||
+				dialerRefused(1, outsider) && acceptorRefused(1, outsider)
+		})
 
 	// wantOut fails when the outsider knows a leader or holds an entry.
 	wantOut := func() {

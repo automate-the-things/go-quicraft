@@ -1251,6 +1251,15 @@ func (h *hostMessageHandler) AuthorizeSnapshot(shardID, replicaID, from, index u
 // layer (so it updates log state and membership), and triggers
 // snapshot recovery on the state machine.
 //
+// A snapshot that LogDB already records, at this index or later, is not
+// written again: the recorded one is delivered to raft instead, and its
+// recovery is requested when the state machine is behind it. An install that
+// raft's queue refuses to the end of the retries fails the receive in both
+// cases, with a *SnapshotReceiveError whose Op is "deliver_install": Err is
+// ErrSystemBusy, or ErrShardNotReady for a replica that stopped. For a
+// recorded snapshot whose recovery request fails as well, the returned error
+// wraps both, the delivery's first.
+//
 // The sender side (transportSender.doSendSnapshot) delivers a
 // SnapshotStatus to the leader's raft layer when the transfer
 // completes so the leader transitions the remote out of snapshot state.
@@ -1353,7 +1362,10 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// neuter retransmission and livelock the catch-up (the leader re-streams,
 	// this dedup discards, forever). handleSnapshot is idempotent, so a
 	// duplicate install for an already-applied snapshot just re-sends the
-	// ReplicateResp ack the leader is waiting for.
+	// ReplicateResp ack the leader is waiting for. The receive returns nil
+	// only when raft's queue took that message and a recovery the replica
+	// needs was queued or is left owed; otherwise it returns a
+	// *SnapshotReceiveError, and the record stays for the next attempt.
 	if h.host.logdb != nil {
 		existing, err := h.host.logdb.GetSnapshot(shardID, replicaID)
 		// Fail closed when the lookup itself fails. Only ErrNoSnapshot means
@@ -1426,6 +1438,14 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// StopShard/StartShard during this receive would hand it to the
 			// NEW incarnation — another replica, possibly — which never
 			// recorded this snapshot.
+			//
+			// A delivery raft's queue refused to the end of the retries fails
+			// the receive, as a first delivery does: answered with nil, the
+			// transport would report a snapshot raft never saw as received.
+			// The sender is not told either way; it sends again when its wait
+			// for raft's acknowledgement ends. The error is returned only
+			// after the recovery below is requested.
+			var deliverErr error
 			if !deliverWithRetry(
 				func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
 				func() { h.engine.NotifyWork(shardID) },
@@ -1444,6 +1464,12 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 					"replica", replicaID,
 					"index", existing.Index,
 				)
+				deliverErr = &SnapshotReceiveError{
+					ShardID:   shardID,
+					ReplicaID: replicaID,
+					Op:        "deliver_install",
+					Err:       ErrSystemBusy,
+				}
 			}
 			// Re-arm state-machine recovery when the persisted snapshot
 			// is ahead of the applied state, for a delivery of a snapshot
@@ -1454,10 +1480,13 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// engine's re-drive, as on a first delivery.
 			if existing.Index > node.LastApplied() {
 				if err := h.requestRecoveryWithRetry(shardID, replicaID, node); err != nil {
+					if deliverErr != nil {
+						return errors.Join(deliverErr, err)
+					}
 					return err
 				}
 			}
-			return nil
+			return deliverErr
 		}
 	}
 

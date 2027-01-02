@@ -19,7 +19,9 @@ package seal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -311,6 +313,62 @@ func FuzzBarrierEncryptVariableSizes(f *testing.F) {
 
 		if !bytes.Equal(plaintext, decrypted2) {
 			t.Fatalf("dst-buffered round-trip mismatch at size %d", plaintextLen)
+		}
+	})
+}
+
+// FuzzSealParameters reads an arbitrary record for a set of known epochs, as
+// SetSealedRootKey does. It is refused with one of the documented errors, or it
+// is stored back as it was read and every known epoch has the algorithms of the
+// last entry that starts at or below it.
+func FuzzSealParameters(f *testing.F) {
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{1, 2, 3}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"AES-128-GCM","kdf":"HKDF-SHA-256"},{"from":4,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{2, 5}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":9,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{1}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"aes-256-gcm","kdf":""}],"state_mac":{}}`), []byte{1}, byte(0))
+	f.Add([]byte(`{}`), []byte{1}, byte(3))
+	f.Add([]byte(`null`), []byte{}, byte(3))
+
+	f.Fuzz(func(t *testing.T, raw, epochs []byte, alg byte) {
+		sealed := &SealedRootKey{HKDFVersion: HKDFV3, Algorithm: SymmetricAlgorithm(alg)}
+		if err := json.Unmarshal(raw, &sealed.Parameters); err != nil {
+			return
+		}
+		for _, e := range epochs {
+			sealed.KnownEpochs = append(sealed.KnownEpochs, uint64(e))
+		}
+		before := cloneSealedRootKey(sealed)
+		a, err := recordedParameters(sealed)
+		if !reflect.DeepEqual(cloneSealedRootKey(sealed), before) {
+			t.Fatalf("the check changed the sealed root key to %+v, was %+v", sealed, before)
+		}
+		if err != nil {
+			if !errors.Is(err, ErrInvalidSealedParameters) && !errors.Is(err, ErrUnsupportedAlgorithm) && !errors.Is(err, ErrAlgorithmNotFIPSApproved) {
+				t.Fatalf("undocumented refusal: %v", err)
+			}
+			return
+		}
+		if !a.record().equal(sealed.Parameters) {
+			t.Fatalf("read %+v, would store %+v", sealed.Parameters, a.record())
+		}
+		purged := a.forEpochs(sealed.KnownEpochs[:1])
+		for i, epoch := range sealed.KnownEpochs {
+			var want EpochParameters
+			for _, e := range sealed.Parameters.Epochs {
+				if e.From <= epoch {
+					want = e
+				}
+			}
+			got, ok := a.at(epoch)
+			if !ok || got.EpochParameters != want || got.alg.String() != want.AEAD {
+				t.Fatalf("epoch %d has %+v, want %+v", epoch, got.EpochParameters, want)
+			}
+			if kept, ok := purged.at(epoch); i == 0 && (!ok || kept.EpochParameters != want) {
+				t.Fatalf("epoch %d has %+v after a purge, want %+v", epoch, kept.EpochParameters, want)
+			}
+		}
+		if _, err := sealedStateMAC(make([]byte, rootKeySize), 1, sealed); err != nil {
+			t.Fatalf("no state MAC for an accepted record: %v", err)
 		}
 	})
 }

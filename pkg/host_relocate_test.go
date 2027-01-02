@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1721,6 +1722,59 @@ func TestLookupDirectories_LinkLimit(t *testing.T) {
 	}
 }
 
+// TestLookupDirectories_StopsAtFile: a path that goes on after a name that is
+// not a directory ends there with an error, as a lookup by the system does, and
+// the links behind that name are not followed. A path that ends at such a name
+// is followed to it, and links before it count.
+func TestLookupDirectories_StopsAtFile(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"loop": "loop", "to-file": "file"} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, target string
+		want         error // nil: the path leads to file
+	}{
+		{"Parent", "file/../loop", syscall.ENOTDIR},
+		{"Dot", "file/.", syscall.ENOTDIR},
+		{"Separator", "file/", syscall.ENOTDIR},
+		{"Name", "file/loop", syscall.ENOTDIR},
+		{"ThroughLink", "to-file/../loop", syscall.ENOTDIR},
+		{"SeparatorAfterLink", "to-file/", syscall.ENOTDIR},
+		{"File", "file", nil},
+		{"LinkToFile", "to-file", nil},
+		{"AfterDirectory", "dir/../to-file", nil},
+		{"CycleAfterDirectory", "dir/../loop", ErrInvalidOperation},
+		{"CycleBeforeFile", "loop/../file/..", ErrInvalidOperation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := filepath.Join(root, "link-"+tc.name)
+			if err := os.Symlink(filepath.FromSlash(tc.target), link); err != nil {
+				t.Fatal(err)
+			}
+			_, _, end, err := lookupDirectories(link)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("lookupDirectories through %s = %q, %v; want error %v", tc.target, end, err, tc.want)
+			}
+			if tc.want == nil && end != file {
+				t.Errorf("lookupDirectories through %s leads to %q, want %q", tc.target, end, file)
+			}
+		})
+	}
+}
+
 // linkChain makes links in dir that lead to target one after the other and
 // returns the last one.
 func linkChain(t *testing.T, dir, target string, links int) string {
@@ -1792,7 +1846,8 @@ func TestRelocate_TooManyLinksRefused(t *testing.T) {
 // TestRelocate_UnchangedChecksLinks: a call with the DataDir that is already
 // recorded refuses a path of the replica with too many links or a link cycle, as
 // a move does, and leaves the records. Any other state of the path, a missing
-// directory too, is no error of a call that changes nothing.
+// directory or links behind a regular file too, is no error of a call that
+// changes nothing; only NodeHostDir must lead somewhere, for the removal record.
 func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -1831,6 +1886,10 @@ func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 			h := openRelocateHost(t, d, !tc.legacy)
 			defer mustCloseHost(t, h)
 			paths := map[string]string{"Tree": tree, "ReplicaDir": replicaDir}
+			if dataDir == "" {
+				// The record of a pending removal is looked up through it too.
+				paths["NodeHostDir"] = d.node
+			}
 			if _, snapshot := relocateRecords(t, h); snapshot != "" {
 				paths["SnapshotDir"] = snapshot
 				paths["SnapshotData"] = filepath.Join(snapshot, "snapshot.dat")
@@ -1841,12 +1900,14 @@ func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 					name    string
 					links   int // on the way to what stood at path, 0 for none
 					cycle   bool
+					file    bool // the way to the links goes on after a regular file
 					refused bool
 				}{
 					{name: "Missing"},
 					{name: "AtLimit", links: maxRelocateLinks},
 					{name: "TooMany", links: maxRelocateLinks + 1, refused: true},
 					{name: "Cycle", cycle: true, refused: true},
+					{name: "TooManyAfterFile", links: maxRelocateLinks + 1, file: true},
 				} {
 					t.Run(name+"/"+state.name, func(t *testing.T) {
 						links, err := os.MkdirTemp(root, "links-")
@@ -1869,6 +1930,13 @@ func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 						if state.links > 0 {
 							target = linkChain(t, links, aside, state.links-1)
 						}
+						if state.file {
+							if err := os.WriteFile(filepath.Join(links, "file"), nil, 0o600); err != nil {
+								t.Fatal(err)
+							}
+							// Not joined: that would clean the ".." away.
+							target = strings.Join([]string{links, "file", "..", filepath.Base(target)}, string(filepath.Separator))
+						}
 						if state.links > 0 || state.cycle {
 							if err := os.Symlink(target, path); err != nil {
 								t.Fatal(err)
@@ -1876,6 +1944,14 @@ func TestRelocate_UnchangedChecksLinks(t *testing.T) {
 						}
 						if state.refused {
 							assertRelocateRefused(t, h, dataDir)
+							return
+						}
+						if state.file && path == d.node {
+							// The removal record cannot be looked up, which is
+							// no refusal of the links.
+							if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err == nil || errors.Is(err, ErrInvalidOperation) {
+								t.Errorf("RelocateReplica = %+v, %v; want the lookup error", res, err)
+							}
 							return
 						}
 						if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || res.Changed {
