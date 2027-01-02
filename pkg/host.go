@@ -7463,10 +7463,11 @@ func (h *Host) recordStopCloseErr(err error) {
 
 // awaitCloseWaiters joins the RemoveData, StopShard, StopReplica and
 // ImportSnapshot calls and the held snapshot records admitted before Close
-// began and returns the state machine Close errors of the stops among them. Close calls it after the
-// engine has stopped: the listener dispatcher has then run out, so a stop
-// called from a dispatched listener has already returned and no call waits
-// for itself. Each wait held past closeWaitWarnAfter is reported once.
+// began and returns the state machine Close errors of the stops among them.
+// Close calls it after the engine has stopped: the listener dispatcher has then
+// run out, so a stop called from a dispatched listener has already returned and
+// no call waits for itself. Each wait held past closeWaitWarnAfter is reported
+// once.
 func (h *Host) awaitCloseWaiters() error {
 	h.waitWarnSlow(h.removeDataWG.Wait, "host close still waiting for running data removals; "+
 		"ShutdownTimeout does not bound this wait")
@@ -12843,8 +12844,9 @@ func (h *Host) Close() error {
 		h.unregisterStoppedShardMetrics(stoppedNodes)
 
 		// Join every admitted RemoveData, StopShard, StopReplica and
-		// ImportSnapshot and every held snapshot record before the LogDB they write is closed and
-		// NodeHostDir, where they delete or write snapshots, is released.
+		// ImportSnapshot and every held snapshot record before the LogDB they
+		// write is closed and NodeHostDir, where they delete or write
+		// snapshots, is released.
 		// A stop Close did not claim still closes its state machine, and its
 		// Close error is joined into this result as well as returned to the
 		// stop's caller. An import was cancelled when Close began, but one
