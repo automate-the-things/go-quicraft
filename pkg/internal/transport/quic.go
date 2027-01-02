@@ -2719,6 +2719,15 @@ func writeSnapshotHeader(stream *quic.Stream, first *proto.SnapshotChunk, ver by
 	return writeFrameAt(stream, hdrBuf[:], FlagSnapshot, ver)
 }
 
+// sendSnapshotHeader is writeSnapshotHeader once the host's send rate has passed
+// the header frame.
+func (t *QUICTransport) sendSnapshotHeader(stream *quic.Stream, first *proto.SnapshotChunk, ver byte) error {
+	if err := t.awaitSnapshotHeaderShare(stream); err != nil {
+		return err
+	}
+	return writeSnapshotHeader(stream, first, ver)
+}
+
 // SendSnapshot sends snapshot chunks over a dedicated QUIC stream.
 // Each snapshot transfer uses a fresh bidirectional stream to avoid
 // interference with the regular message stream pool. The snapshotTracker
@@ -2733,11 +2742,11 @@ func writeSnapshotHeader(stream *quic.Stream, first *proto.SnapshotChunk, ver by
 // standard deployments the QUIC TLS layer provides sufficient protection.
 // At-rest snapshot encryption is handled by the seal.Barrier when configured.
 //
-// With Config.MaxSnapshotSendRate set, every chunk waits for its share of the
-// rate. The caller chooses the chunks here, so they should carry no more data
-// than SnapshotSendChunkSize: the larger the largest of them, the fewer
-// transfers run at once, and one the rate cannot pass in time ends the call
-// with a SnapshotSendRateTooLowError.
+// With Config.MaxSnapshotSendRate set, the header and every chunk wait for their
+// share of the rate. The caller chooses the chunks here, so they should carry
+// no more data than SnapshotSendChunkSize: the larger the largest of them, the
+// fewer transfers run at once, and one the rate cannot pass in time ends the
+// call with a SnapshotSendRateTooLowError.
 func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -2756,7 +2765,7 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// a turn comes before the stream is opened and before the address is
 	// resolved, so neither is stale when the transfer begins.
 	largest := largestSnapshotFrame(chunks)
-	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID, largest)
+	endTurn, err := t.beginSnapshotSend(first.ShardID, first.ReplicaID, first.ChunkCount, largest)
 	if err != nil {
 		return err
 	}
@@ -2821,7 +2830,7 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// The whole stream is stamped with the shard's committed version as it
 	// stands now, so a switch committed mid-transfer cannot split it.
 	binVer, frameVer := t.shardSendVersions(first.ShardID)
-	if err := writeSnapshotHeader(stream, first, frameVer); err != nil {
+	if err := t.sendSnapshotHeader(stream, first, frameVer); err != nil {
 		return err
 	}
 
@@ -3036,7 +3045,9 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 // chunkSize bytes of data, which SnapshotSendChunkSize gives. With
 // Config.MaxSnapshotSendRate set, a chunk with more ends the transfer, and a
 // snapshot whose frames the rate cannot pass in time is not sent: the call
-// returns a SnapshotSendRateTooLowError before it opens a stream.
+// returns a SnapshotSendRateTooLowError before it opens a stream. With and
+// without a rate it opens none either for a snapshot whose frames would pass
+// MaxFrameSize, or of more chunks than a receiver admits.
 func (t *QUICTransport) SendSnapshotStreamingOf(
 	meta SnapshotHeader, repeated *proto.SnapshotChunk, chunkSize int, produce SnapshotChunkProducer,
 ) error {
@@ -3050,7 +3061,7 @@ func (t *QUICTransport) SendSnapshotStreamingOf(
 
 	// Wait for a turn when a send rate is set; see SendSnapshot.
 	largest := snapshotRepeatedBytes(repeated) + int64(chunkSize)
-	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID, largest)
+	endTurn, err := t.beginSnapshotSend(meta.ShardID, meta.ReplicaID, meta.ChunkCount, largest)
 	if err != nil {
 		return err
 	}
@@ -3106,7 +3117,10 @@ func (t *QUICTransport) SendSnapshotStreamingOf(
 		}
 	}
 
-	// Write snapshot header first.
+	// Write snapshot header first. Its deadline starts after the wait.
+	if err := t.awaitSnapshotHeaderShare(stream); err != nil {
+		return err
+	}
 	if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
 		return err
 	}

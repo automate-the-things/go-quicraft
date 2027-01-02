@@ -522,7 +522,7 @@ func TestSnapshotSend_LargestMembershipFitsTheFormat(t *testing.T) {
 	if p.err != nil {
 		t.Fatalf("the transfer ended with %v", p.err)
 	}
-	if frame := p.bytes.Load() / 2; frame != int64(MaxFrameSize)+FrameHeaderSize {
+	if frame := (p.bytes.Load() - headerFrameBytes) / 2; frame != int64(MaxFrameSize)+FrameHeaderSize {
 		t.Errorf("the frames have %d bytes, want the %d the format lets one have", frame, MaxFrameSize+FrameHeaderSize)
 	}
 	awaitSnapshots(t, received, 1)
@@ -725,8 +725,10 @@ func TestSnapshotSend_NinthTransferWaitsItsTurn(t *testing.T) {
 				ended++
 			}
 		}
-		if ninth.started.Load() != (ended > 0) {
-			t.Fatalf("with %d of the first transfers ended, the ninth has started: %t", ended, ninth.started.Load())
+		// With its turn it waits for the share of its header first.
+		if waits := turnsWaitedFor(tr.snapshotSend) > 0; waits != (ended == 0) || waits && ninth.started.Load() {
+			t.Fatalf("with %d of the first transfers ended, the ninth waits for its turn: %t, has started: %t",
+				ended, waits, ninth.started.Load())
 		}
 		clock.advanceToNext(t)
 	}

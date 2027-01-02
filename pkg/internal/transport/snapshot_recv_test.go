@@ -4140,7 +4140,7 @@ func TestSnapshotReceive_LargestMembershipFitsTheReserve(t *testing.T) {
 			synctest.Wait()
 			inUse, allocated := memoryCount()
 			if got, charged := inUse-base, int64(len(frame)); got > charged+snapshotSlotReserveBytes {
-				t.Errorf("chunk %d: %d bytes are in use, %d are charged and %d reserved", i, got, charged, int64(snapshotSlotReserveBytes))
+				t.Errorf("chunk %d: %d bytes are in use, %d are charged and %d reserved", i, got, charged, snapshotSlotReserveBytes)
 			}
 			if got := allocated - before; i == 1 && got > memorySlack {
 				t.Errorf("the repeated membership took %d bytes", got)
