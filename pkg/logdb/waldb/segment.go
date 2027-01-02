@@ -97,7 +97,12 @@ type segment struct {
 	// unconditional mark there would land past the reserve and, at
 	// maxDurabilitySeq, wrap the counter CanFit guards.
 	unsynced bool
-	closed   bool
+	// discarding is set while DiscardPending has begun and not completed, and
+	// discardEnd is the size it cuts the file to. Close reads both: after a
+	// rollback that failed or ended abnormally it finishes the cut.
+	discarding bool
+	discardEnd int64
+	closed     bool
 	// closeSyncIssued reports that Close issued its closing fdatasync, and
 	// closeSyncLatency is how long that call alone took, whether it failed or
 	// not. Both are set by Close and read after it, under the shard's mu.
@@ -1006,6 +1011,10 @@ func (s *segment) gatherEvidence(block []byte, blockStart int64, from int, prefi
 // errSegmentCloseSync so the caller can fail-stop on it as it does for Sync;
 // nothing is logged on that path, because a log handler of the application
 // would run before the caller has stopped the store.
+//
+// When a rollback has not completed (see DiscardPending), the file is cut to
+// the end of the last acknowledged batch before the fdatasync, so the next
+// open replays no record of the batch that was rolled back.
 func (s *segment) Close() error {
 	if s.closed {
 		return ErrClosed
@@ -1023,6 +1032,13 @@ func (s *segment) Close() error {
 		}
 		return err
 	}
+	end := s.Size()
+	if s.discarding {
+		end = s.discardEnd
+		if err := s.f.Truncate(end); err != nil {
+			return errors.Join(err, s.f.Close())
+		}
+	}
 	if !s.noSync {
 		s.closeSyncIssued = true
 		start := time.Now()
@@ -1037,7 +1053,7 @@ func (s *segment) Close() error {
 	// space beyond what was written. Size() accounts for the open block
 	// (fileOffset is only the block-aligned start; the live block tail lives
 	// in blockOffset).
-	if err := s.f.Truncate(s.Size()); err != nil {
+	if err := s.f.Truncate(end); err != nil {
 		if closeErr := s.f.Close(); closeErr != nil {
 			slog.Debug("waldb: file close failed after truncate error",
 				"segment_id", s.id,
@@ -1078,7 +1094,20 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 	// into the open block, while preserving the pre-batch open-block content
 	// that the previous successful Sync already made durable.
 	cleanEnd := cleanFileOffset + int64(cleanBlockOffset)
-	if s.Size() > cleanEnd {
+	truncate := s.Size() > cleanEnd
+
+	// From here on the block buffer holds nothing that may reach the file, and
+	// that is recorded before the first call that can fail or end abnormally (a
+	// panic or runtime.Goexit). Close still runs after either and flushes the
+	// unflushed part of the buffer: the batch's records would go back to the
+	// file and recovery would replay them. Close finishes the cut too. The rest of the position stays as it
+	// is until the cut is durable and the open block is read back: a position
+	// rewound over bytes that are still on disk would hide a failure, after
+	// which the caller stops the store.
+	s.flushed = s.blockOffset
+	s.discarding, s.discardEnd = true, cleanEnd
+
+	if truncate {
 		if err := s.f.Truncate(cleanEnd); err != nil {
 			return &SegmentDiscardError{
 				SegmentID: s.id,
@@ -1092,15 +1121,6 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 				return &SegmentDiscardError{SegmentID: s.id, Err: err}
 			}
 		}
-		// The truncation dropped the segment's fallocate reservation, so
-		// re-take it: without this every write after a rollback pays a file
-		// extension and the ENOSPC pre-reservation the design relies on is
-		// gone. Best-effort, exactly as in createSegment — a failed
-		// reservation costs performance, never correctness.
-		if err := s.PreAllocate(); err != nil {
-			slog.Debug("waldb: re-preallocate after discard failed",
-				"segment_id", s.id, "dir", s.dir, "error", err)
-		}
 	}
 
 	// Reload the open block's pre-batch content from disk.
@@ -1110,9 +1130,7 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 		}
 	}
 	// Zero the rest of the block so stale bytes never leak into a future flush.
-	for i := cleanBlockOffset; i < len(s.blockBuf); i++ {
-		s.blockBuf[i] = 0
-	}
+	clear(s.blockBuf[cleanBlockOffset:])
 
 	s.fileOffset = cleanFileOffset
 	s.blockOffset = cleanBlockOffset
@@ -1132,6 +1150,20 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 	// idle Sync open a generation for nothing and append a mark CanFit
 	// reserved no room for.
 	s.unsynced = false
+	s.discarding = false
+
+	// The truncation dropped the segment's fallocate reservation, so re-take
+	// it: without this every write after a rollback pays a file extension and
+	// the ENOSPC pre-reservation the design relies on is gone. Best-effort,
+	// exactly as in createSegment — a failed reservation costs performance,
+	// never correctness. It comes last, once the position is rewound: the log
+	// handler may not return.
+	if truncate {
+		if err := s.PreAllocate(); err != nil {
+			slog.Debug("waldb: re-preallocate after discard failed",
+				"segment_id", s.id, "dir", s.dir, "error", err)
+		}
+	}
 	return nil
 }
 
