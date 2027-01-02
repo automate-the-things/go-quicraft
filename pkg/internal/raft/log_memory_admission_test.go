@@ -583,6 +583,68 @@ func TestQuiesce_DroppedReleaseReportIsRepeated(t *testing.T) {
 // TestQuiesce_OneByteLimitReportsEnd pins that a quiesced follower with a
 // limit so small that only an empty log is below its release level stops
 // reporting once it holds nothing.
+// TestQuiesce_RepeatArrivesBeforeExpiryOnFasterLeader pins that the repeat
+// leaves with a margin: the first report that names room is lost, and while
+// the repeat is in transit the leader ticks on its own. The leader, which
+// drops a report by its own ticks, still counts the last report of the full
+// log when the repeat arrives, and admits because of the repeat.
+func TestQuiesce_RepeatArrivesBeforeExpiryOnFasterLeader(t *testing.T) {
+	leaderR, f, stored := newFullFollowerPair(t)
+	interval := f.electionTimeout
+
+	// Active: two reports of a full log, the leader limited past its
+	// debounce. Then quiesced, up to the tick of the third report.
+	if n := carryReports(t, leaderR, f, 2*interval+1, (*raft).tickRateLimit); n != 2 {
+		t.Fatalf("a full follower sent %d reports in two intervals, want 2", n)
+	}
+	leaderR.quiesce.active = true
+	f.quiesce.active = true
+	if n := carryReports(t, leaderR, f, interval-1, f.tickFunc); n != 1 {
+		t.Fatalf("a quiesced full follower sent %d reports up to its third interval, want one", n)
+	}
+
+	// nextReport ticks both until the follower hands out a report, which it
+	// returns without giving it to the leader.
+	nextReport := func() proto.Message {
+		for range 2 * interval {
+			leaderR.tickFunc(leaderR)
+			f.tickFunc(f)
+			msgs := collectMessages(f, proto.RateLimit)
+			f.drainMessages()
+			leaderR.drainMessages()
+			if len(msgs) > 0 {
+				return msgs[0]
+			}
+		}
+		t.Fatal("the quiesced follower sent no report in two intervals")
+		return proto.Message{}
+	}
+	stored.Store(10) // the follower compacted
+	nextReport()     // lost
+	repeat := nextReport()
+	if repeat.Hint != 10 {
+		t.Fatalf("the repeat names %d bytes, want 10", repeat.Hint)
+	}
+	for range interval / 3 { // the repeat is in transit
+		leaderR.tickFunc(leaderR)
+		leaderR.drainMessages()
+	}
+
+	propose := func() error {
+		return leaderR.step(forwardedPropose(leaderR, proto.Entry{Cmd: []byte("forwarded")}))
+	}
+	if err := propose(); !errors.Is(err, ErrLogMemoryFull) {
+		t.Fatalf("forwarded propose before the repeat arrived = %v, want ErrLogMemoryFull: the report of the full log expired first", err)
+	}
+	repeat.From, repeat.Term = 2, leaderR.term
+	if err := leaderR.step(repeat); err != nil {
+		t.Fatalf("step the repeat = %v", err)
+	}
+	if err := propose(); err != nil {
+		t.Fatalf("forwarded propose after the repeat = %v, want nil", err)
+	}
+}
+
 func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 	f := newTestRaftRateLimited(2, 1)
 	f.becomeFollower(1, 1)
