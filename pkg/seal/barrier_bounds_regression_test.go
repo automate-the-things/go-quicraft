@@ -106,17 +106,15 @@ func TestPinnedEpochSurvivesPurgeAfterStrayReleases(t *testing.T) {
 // b.ciphers[0] populated — the one epoch a zero-filled ciphertext header
 // decodes to.
 func TestSetSealedRootKeyRejectsZeroKnownEpoch(t *testing.T) {
-	src := MustNewBarrier(testBarrierConfig(31))
-	if err := src.Initialize(context.Background(), testStrategy(t), Credentials{}); err != nil {
+	src, s := MustNewBarrier(testBarrierConfig(31)), testStrategy(t)
+	if err := src.Initialize(context.Background(), s, Credentials{}); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	blob := cloneSealedRootKey(src.SealedRootKeyData())
 	blob.KnownEpochs = []uint64{0, blob.Epoch}
 	// Stamped so the metadata MAC is valid: the structural gate must stand on
 	// its own, not lean on authentication that a root-key holder can satisfy.
-	if err := src.StampSealedStateMAC(context.Background(), blob); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, 31, blob)
 
 	b := MustNewBarrier(testBarrierConfig(31))
 	err := b.SetSealedRootKey(blob)

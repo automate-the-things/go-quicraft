@@ -383,8 +383,9 @@ func carryReports(t *testing.T, leaderR, f *raft, ticks int, tickFollower func(*
 // TestQuiesce_FullFollowerKeepsLeaderRefusing pins that a quiesced shard
 // with one full follower keeps refusing: the follower keeps reporting while
 // quiesced and above its limit, the leader records the reports without
-// leaving quiesce, and the follower's one report after it compacted makes
-// the leader admit again before the last full report expires.
+// leaving quiesce, and the follower's first report after it compacted makes
+// the leader admit again before the last full report expires. The follower
+// repeats that report once and is then silent.
 func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
 	leaderR, f, stored := newFullFollowerPair(t)
 
@@ -413,8 +414,11 @@ func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
 	if leaderR.rl.IsLimited() {
 		t.Fatal("the leader still refuses after the follower reported its room")
 	}
+	if n := carryReports(t, leaderR, f, 3*leaderR.electionTimeout, f.tickFunc); n != 1 {
+		t.Fatalf("a quiesced follower below its limit sent %d more reports, want one repeat", n)
+	}
 	if n := carryReports(t, leaderR, f, 3*leaderR.electionTimeout, f.tickFunc); n != 0 {
-		t.Fatalf("a quiesced follower below its limit sent %d reports, want none", n)
+		t.Fatalf("a quiesced follower sent %d reports after the repeat, want none", n)
 	}
 }
 
@@ -454,9 +458,9 @@ func TestQuiesce_CompactionBeforeFirstQuiescedReport(t *testing.T) {
 // TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting pins that a
 // quiesced follower that reported a full log keeps reporting every election
 // timeout while it holds between the release level and its limit, which the
-// leader still refuses on, and reports once more when it falls below the
-// release level, so the leader admits on that report and not when an older
-// one expires.
+// leader still refuses on, and reports when it falls below the release level,
+// so the leader admits on that report and not when an older one expires. The
+// follower repeats that report once and is then silent.
 func TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting(t *testing.T) {
 	leaderR, f, stored := newFullFollowerPair(t)
 	interval := f.electionTimeout
@@ -486,14 +490,99 @@ func TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting(t *testing.T) {
 	if leaderR.rl.IsLimited() {
 		t.Fatal("the leader still refuses after the follower reported less than the release level")
 	}
+	if n := carryReports(t, leaderR, f, 3*interval, f.tickFunc); n != 1 {
+		t.Fatalf("a quiesced follower below the release level sent %d more reports, want one repeat", n)
+	}
 	if n := carryReports(t, leaderR, f, 3*interval, f.tickFunc); n != 0 {
-		t.Fatalf("a quiesced follower below the release level sent %d more reports, want none", n)
+		t.Fatalf("a quiesced follower sent %d reports after the repeat, want none", n)
+	}
+}
+
+// TestQuiesce_DroppedReleaseReportIsRepeated pins that a leader admits
+// proposals again although a full send queue dropped the first report that
+// named room: the quiesced follower repeats it while its last report of a full
+// log still counts on the leader. With the repeat dropped too, the leader
+// still refuses at that moment, and admits one tick later, when the report of
+// the full log expires: a third report would come too late to change anything.
+func TestQuiesce_DroppedReleaseReportIsRepeated(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dropRepeat bool
+	}{
+		{"the first report dropped", false},
+		{"the repeat dropped too", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaderR, f, stored := newFullFollowerPair(t)
+			interval := f.electionTimeout
+
+			// Active: two reports of a full log, the leader limited past its
+			// debounce. Then quiesced, up to the tick of the third report.
+			if n := carryReports(t, leaderR, f, 2*interval+1, (*raft).tickRateLimit); n != 2 {
+				t.Fatalf("a full follower sent %d reports in two intervals, want 2", n)
+			}
+			leaderR.quiesce.active = true
+			f.quiesce.active = true
+			if n := carryReports(t, leaderR, f, interval-1, f.tickFunc); n != 1 {
+				t.Fatalf("a quiesced full follower sent %d reports up to its third interval, want one", n)
+			}
+
+			// dropReports ticks both for one interval and loses what the
+			// follower sends. It returns how many reports were lost.
+			dropReports := func() int {
+				lost := 0
+				for range interval {
+					leaderR.tickFunc(leaderR)
+					f.tickFunc(f)
+					lost += len(collectMessages(f, proto.RateLimit))
+					f.drainMessages()
+					leaderR.drainMessages()
+				}
+				return lost
+			}
+
+			stored.Store(10) // the follower compacted
+			if n := dropReports(); n != 1 {
+				t.Fatalf("a quiesced follower that compacted sent %d reports in one interval, want one", n)
+			}
+			var repeats int
+			if tc.dropRepeat {
+				repeats = dropReports()
+			} else {
+				repeats = carryReports(t, leaderR, f, interval, f.tickFunc)
+			}
+			if repeats != 1 {
+				t.Errorf("the follower repeated its report %d times in the next interval, want once", repeats)
+			}
+
+			last := leaderR.log.lastIndex()
+			err := leaderR.step(forwardedPropose(leaderR, proto.Entry{Cmd: []byte("forwarded")}))
+			if tc.dropRepeat {
+				if !errors.Is(err, ErrLogMemoryFull) {
+					t.Fatalf("forwarded propose with every report of room lost = %v, want ErrLogMemoryFull", err)
+				}
+				leaderR.tickFunc(leaderR)
+				if leaderR.rl.IsLimited() {
+					t.Fatal("the leader still refuses after the report of the full log expired")
+				}
+			} else {
+				if err != nil {
+					t.Errorf("forwarded propose after the repeated report = %v, want nil", err)
+				}
+				if got := leaderR.log.lastIndex(); got != last+1 {
+					t.Errorf("lastIndex = %d, want %d: the proposal was not appended", got, last+1)
+				}
+			}
+			if n := carryReports(t, leaderR, f, 3*interval, f.tickFunc); n != 0 {
+				t.Errorf("the quiesced follower sent %d reports after the repeat, want none", n)
+			}
+		})
 	}
 }
 
 // TestQuiesce_OneByteLimitReportsEnd pins that a quiesced follower with a
-// limit so small that its release level is zero bytes stops reporting once it
-// holds nothing: the limiter admits at once then, so nothing is owed.
+// limit so small that only an empty log is below its release level stops
+// reporting once it holds nothing.
 func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 	f := newTestRaftRateLimited(2, 1)
 	f.becomeFollower(1, 1)
@@ -512,7 +601,11 @@ func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 	}
 	f.drainMessages()
 	stored.Store(0)
-	if n := reports(); n != 1 {
-		t.Fatalf("a quiesced follower that holds nothing sent %d reports, want one", n)
+	if n := reports(); n != 2 {
+		t.Fatalf("a quiesced follower that holds nothing sent %d reports, want one and its repeat", n)
+	}
+	f.drainMessages()
+	if n := reports(); n != 0 {
+		t.Fatalf("a quiesced follower that holds nothing sent %d reports after the repeat, want none", n)
 	}
 }

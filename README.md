@@ -304,9 +304,10 @@ the WAL. Every setting that acknowledges earlier is opt-in and named:
 `HostConfig.NotifyCommit` (`CommittedC()` fires on local WAL persistence) and
 `writemode.WALDurable`, and two store options: `WithMemoryLogDB()` (the
 Raft log is kept in memory only) and `WithLogDB(l)` (the store's own guarantee replaces the WAL's).
-Witnesses vote in the commit quorum but store no log payload, so with a
-witness in the shard a commit can rest on the leader's copy of the payload
-alone. Tests in `pkg`, `pkg/config` and `pkg/writemode` fail if a
+Witnesses vote in the commit quorum but store no application commands, only
+the index and term of those entries (membership entries are stored whole), so
+with a witness in the shard a commit of an application write can rest on the
+leader's copy of the command alone. Tests in `pkg`, `pkg/config` and `pkg/writemode` fail if a
 default weakens durability or a new setting is left unclassified.
 [docs/durable-by-default/README.md](docs/durable-by-default/README.md) lists
 what each setting gives up.

@@ -598,12 +598,13 @@ type raft struct {
 	// Followers send their in-memory log size to the leader every
 	// election timeout.
 	rateLimitTick int
-	// rateLimitReportedFull is true from a report, quiesced or not, that
-	// named more bytes than this follower's limit until one that named less
-	// than the release level (server.InMemRateLimiter.BelowRelease). While
-	// it is true a quiesced follower keeps reporting
-	// (tickQuiescedRateLimit). sendRateLimitMessage sets it.
-	rateLimitReportedFull bool
+	// rateLimitReportsOwed is the number of reports below the release level
+	// (server.InMemRateLimiter.BelowRelease) this follower still owes the
+	// leader. A report, quiesced or not, that names more bytes than the limit
+	// sets it to server.ReportLifetime, and each report below the release
+	// level takes one off. While it is not zero a quiesced follower keeps
+	// reporting (tickQuiescedRateLimit). sendRateLimitMessage sets it.
+	rateLimitReportsOwed int
 
 	// PRNG for election jitter, seeded from crypto/rand.
 	rng *mathrand.Rand
@@ -4682,17 +4683,23 @@ func (r *raft) tickRateLimit() {
 
 // tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
 // follower that has not been above its limit sends no report while quiesced.
-// One that has keeps reporting at the same interval until it holds less than
-// the release level (70 percent of the limit), and then reports once more.
-// The leader ticks its limiter while quiesced too and drops a report after
-// two intervals, so without the reports above the limit it would admit
-// proposals while this follower is still full; and it releases only below
-// the release level, so a report between the two is not the last one it
-// needs. A report is not activity: the leader records it without leaving
-// quiesce (handleLeaderRateLimit).
+// One that has keeps reporting at the same interval until it has sent
+// server.ReportLifetime reports in a row that name less than the release
+// level (70 percent of the limit). The leader ticks its limiter while
+// quiesced too and drops a report older than that many intervals, so without
+// the reports above the limit it would admit proposals while this follower is
+// still full; and it releases only below the release level, so a report
+// between the two is not the last one it needs. A report is not activity: the
+// leader records it without leaving quiesce (handleLeaderRateLimit).
 //
-// The last report is sent within one election timeout of the follower
-// falling below the release level. The leader admits on its next tick after
+// The first report below the release level is the one that releases the
+// leader. It is repeated because a full send queue can drop it and nothing
+// acknowledges it. The repeats end when the last report at or above the
+// release level has expired on the leader: from then on that report holds
+// nothing back, and one more would change nothing.
+//
+// The first report below the release level is sent within one election timeout
+// of the follower falling below it. The leader admits on its next tick after
 // that report, but not before it has refused for more than
 // server.ChangeTickThreshold ticks: with an election timeout shorter than
 // that, the limiter's own minimum decides. Only when every size it counts is
@@ -4702,7 +4709,7 @@ func (r *raft) tickQuiescedRateLimit() {
 		return
 	}
 	full := r.rl.HeldBytes() > r.rl.MaxSize()
-	if !full && !r.rateLimitReportedFull {
+	if !full && r.rateLimitReportsOwed == 0 {
 		return
 	}
 	r.rateLimitTick++
@@ -4714,8 +4721,10 @@ func (r *raft) tickQuiescedRateLimit() {
 
 // sendRateLimitMessage sends the local in-memory log size to the leader
 // via a RateLimit message. The Hint field carries the size, and
-// rateLimitReportedFull follows that same size: set over the limit, cleared
-// below the release level, and kept in between.
+// rateLimitReportsOwed follows that same size: all reports are owed after one
+// over the limit, one less after each below the release level, and all again
+// when a report in between interrupts them, because that one starts a new
+// expiry on the leader.
 func (r *raft) sendRateLimitMessage() {
 	if r.leaderID == noLeader {
 		return
@@ -4723,9 +4732,13 @@ func (r *raft) sendRateLimitMessage() {
 	held := r.rl.HeldBytes()
 	switch {
 	case held > r.rl.MaxSize():
-		r.rateLimitReportedFull = true
+		r.rateLimitReportsOwed = server.ReportLifetime
+	case r.rateLimitReportsOwed == 0:
+		// The leader needs no report from this follower to admit.
 	case r.rl.BelowRelease(held):
-		r.rateLimitReportedFull = false
+		r.rateLimitReportsOwed--
+	default:
+		r.rateLimitReportsOwed = server.ReportLifetime
 	}
 	r.send(proto.Message{
 		Type: proto.RateLimit,

@@ -527,6 +527,9 @@ func TestShardLimit_LogsBelowTwoFrames(t *testing.T) {
 	for shardID, limit := range limits {
 		startLimitedShard(t, h, shardID, limit)
 	}
+	// The warning is written by the contained-diagnostics worker, which may
+	// not have run yet when the last shard has its leader.
+	awaitContainedDiagnostics(t)
 	counts := make(map[uint64]int)
 	for _, line := range out.lines() {
 		var rec struct {
