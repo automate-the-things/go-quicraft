@@ -337,9 +337,9 @@ type Barrier struct {
 	// of the sealed state.
 	loadGeneration uint64
 
-	// claimedState is a private copy of the state that last carried this
-	// barrier's claim to the StatePersister (Unseal, Rotate, PurgeEpochsBefore or
-	// a live reload), nil before the first. persistBackoffState writes it in place of a loaded blob
+	// claimedState is a private copy of the last state with this barrier's claim
+	// that was persisted (Unseal, Rotate, PurgeEpochsBefore) or that a verified
+	// live reload adopted, nil before the first. persistBackoffState writes it in place of a loaded blob
 	// that is the same state from before the claim. Cleared by Reset. Guarded
 	// by mu.
 	claimedState *SealedRootKey
@@ -4330,7 +4330,6 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 		if err := b.carryClaimLocked(sealed, params); err != nil {
 			return err
 		}
-		b.claimedState = cloneSealedRootKey(sealed)
 	}
 	b.sealed = sealed
 	b.salt = sealed.Salt
@@ -4339,6 +4338,7 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	b.params = params
 	if verified {
 		b.raiseVerifiedEpochFloorLocked(sealed.Epoch)
+		b.claimedState = cloneSealedRootKey(sealed)
 	}
 	// A loaded root key ends first boot; see firstBoot.
 	b.firstBoot = false

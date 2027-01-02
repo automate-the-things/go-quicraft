@@ -412,7 +412,8 @@ MAC it names, then verified under the loaded root key (`ErrLiveReloadKeyChange`)
 load-generation fence → `Epoch`, `Salt` and the algorithms of every epoch whose
 cipher the barrier holds and the blob still names unchanged
 (`ErrLiveReloadKeyChange`) →
-a blob below the claimed `LoadGeneration` refused by a superseded barrier
+a blob below the claimed `LoadGeneration`, or an `HKDFV2` one at it where the
+barrier holds and writes `HKDFV3`, refused by a superseded barrier
 (`*SupersededError`), otherwise re-stamped with the claim and written through the
 `StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
 
@@ -988,8 +989,10 @@ raises its `MinEpoch` record after `Initialize`.
 `StatePersister` keeps its job, the count of failed unseals included. Every
 epoch the barrier puts into the state it hands over is a verified one; a write
 that only counts a failed unseal carries the epoch of the stored blob unchanged.
-That write keeps the barrier's claim: when the loaded blob is the claimed state
-from before the claim, the claimed state is written with the new counters.
+That write keeps the barrier's claim: the barrier holds a copy of its last claimed
+state, which follows each durable rotation and purge and each verified live
+reload. When the loaded blob is that state from before the claim or in the earlier
+form, the copy is written with the new counters.
 
 A rotation at epoch `math.MaxUint64` is refused with `ErrEpochExhausted`, and
 `ErrInvalidSealedEpoch` names only the epoch of a loaded blob.
