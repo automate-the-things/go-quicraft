@@ -351,7 +351,8 @@ func TestReadRefusal(t *testing.T) {
 // TestProposalRefusal is the home of the edges of the rule of Try: the
 // not-leader rejection and ErrTransferInProgress in, everything else out. An
 // ErrTransferInProgress inside an error that reports a possibly applied command
-// is out, while a not-leader rejection in that form (post-delivery) is in.
+// is out, also when the error holds a not-leader rejection as well, while a
+// not-leader rejection alone in that form (post-delivery) is in.
 // ErrReadIndexNotReady is out because no proposal is refused with it.
 func TestProposalRefusal(t *testing.T) {
 	for _, tc := range []struct {
@@ -367,6 +368,11 @@ func TestProposalRefusal(t *testing.T) {
 		{"wrapped transfer in progress", fmt.Errorf("propose: %w", quicraft.ErrTransferInProgress), true},
 		{"transfer in progress, possibly applied", possiblyAppliedTransfer(), false},
 		{"wrapped transfer in progress, possibly applied", fmt.Errorf("propose: %w", possiblyAppliedTransfer()), false},
+		{"transfer in progress and not leader", errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader), true},
+		{"transfer in progress and not leader, possibly applied", &quicraft.MaybeAppliedError{
+			Err: errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader),
+		}, false},
+		{"transfer in progress, possibly applied, and not leader", errors.Join(possiblyAppliedTransfer(), preflightNotLeader()), false},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
 		{"timeout", quicraft.ErrTimeout, false},
 		{"system busy", quicraft.ErrSystemBusy, false},
