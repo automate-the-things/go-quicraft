@@ -501,9 +501,8 @@ func TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting(t *testing.T) {
 // TestQuiesce_DroppedReleaseReportIsRepeated pins that a leader admits
 // proposals again although a full send queue dropped the first report that
 // named room: the quiesced follower repeats it while its last report of a full
-// log still counts on the leader. With the repeat dropped too, the leader
-// still refuses at that moment, and admits one tick later, when the report of
-// the full log expires: a third report would come too late to change anything.
+// log still counts on the leader. With the repeat dropped too, the follower
+// stays silent, and the leader admits when the report of the full log expires.
 func TestQuiesce_DroppedReleaseReportIsRepeated(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

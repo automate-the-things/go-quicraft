@@ -25,11 +25,14 @@ import "sync/atomic"
 const DefaultReportInterval uint64 = 10
 
 // ReportLifetime is the number of report intervals a follower report is kept
-// without an update, so one lost report does not drop it. A report is dropped
-// only when it is older than that (gc compares strictly), so of the reports
-// that follow it one interval apart, exactly this many reach the leader while
-// it still counts. A quiesced follower that fell below the release level
-// therefore sends this many reports before it is silent.
+// without an update, so one lost report does not drop it. The limiter that
+// keeps the report expires it, by its own ticks and not by the sender's, when
+// it is older than that (gc compares strictly).
+//
+// It is also the number of reports a quiesced follower that fell below the
+// release level hands out before it is silent. That is a limit on attempts:
+// each of them can be lost, and then the limiter releases when the last report
+// at or above the release level expires.
 const ReportLifetime = 2
 
 // gcTick is the number of ticks a follower report is kept at the default
