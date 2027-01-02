@@ -25,7 +25,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 )
 
 // defaultEpoch is an entry with the default key derivation.
@@ -1399,7 +1398,12 @@ func TestEarlierForm_WithoutAnAlgorithmKeepsItsForm(t *testing.T) {
 // same number writes, does not come back in place of the claimed one.
 func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 	ctx := context.Background()
-	current, s, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	plaintext := []byte("data")
+	current, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	other, err := newTestStrategy([]byte("another passphrase"))
+	if err != nil {
+		t.Fatalf("newTestStrategy: %v", err)
+	}
 	claimed := func(t *testing.T) (*Barrier, *recordingPersister, *SealedRootKey) {
 		t.Helper()
 		p := &recordingPersister{}
@@ -1432,14 +1436,33 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 		}
 	}
 
-	for name, change := range map[string]func(*SealedRootKey){
-		"the same state": func(*SealedRootKey) {},
-		"wrapped anew":   func(k *SealedRootKey) { k.CreatedAt = k.CreatedAt.Add(time.Hour) },
+	// rewrapped is k with its root key wrapped anew for the other passphrase.
+	rewrapped := func(t *testing.T, k *SealedRootKey) *SealedRootKey {
+		t.Helper()
+		rootKey, err := s.UnsealRootKey(ctx, k, Credentials{})
+		if err != nil {
+			t.Fatalf("UnsealRootKey: %v", err)
+		}
+		fresh, err := other.SealRootKey(ctx, rootKey, Credentials{})
+		if err != nil {
+			t.Fatalf("SealRootKey: %v", err)
+		}
+		fresh.Epoch, fresh.KnownEpochs, fresh.Salt = k.Epoch, k.KnownEpochs, k.Salt
+		fresh.Algorithm, fresh.LoadGeneration = k.Algorithm, k.LoadGeneration
+		return fresh
+	}
+	for _, tc := range []struct {
+		name   string
+		opens  SealingStrategy
+		change func(*testing.T, *SealedRootKey) *SealedRootKey
+	}{
+		{"the same state", s, func(_ *testing.T, k *SealedRootKey) *SealedRootKey { return k }},
+		{"wrapped anew", other, rewrapped},
 	} {
-		t.Run("unsealed, "+name, func(t *testing.T) {
+		t.Run("unsealed, "+tc.name, func(t *testing.T) {
 			b, p, own := claimed(t)
-			same := earlierForm(t, s, 1, own)
-			change(same)
+			_, before := p.snapshot()
+			same := earlierForm(t, tc.opens, 1, tc.change(t, own))
 			if err := b.SetSealedRootKey(same); err != nil {
 				t.Fatalf("SetSealedRootKey: %v", err)
 			}
@@ -1449,10 +1472,23 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 				t.Errorf("generation %d and version %d in force, want %d and %d",
 					held.LoadGeneration, b.hkdfVersion, own.LoadGeneration, held.HKDFVersion)
 			}
+			// What the reload persisted opens with the credential of the blob.
+			written, calls := p.snapshot()
+			if calls != before+1 {
+				t.Fatalf("the reload made %d writes, want 1", calls-before)
+			}
+			checkRecord(t, "the write of the reload", written, want)
+			if !bytes.Equal(written.Ciphertext, same.Ciphertext) || !bytes.Equal(held.Ciphertext, same.Ciphertext) {
+				t.Error("the reload did not keep the wrapped root key it was given")
+			}
+			mustDecrypt(t, unsealedWith(t, tc.opens, written), ct, plaintext)
 			if err := b.Seal(); err != nil {
 				t.Fatalf("Seal: %v", err)
 			}
 			checkFailedUnseal(t, b, p)
+			if last, _ := p.snapshot(); !bytes.Equal(last.Ciphertext, same.Ciphertext) {
+				t.Error("the write of the failed unseal has another wrapped root key")
+			}
 		})
 	}
 	t.Run("sealed", func(t *testing.T) {
