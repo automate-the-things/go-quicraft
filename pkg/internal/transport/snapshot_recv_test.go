@@ -16,11 +16,13 @@ package transport
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -3572,16 +3574,119 @@ func memoryCount() (inUse, allocated int64) {
 	return int64(m.HeapAlloc), int64(m.TotalAlloc)
 }
 
+// allocSample is what the process allocated while one sample ran: the bytes,
+// and the bytes of each call stack that allocated.
+type allocSample struct {
+	bytes  int64
+	stacks map[[32]uintptr]int64
+}
+
+// sampleAllocations runs act and returns what the process allocated meanwhile.
+func sampleAllocations(act func()) allocSample {
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	earlier := allocatedByStack()
+	_, before := memoryCount()
+	act()
+	_, after := memoryCount()
+	stacks := allocatedByStack()
+	for stack, n := range earlier {
+		stacks[stack] -= n
+	}
+	return allocSample{bytes: after - before, stacks: stacks}
+}
+
+// TestSampleAllocations_SameOnEveryProcessorCount samples code that uses pools
+// the collections before it have emptied. Each pool takes memory for every
+// processor again, which is no memory of the code that is measured.
+func TestSampleAllocations_SameOnEveryProcessorCount(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(256))
+	least := leastOfSamples(t, func(*testing.T) allocSample {
+		return sampleAllocations(func() {
+			for range 8 {
+				new(sync.Pool).Get()
+			}
+		})
+	})
+	if least.bytes > memorySlack {
+		t.Errorf("eight empty pools took more than %d bytes: %v", memorySlack, least)
+	}
+	if !strings.Contains(least.String(), "TestSampleAllocations_SameOnEveryProcessorCount") {
+		t.Errorf("the sample does not name the code that allocated: %v", least)
+	}
+}
+
+// allocatedByStack returns the bytes each call stack has allocated since the
+// process started, as far as the memory profile saw them. What was allocated
+// before the last two collections is in it, which memoryCount runs.
+func allocatedByStack() map[[32]uintptr]int64 {
+	runtime.GC()
+	runtime.GC()
+	var records []runtime.MemProfileRecord
+	n, ok := runtime.MemProfile(nil, true)
+	for !ok {
+		records = make([]runtime.MemProfileRecord, n+64)
+		n, ok = runtime.MemProfile(records, true)
+	}
+	stacks := make(map[[32]uintptr]int64, n)
+	for _, r := range records[:n] {
+		stacks[r.Stack0] += r.AllocBytes
+	}
+	return stacks
+}
+
+// String names the ten call stacks that allocated the most, the innermost
+// functions first. Those of the sampling itself are left out.
+func (a allocSample) String() string {
+	type site struct {
+		bytes int64
+		at    string
+	}
+	var sites []site
+	for stack, n := range a.stacks {
+		if at := describeStack(stack[:]); n > 0 && !strings.Contains(at, "allocatedByStack") {
+			sites = append(sites, site{n, at})
+		}
+	}
+	slices.SortFunc(sites, func(x, y site) int {
+		return cmp.Or(cmp.Compare(y.bytes, x.bytes), strings.Compare(x.at, y.at))
+	})
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d bytes from %d call stacks, the largest:", a.bytes, len(sites))
+	for _, s := range sites[:min(10, len(sites))] {
+		fmt.Fprintf(&b, "\n%8d bytes: %s", s.bytes, s.at)
+	}
+	return b.String()
+}
+
+// describeStack names the functions of a call stack that ends at the first zero.
+func describeStack(stack []uintptr) string {
+	if end := slices.Index(stack, 0); end >= 0 {
+		stack = stack[:end]
+	}
+	if len(stack) == 0 {
+		return "unknown"
+	}
+	var calls []string
+	for frames := runtime.CallersFrames(stack); ; {
+		frame, more := frames.Next()
+		calls = append(calls, fmt.Sprintf("%s (%s:%d)", frame.Function, filepath.Base(frame.File), frame.Line))
+		if !more {
+			return strings.Join(calls, " < ")
+		}
+	}
+}
+
 // leastOfSamples runs sample five times, each in a synctest bubble of its own,
-// and returns the smallest number of bytes it reported. The count of allocated
-// bytes is that of the whole process: what else runs in it can add to a sample
-// and never take from it, so memory the receiver itself takes is in all five.
-func leastOfSamples(t *testing.T, sample func(t *testing.T) int64) int64 {
+// and returns the one with the fewest bytes. The count of allocated bytes is
+// that of the whole process: what else runs in it can add to a sample and never
+// take from it, so memory the receiver itself takes is in all five.
+func leastOfSamples(t *testing.T, sample func(t *testing.T) allocSample) allocSample {
 	t.Helper()
-	least := int64(-1)
-	for range 5 {
+	var least allocSample
+	for i := range 5 {
 		synctest.Test(t, func(t *testing.T) {
-			if got := sample(t); least < 0 || got < least {
+			if got := sample(t); i == 0 || got.bytes < least.bytes {
 				least = got
 			}
 		})
@@ -3815,7 +3920,7 @@ func TestSnapshotReceive_NextFileIsReservedFirst(t *testing.T) {
 	const path, metadata = "/snapshots/file-1", 2 * memorySlack
 	for _, short := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("%d bytes short", short), func(t *testing.T) {
-			least := leastOfSamples(t, func(t *testing.T) int64 {
+			least := leastOfSamples(t, func(t *testing.T) allocSample {
 				sr := defaultSnapshotReceiver(t)
 				var record int64
 				x, frames := metadataTransfer(t, 2, func(i uint64, c *proto.SnapshotChunk) {
@@ -3833,24 +3938,24 @@ func TestSnapshotReceive_NextFileIsReservedFirst(t *testing.T) {
 				// data, or for less than the file.
 				other := sr.AvailableMemory() - int64(len(path)) - record - 1 + 2*short
 				sr.memoryBudget.Add(-other)
-				_, before := memoryCount()
-				x.link.send(frames[1])
-				<-x.link.gone
-				_, after := memoryCount()
+				taken := sampleAllocations(func() {
+					x.link.send(frames[1])
+					<-x.link.gone
+				})
 				sr.memoryBudget.Add(other)
 				checkBudgetRestored(t, sr)
 				if short == 0 {
 					x.checkReceived(t)
-					return 0
+					return allocSample{}
 				}
 				var over *SnapshotMemoryBudgetExceededError
 				if !errors.As(x.rejected, &over) || over.Budget != sr.maxMemory {
 					t.Errorf("the transfer ended with %v, want the budget of %d bytes exceeded", x.rejected, sr.maxMemory)
 				}
-				return after - before
+				return taken
 			})
-			if least > memorySlack {
-				t.Errorf("at least %d bytes were allocated for a file that was refused", least)
+			if least.bytes > memorySlack {
+				t.Errorf("a file that was refused took more than %d bytes: %v", memorySlack, least)
 			}
 		})
 	}
@@ -3862,7 +3967,7 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 	const declared = 4 << 20
 	for name, frameLength := range map[string]uint32{"more than the frame": declared / 2, "more than the budget": 2 * declared} {
 		t.Run(name, func(t *testing.T) {
-			least := leastOfSamples(t, func(t *testing.T) int64 {
+			least := leastOfSamples(t, func(t *testing.T) allocSample {
 				sr := newSnapshotReceiver(1, declared/2, 0, 0, newTestHandler())
 				x := newTestTransfer(1, 1, 1)
 				c := x.chunk(0, nil)
@@ -3870,11 +3975,11 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 				frame := frameOfChunk(t, &c)
 				binary.LittleEndian.PutUint32(frame[len(frame)-4:], declared)
 				putFrameHeader(frame, frameLength, FrameFlags(frame[3]), WireVersion)
-				_, before := memoryCount()
-				go x.receive(sr)
-				x.link.send(frame)
-				<-x.link.gone
-				_, after := memoryCount()
+				taken := sampleAllocations(func() {
+					go x.receive(sr)
+					x.link.send(frame)
+					<-x.link.gone
+				})
 				var over *SnapshotMemoryBudgetExceededError
 				if frameLength < declared {
 					if !errors.Is(x.rejected, proto.ErrBufferTooSmall) {
@@ -3884,10 +3989,10 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 					t.Errorf("the transfer ended with %v, want the budget exceeded", x.rejected)
 				}
 				checkBudgetRestored(t, sr)
-				return after - before
+				return taken
 			})
-			if least > 4*memorySlack {
-				t.Errorf("at least %d bytes were allocated", least)
+			if least.bytes > 4*memorySlack {
+				t.Errorf("a refused chunk took more than %d bytes: %v", 4*memorySlack, least)
 			}
 		})
 	}
