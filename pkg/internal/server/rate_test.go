@@ -15,6 +15,7 @@
 package server
 
 import (
+	"math"
 	"sync"
 	"testing"
 )
@@ -398,8 +399,8 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 		rl.Tick()
 	}
 
-	// At exactly 70: limitedBy returns maxSz >= maxSize*7/10
-	// which is 70 >= 70 = true, so we should still be limited.
+	// At exactly 70 the size is not below 70 percent of 100, so the limiter
+	// stays limited (BelowRelease).
 	rl.Set(70)
 	if !rl.RateLimited() {
 		t.Fatal("expected still rate limited at exactly 70% (>= threshold)")
@@ -410,10 +411,48 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 		rl.Tick()
 	}
 
-	// At 69: 69 >= 70 is false, so we should exit rate limiting.
+	// 69 is below 70 percent of 100, so the limiter is released.
 	rl.Set(69)
 	if rl.RateLimited() {
 		t.Fatal("expected not rate limited at 69%")
+	}
+}
+
+// TestInMemRateLimiter_ReleaseLevelIsExact pins that a size counts as released
+// exactly when it is below 70 percent of the limit: also when 70 percent of
+// the limit is not a whole number of bytes, and when the limit is so large
+// that seven times it does not fit in a uint64.
+func TestInMemRateLimiter_ReleaseLevelIsExact(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+		below uint64 // the largest size below 70 percent of limit
+	}{
+		{"70 percent is whole", 1000, 699},
+		{"70 percent is 700.7", 1001, 700},
+		{"70 percent is 706.3", 1009, 706},
+		{"70 percent is 0.7", 1, 0},
+		{"70 percent is 1.4", 2, 1},
+		{"largest limit that divides by ten", math.MaxUint64 - 5, 12912720851596686126},
+		{"largest limit", math.MaxUint64, 12912720851596686130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, size := range []struct {
+				held     uint64
+				released bool
+			}{{tc.below, true}, {tc.below + 1, false}} {
+				rl := NewInMemRateLimiter(tc.limit)
+				if got := rl.BelowRelease(size.held); got != size.released {
+					t.Errorf("BelowRelease(%d) with limit %d = %t, want %t", size.held, tc.limit, got, size.released)
+				}
+				// The limiter itself applies the same level.
+				rl.LimitNow()
+				rl.Set(size.held)
+				if got := rl.RateLimited(); got == size.released {
+					t.Errorf("a limited limiter holding %d of %d bytes: limited = %t, want %t", size.held, tc.limit, got, !size.released)
+				}
+			}
+		})
 	}
 }
 

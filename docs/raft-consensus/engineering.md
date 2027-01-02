@@ -1775,8 +1775,16 @@ held bytes.
 ### Leader side
 
 - `handleLeaderRateLimit` records follower in-memory sizes reported via
-  `RateLimit` messages (`msg.Hint` carries the size).
-- `rateLimited()` reports whether the threshold is exceeded.
+  `RateLimit` messages (`msg.Hint` carries the size). A report older than
+  `server.ReportLifetime` (2) report intervals, which are election timeouts, is
+  dropped.
+- `rateLimited()` applies one rule to the largest of the leader's own held bytes
+  and every report: limited above 100% of the limit, released below the release
+  level, 70% of the limit. `InMemRateLimiter.BelowRelease` is the one definition
+  of that level, here and on the follower. It rounds up, so a size is released
+  exactly when it is below 70%, also for a limit that is not divisible by ten.
+  A change waits until the state has lasted more than `ChangeTickThreshold` (10)
+  ticks, except that a shard that counts no bytes is released at once.
 - `admitForwardedEntries` checks a proposal forwarded by a follower against this
   leader's shard and host limits. When either is reached it admits only
   membership changes, refuses the other entries, and sends the follower a
@@ -1784,9 +1792,18 @@ held bytes.
 
 ### Follower side
 
-- `tickRateLimit()` runs every non-quiesced follower tick and sends the local
-  in-memory log size to the leader every `electionTimeout` ticks via a
+- `tickRateLimit()` runs every non-quiesced follower tick and sends the held log
+  bytes, whatever they are, to the leader every `electionTimeout` ticks via a
   `RateLimit` message.
+- `tickQuiescedRateLimit()` does the same in a quiesced shard, but only for a
+  follower that is above its limit or has reported that it was. Such a follower
+  keeps reporting until `server.ReportLifetime` (2) reports in a row named less
+  than the release level, and is then silent. The first of them releases the
+  leader. The second is for a first one that a full send queue dropped: no
+  message acknowledges a report. A third would change nothing, because the last
+  report at or above the release level has expired on the leader by then. A
+  report at or above the release level in between starts the count again. The
+  leader records these reports without leaving quiesce.
 - `handleFollowerRateLimit` records the leader's refusal of a forwarded proposal
   when the message comes from the current leader and the shard has a limit. The
   follower then refuses its own proposals until the report expires, two report
