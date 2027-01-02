@@ -433,20 +433,27 @@ func shorten(text string) string {
 	return text[:200] + " ... " + text[len(text)-200:]
 }
 
-// probeRecords returns the records of an Initialize whose probe fails with
-// cause.
-func probeRecords(t *testing.T, cause error) []string {
+// initializeWithCause initializes b with h as the log handler. The probe of the
+// encryptor fails with cause.
+func initializeWithCause(t *testing.T, b *Barrier, cause error, h slog.Handler) {
 	t.Helper()
-	b := MustNewBarrier(DefaultBarrierConfig(1))
 	enc := newFaultyAADEncryptor(context.Background(), t)
 	enc.encryptErr = cause
-	h := &setupHandler{b: b}
 	out := callWithHandler(t, h, func() (uint64, error) {
 		return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: enc}, Credentials{})
 	})
 	if out != (rotateOutcome{}) {
 		t.Fatalf("Initialize ended with %+v, want a plain return", out)
 	}
+}
+
+// probeRecords returns the records of an Initialize whose probe fails with
+// cause.
+func probeRecords(t *testing.T, cause error) []string {
+	t.Helper()
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	h := &setupHandler{b: b}
+	initializeWithCause(t, b, cause, h)
 	return h.records
 }
 
@@ -664,5 +671,80 @@ func TestReplaceAttrRecognisesTheProbeError(t *testing.T) {
 				t.Fatalf("a method of the encryptor's error ran %d time(s), want none", *c.calls)
 			}
 		})
+	}
+}
+
+// probeLines returns the lines of the record of a failed probe in two outputs
+// that one log handler writes, for an Initialize whose probe fails with cause.
+func probeLines(t *testing.T, cause error) [2]string {
+	t.Helper()
+	var logs [2]bytes.Buffer
+	h := slog.NewMultiHandler(slog.NewTextHandler(&logs[0], nil), slog.NewTextHandler(&logs[1], nil))
+	initializeWithCause(t, MustNewBarrier(DefaultBarrierConfig(1)), cause, h)
+	return [2]string{recordWith(t, logs[0].String(), probeRecordMessage), recordWith(t, logs[1].String(), probeRecordMessage)}
+}
+
+// TestProbeRecordMakesTheTextOnce pins that a probe record that goes to two
+// outputs asks for the logged form of the cause once, and that both hold the
+// same text, also when a method of the cause panics.
+func TestProbeRecordMakesTheTextOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		form slog.Value
+		want string
+	}{
+		{"text", slog.StringValue("the text for logs"), "the text for logs"},
+		{"text method that panics", slog.AnyValue(&panickingError{"no text"}), "%!v(PANIC=Error method: no text)"},
+		{"panic whose value panics", slog.AnyValue(&panickingError{&panickingError{"no text"}}), "%!v(PANIC=Error method: no text)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cause := &formError{last: 1, form: func(*formError) slog.Value { return c.form }}
+			lines := probeLines(t, cause)
+			if !strings.Contains(lines[0], "failed at encrypt: "+c.want+`"`) {
+				t.Errorf("the first output does not hold %q:\n%s", c.want, lines[0])
+			}
+			if _, first, _ := strings.Cut(lines[0], " error="); !strings.HasSuffix(lines[1], " error="+first) {
+				t.Errorf("the second output differs from the first:\n%s\n%s", lines[1], lines[0])
+			}
+			if cause.calls != 1 {
+				t.Errorf("LogValue ran %d times, want once", cause.calls)
+			}
+		})
+	}
+}
+
+// TestProbeErrorIsFormattedOnceByTwoGoroutines pins that two goroutines that
+// format the error of one probe record get the same text from one LogValue call.
+func TestProbeErrorIsFormattedOnceByTwoGoroutines(t *testing.T) {
+	cause := &formError{last: 1, form: func(*formError) slog.Value { return slog.StringValue("the text for logs") }}
+	err := loggedProbeError(&AADBindingProbeError{Stage: "encrypt", Err: cause})
+	var texts [2]string
+	var wg sync.WaitGroup
+	for i := range texts {
+		wg.Go(func() { texts[i] = err.Error() })
+	}
+	wg.Wait()
+	want := (&AADBindingProbeError{Stage: "encrypt", Err: errors.New("the text for logs")}).Error()
+	if texts != [2]string{want, want} || cause.calls != 1 {
+		t.Fatalf("the texts are %q after %d LogValue call(s), want %q twice after one", texts, cause.calls, want)
+	}
+}
+
+// TestDiscardedProbeErrorIsNotFormatted pins that no method of the encryptor's
+// error runs when a ReplaceAttr discards the error of the probe record.
+func TestDiscardedProbeErrorIsNotFormatted(t *testing.T) {
+	cause := &loggedTypedError{}
+	var logs bytes.Buffer
+	initializeWithCause(t, MustNewBarrier(DefaultBarrierConfig(1)), cause, slog.NewTextHandler(&logs, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == "error" {
+			return slog.Attr{}
+		}
+		return a
+	}}))
+	if line := recordWith(t, logs.String(), probeRecordMessage); strings.Contains(line, " error=") {
+		t.Errorf("record %q holds the discarded error", line)
+	}
+	if cause.calls != 0 {
+		t.Errorf("a method of the discarded error ran %d time(s), want none", cause.calls)
 	}
 }
