@@ -173,18 +173,11 @@ func isOtherName(name cryptobyte.String) bool {
 		isOneElement(value)
 }
 
-// isX400Address reports whether name is a row of complete DER elements. Nothing
-// more of an x400Address is checked: not which elements there are, and not what
-// is in them.
+// isX400Address reports whether name is a row of complete DER elements (see
+// areElements). Nothing more of an x400Address is checked: not which elements
+// there are, and not what the primitive ones hold.
 func isX400Address(name cryptobyte.String) bool {
-	for !name.Empty() {
-		var element cryptobyte.String
-		var tag cryptobyte_asn1.Tag
-		if !name.ReadAnyASN1(&element, &tag) {
-			return false
-		}
-	}
-	return true
+	return areElements(name, maxNameNesting)
 }
 
 // isDirectoryName reports whether name is the content of a directoryName: one
@@ -290,13 +283,36 @@ func readOID(in *cryptobyte.String) bool {
 	return in.ReadASN1(&id, cryptobyte_asn1.OBJECT_IDENTIFIER) && wellFormedOID(id)
 }
 
-// isOneElement reports whether der is one complete element of any type. It does
-// not look into the element. It reads with encoding/asn1, because cryptobyte
-// refuses a tag number above 30, which a value of any type may have.
+// maxNameNesting is how many constructed elements may lie inside one another in
+// a value of any type. No value in use is known to come near it.
+const maxNameNesting = 16
+
+// isOneElement reports whether der is one complete element of any type, with
+// complete elements inside it when it is constructed (see areElements).
 func isOneElement(der []byte) bool {
 	var element asn1.RawValue
 	rest, err := asn1.Unmarshal(der, &element)
-	return err == nil && len(rest) == 0
+	return err == nil && len(rest) == 0 && areElements(der, maxNameNesting)
+}
+
+// areElements reports whether der is a row of zero or more complete DER
+// elements, and whether the content of each constructed one is such a row too,
+// down to nesting constructed elements inside one another. Past that it refuses,
+// so it reads a byte at most nesting+1 times. What a primitive element holds is
+// not checked.
+//
+// It reads with encoding/asn1, because cryptobyte refuses a tag number above 30,
+// which a value of any type may have. Both refuse an indefinite length.
+func areElements(der []byte, nesting int) bool {
+	for len(der) > 0 {
+		var element asn1.RawValue
+		rest, err := asn1.Unmarshal(der, &element)
+		if err != nil || element.IsCompound && (nesting == 0 || !areElements(element.Bytes, nesting-1)) {
+			return false
+		}
+		der = rest
+	}
+	return true
 }
 
 // extension returns the extension of cert with the identifier id, or nil.
