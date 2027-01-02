@@ -4088,6 +4088,10 @@ type Host struct {
 	importWG       sync.WaitGroup
 	stopCloseErrMu sync.Mutex
 	stopCloseErr   error
+	// heldRecordWG counts the goroutines that hold the record of an adopted
+	// snapshot until the barrier is unsealed, admitted the same way. Each ends
+	// when its node stops, and Close joins them before it closes the LogDB.
+	heldRecordWG sync.WaitGroup
 	// wireSwitchFault is hostOptions.wireSwitchFault.
 	wireSwitchFault func() error
 
@@ -7458,11 +7462,12 @@ func (h *Host) recordStopCloseErr(err error) {
 }
 
 // awaitCloseWaiters joins the RemoveData, StopShard, StopReplica and
-// ImportSnapshot calls admitted before Close began and returns the state
-// machine Close errors of the stops among them. Close calls it after the
-// engine has stopped: the listener dispatcher has then run out, so a stop
-// called from a dispatched listener has already returned and no call waits
-// for itself. Each wait held past closeWaitWarnAfter is reported once.
+// ImportSnapshot calls and the held snapshot records admitted before Close
+// began and returns the state machine Close errors of the stops among them.
+// Close calls it after the engine has stopped: the listener dispatcher has then
+// run out, so a stop called from a dispatched listener has already returned and
+// no call waits for itself. Each wait held past closeWaitWarnAfter is reported
+// once.
 func (h *Host) awaitCloseWaiters() error {
 	h.waitWarnSlow(h.removeDataWG.Wait, "host close still waiting for running data removals; "+
 		"ShutdownTimeout does not bound this wait")
@@ -7471,6 +7476,9 @@ func (h *Host) awaitCloseWaiters() error {
 		"ShutdownTimeout does not bound this wait")
 	h.waitWarnSlow(h.importWG.Wait, "host close still waiting for running snapshot imports; "+
 		"each was cancelled and ends when its reader's Read returns, and "+
+		"ShutdownTimeout does not bound this wait")
+	h.waitWarnSlow(h.heldRecordWG.Wait, "host close still waiting for a snapshot record held by a seal; "+
+		"it ends when its log store write returns, and "+
 		"ShutdownTimeout does not bound this wait")
 	h.stopCloseErrMu.Lock()
 	defer h.stopCloseErrMu.Unlock()
@@ -12836,8 +12844,9 @@ func (h *Host) Close() error {
 		h.unregisterStoppedShardMetrics(stoppedNodes)
 
 		// Join every admitted RemoveData, StopShard, StopReplica and
-		// ImportSnapshot before the LogDB they write is closed and
-		// NodeHostDir, where they delete or write snapshots, is released.
+		// ImportSnapshot and every held snapshot record before the LogDB they
+		// write is closed and NodeHostDir, where they delete or write
+		// snapshots, is released.
 		// A stop Close did not claim still closes its state machine, and its
 		// Close error is joined into this result as well as returned to the
 		// stop's caller. An import was cancelled when Close began, but one
