@@ -3582,7 +3582,12 @@ type allocSample struct {
 }
 
 // sampleAllocations runs act and returns what the process allocated meanwhile.
+// It runs on one processor, as testing.AllocsPerRun does: the collections empty
+// every sync.Pool, and a pool takes 128 bytes for each processor when it is used
+// again. The log record of a refused transfer uses several, so that on a
+// machine with many processors they would outweigh what the receiver takes.
 func sampleAllocations(act func()) allocSample {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	earlier := allocatedByStack()
