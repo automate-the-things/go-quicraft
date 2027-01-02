@@ -609,3 +609,71 @@ func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 		t.Fatalf("a quiesced follower that holds nothing sent %d reports after the repeat, want none", n)
 	}
 }
+
+// TestQuiesce_HeldReleaseReportKeepsItsRepeat pins that the repeat of the
+// report that names room leaves in a later drain than the first one. A size
+// report is ordered, so it waits in the outbound buffer while the step worker
+// drains only free-order messages, or after a drain that had to give it back,
+// and the ticks go on meanwhile: two reports in one batch are one chance to
+// reach the leader, not two.
+func TestQuiesce_HeldReleaseReportKeepsItsRepeat(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// giveBack hands the buffer out once and takes the ordered messages
+		// back, as the engine does when they may not leave yet. Nil leaves
+		// the buffer alone.
+		giveBack func(f *raft)
+	}{
+		{"never handed out", nil},
+		{"withheld from a drain", func(f *raft) {
+			if out := f.withholdOrderedMessages(f.drainMessages(), true, false); len(out) != 0 {
+				t.Fatalf("released %+v, want the report withheld", out)
+			}
+		}},
+		{"requeued after a drain", func(f *raft) { f.requeueMessages(f.drainMessages()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, f, stored := newFullFollowerPair(t)
+			interval := f.electionTimeout
+			f.quiesce.active = true
+
+			// drained ticks the follower and hands everything out every tick.
+			drained := func(ticks int) []uint64 {
+				var sizes []uint64
+				for range ticks {
+					f.tickFunc(f)
+					for _, m := range f.drainMessages() {
+						if m.Type == proto.RateLimit {
+							sizes = append(sizes, m.Hint)
+						}
+					}
+				}
+				return sizes
+			}
+			if got := drained(interval); len(got) != 1 {
+				t.Fatalf("a quiesced full follower reported %v in one interval, want one report", got)
+			}
+
+			stored.Store(10) // the follower compacted
+			for i := range 3 * interval {
+				f.tickFunc(f)
+				if free := f.drainFreeOrderMessages(false); len(free) != 0 {
+					t.Fatalf("free-order drain released %+v, want nothing", free)
+				}
+				if tc.giveBack != nil && i == interval {
+					tc.giveBack(f)
+				}
+			}
+			held := f.drainMessages()
+			if len(held) != 1 || held[0].Type != proto.RateLimit || held[0].Hint != 10 {
+				t.Errorf("the held drain = %+v, want one report of 10", held)
+			}
+			if got := drained(3 * interval); len(got) != 1 || got[0] != 10 {
+				t.Errorf("reports after the held drain = %v, want one repeat of 10", got)
+			}
+			if got := drained(3 * interval); len(got) != 0 {
+				t.Errorf("reports after the repeat = %v, want none", got)
+			}
+		})
+	}
+}
