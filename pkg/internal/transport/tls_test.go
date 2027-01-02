@@ -341,7 +341,7 @@ func TestVerifyConnectionAcceptsGood(t *testing.T) {
 }
 
 // TestVerifyConnectionEmptyPeerCerts verifies that the callback
-// handles empty peer certificates gracefully.
+// rejects an empty peer certificate set with ErrNoPeerCertificate.
 func TestVerifyConnectionEmptyPeerCerts(t *testing.T) {
 	caCertPEM, _, certPEM, keyPEM := generateTestCertPair(t)
 
@@ -376,8 +376,8 @@ func TestVerifyConnectionEmptyPeerCerts(t *testing.T) {
 }
 
 // TestBuildMTLSTLS_CurvePreferences verifies that buildMTLSTLS pins
-// CurvePreferences on BOTH roles — an unpinned list negotiates ML-KEM hybrid
-// key exchange and pays ~5% per handshake — and that what it pins is the list
+// CurvePreferences on BOTH roles — an unpinned list offers the Go
+// toolchain's default groups — and that what it pins is the list
 // this build is allowed to offer.
 //
 // WHICH list that is depends on the `fips` build tag, so the judgement lives in

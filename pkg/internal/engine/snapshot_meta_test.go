@@ -58,8 +58,8 @@ func headerlessMetaRecord(size int, index, term, shardID, replicaID, createdAt, 
 }
 
 // TestSnapshotMeta_RoundTrip pins the record this binary writes: it is
-// self-describing (magic + version + body length) and every field survives a
-// round trip.
+// self-describing (magic + version + body length) and the identity, creation
+// time, epoch and compression fields survive a round trip.
 func TestSnapshotMeta_RoundTrip(t *testing.T) {
 	in := SnapshotMeta{
 		Index:       900,
@@ -102,7 +102,7 @@ func TestSnapshotMeta_RoundTrip(t *testing.T) {
 // TestSnapshotMeta_HeaderlessRefused verifies that a record without the magic
 // is refused with ErrSnapshotMetaCorrupt whatever its size, including the
 // 40/48/56-byte positional layouts. Nothing reads its fields: the remedy is to
-// wipe and re-sync from peers.
+// replace the replica under a new replica ID.
 func TestSnapshotMeta_HeaderlessRefused(t *testing.T) {
 	for _, size := range []int{40, 48, 56} {
 		t.Run(fmt.Sprintf("%d_bytes", size), func(t *testing.T) {
@@ -120,8 +120,8 @@ func TestSnapshotMeta_HeaderlessRefused(t *testing.T) {
 }
 
 // TestSnapshotMeta_VersionSkew proves the property the magic/version prefix was
-// added for: a reader can tell a field that is ABSENT (a different format
-// version) from bytes that are CORRUPT. Without the prefix these were the same
+// added for: a reader can tell a field that is ABSENT (the recorded body
+// ends before it) from bytes that are CORRUPT. Without the prefix these were the same
 // observation — "the file is shorter than I expect" — which is why appending a
 // field silently turned every older directory into an unevaluable one.
 func TestSnapshotMeta_VersionSkew(t *testing.T) {
@@ -151,7 +151,7 @@ func TestSnapshotMeta_VersionSkew(t *testing.T) {
 		}
 	})
 
-	// A record written by an OLDER version of the versioned format, whose body
+	// A record at the current body version whose recorded body length
 	// stops before the Epoch field. It is RECOGNISED — not corrupt — and
 	// reports the epoch as absent.
 	t.Run("older_version_without_epoch", func(t *testing.T) {
@@ -297,8 +297,8 @@ func TestReadSnapshotEpoch_Statuses(t *testing.T) {
 			wantEpoch: 0, wantStatus: snapshotEpochUnknown,
 		},
 		{
-			// No record but the ARTIFACT is still there — a crash between the
-			// two writes. Its epoch is unnameable, which can only mean "do not
+			// No record but the ARTIFACT is still there — a partial removal
+			// or a damaged copy. Its epoch is unnameable, which can only mean "do not
 			// purge"; it can never mean "imposes no floor".
 			name: "missing_record_artifact_present",
 			write: func(t *testing.T, dir string) {

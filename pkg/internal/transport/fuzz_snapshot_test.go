@@ -257,9 +257,9 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 		h.ChunkCount = uint64(chunkCount % 8)
 		stopC := make(chan struct{})
 
-		// admitted is the sum of the frame lengths receiveChunks reserves
-		// against the budget, computed by walking a copy of the stream with
-		// the receiver's own functions. A frame buffer is allocated only
+		// admitted is at least the sum of the frame lengths receiveChunks
+		// reserves against the budget, computed by walking a copy of the
+		// stream (fuzzAdmittedFrameBytes). A frame buffer is allocated only
 		// after reserveChunkMemory admits its length (snapshot_recv.go), so
 		// a buffer allocated before that check, or for a frame the budget
 		// refuses, lands past allocBound.
@@ -333,7 +333,9 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 // with the receiver's own header, budget, decode and validation steps. A
 // frame the budget refuses is refused before its buffer exists, so it is not
 // counted; a frame that is admitted and then fails to read, decode or
-// validate is counted and ends the walk.
+// validate is counted and ends the walk. The walk does not apply the receiver's
+// refusal of a compressed frame, so for a stream with one the sum is an upper
+// bound.
 //
 // meta is, for each admitted frame that decodes, its length minus
 // len(chunk.Data): the bytes the decoder expands rather than aliases. A

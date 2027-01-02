@@ -10,7 +10,8 @@ import (
 )
 
 // healthStatusJSONKeys are the documented JSON field names of HealthStatus
-// (pkg/info.go). "shards" is omitempty and is checked separately.
+// (pkg/info.go) that are always present. "shards" and "not_ready_shards" are
+// omitempty and are checked separately.
 var healthStatusJSONKeys = []string{
 	"status", "barrier_sealed", "disk_ok", "shard_count", "diagnostics_dropped",
 }
@@ -36,9 +37,10 @@ func healthPtr(h ShardHealth) *ShardHealth { return &h }
 func boolPtr(b bool) *bool                 { return &b }
 
 // TestHealthCheck_ReportsEveryCallerReachableState drives one in-process Host
-// through every state a caller can put a shard or the host in and checks
-// HealthCheck against the documented values: Status is "unhealthy" when no
-// shard is loaded and "ok" otherwise unless a shard has ShardError
+// with no barrier through a start, a pause, a resume, a stop, a drain and a
+// close, and checks HealthCheck against the documented values: Status is
+// "unhealthy" when no shard is loaded and "ok" while no shard has ShardError
+// or is leaderless and unpaused past its election window
 // (docs/multi-group-host/api.md, Host.HealthCheck); ShardInfo.Paused follows
 // PauseShard/ResumeShard; a stopped shard leaves Shards.
 func TestHealthCheck_ReportsEveryCallerReachableState(t *testing.T) {
@@ -68,8 +70,8 @@ func TestHealthCheck_ReportsEveryCallerReachableState(t *testing.T) {
 					t.Fatalf("PauseShard: %v", err)
 				}
 			},
-			// Only ShardError degrades the aggregate, so a paused shard
-			// leaves the host "ok". The paused replica neither campaigns nor
+			// A paused shard is not in ShardError and its missing leader
+			// does not count as not-ready, so it leaves the host "ok". The paused replica neither campaigns nor
 			// heartbeats and discards every inbound message: it leads
 			// nothing and knows no leader, so its entry must not claim
 			// leadership (another replica may be leading the shard).
@@ -82,23 +84,18 @@ func TestHealthCheck_ReportsEveryCallerReachableState(t *testing.T) {
 		{
 			name: "resumed",
 			act: func(t *testing.T) {
+				_, term := h.engine.GetNode(1).LeaderAndTerm()
 				if err := h.ResumeShard(ctx, 1); err != nil {
 					t.Fatalf("ResumeShard: %v", err)
 				}
-				// The replica rejoins as a follower and elects itself again.
-				// A proposal that completes proves it leads, not just that a
-				// stale leader is still published.
-				for {
-					_, err := h.SyncPropose(ctx, 1, []byte("cmd"))
-					if err == nil {
-						break
-					}
-					if ctx.Err() != nil {
-						t.Fatalf("SyncPropose after resume: %v", err)
-					}
-					time.Sleep(5 * time.Millisecond)
+				// The replica rejoins as a follower and elects itself again in
+				// a later term. Until the host has handled that report, the
+				// report of the loss can still fail a proposal and change the
+				// view the checks below read.
+				waitForLeaderReportAfter(t, h, 1, term)
+				if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
+					t.Fatalf("SyncPropose after resume: %v", err)
 				}
-				waitForLeader(t, h, 1)
 			},
 			wantStatus: "ok",
 			wantShards: map[uint64]*wantShard{
@@ -127,7 +124,7 @@ func TestHealthCheck_ReportsEveryCallerReachableState(t *testing.T) {
 				}
 			},
 			// Drain refuses new work but unloads nothing: the shard is
-			// still loaded and not in ShardError, so the host is "ok".
+			// still loaded, led and not in ShardError, so the host is "ok".
 			wantStatus: "ok",
 			wantShards: map[uint64]*wantShard{
 				1: nil,
@@ -228,7 +225,7 @@ func notReadyShardsJSON(t *testing.T, status *HealthStatus) []uint64 {
 
 // TestHealthCheck_NotReadyWhenLeaderlessPastElectionTimeout pins issue
 // #1175: a started shard that has had no known leader for longer than its
-// election timeout cannot commit a write, so the host is not ready, and
+// election window cannot commit a write, so the host is not ready, and
 // the status names the shard. A shard inside its election window is left
 // alone so a normal election does not flap health.
 func TestHealthCheck_NotReadyWhenLeaderlessPastElectionTimeout(t *testing.T) {
@@ -365,12 +362,11 @@ func TestHealthCheck_LeaderlessGraceCoversRandomizedElection(t *testing.T) {
 // RTTMillisecond from StartShard) while the election runs on logical
 // ticks from a time.Ticker, which drops ticks whenever the step worker
 // overruns the tick interval. Under -race on a loaded runner a 1ms tick
-// overran often enough that the 50-100 tick election outlasted the 150ms
-// window (CI run 44581832844: not-ready 0.16s after StartShard). That
-// shard really was leaderless past its window, so not-ready was the
+// can overrun often enough that the election outlasts its window. That
+// shard really is leaderless past its window, so not-ready is the
 // contract's answer. The test therefore uses a 10ms tick, against which
-// the step worker's per-tick cost is small, and fails only on a not-ready
-// report before the window has elapsed since StartShard was called.
+// the step worker's per-tick cost is small, and fails on a not-ready
+// report only before the window has elapsed since StartShard was called.
 func TestHealthCheck_HealthyStartupNeverNotReady(t *testing.T) {
 	for round := 0; round < 5; round++ {
 		hc := testHostConfig(t)

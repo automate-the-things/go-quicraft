@@ -30,7 +30,7 @@ import "sync"
 // 1. The critical section is extremely short (one map insert)
 // 2. Swap() only holds the lock during pointer swap, not during iteration
 //
-// The returned map from Swap() MUST NOT be retained beyond the next
+// The returned map from Swap() must not be retained beyond the next
 // Swap() call; it is recycled via two-map rotation.
 type ReadyMap struct {
 	mu    sync.Mutex
@@ -61,13 +61,13 @@ func (r *ReadyMap) Set(shardID uint64) {
 
 // Swap atomically swaps the ready map and returns the previous one
 // containing all shards marked since the last swap. The returned map
-// is owned by the caller until the NEXT Swap() call, after which it
+// is owned by the caller until the next Swap() call, after which it
 // may be recycled.
 //
 // This is O(1) for the swap operation itself. The caller iterates
 // the returned map outside any lock.
 //
-// Swap is NOT safe for concurrent use; it must be called from a single
+// Swap is not safe for concurrent use; it must be called from a single
 // goroutine (the owning step worker).
 func (r *ReadyMap) Swap() map[uint64]struct{} {
 	// Prepare the alternate map by clearing it.

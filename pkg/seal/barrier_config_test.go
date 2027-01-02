@@ -21,14 +21,14 @@ import (
 )
 
 // TestDefaultBarrierConfig verifies that DefaultBarrierConfig returns sane defaults:
-// a valid algorithm, the provided DeploymentID, nonce tracking enabled, and default
+// no algorithm, the provided DeploymentID, nonce tracking enabled, and default
 // invocation limit.
 func TestDefaultBarrierConfig(t *testing.T) {
 	cfg := DefaultBarrierConfig(12345)
 
-	// Verify algorithm is valid and set
-	if !cfg.Algorithm.Valid() {
-		t.Fatalf("Algorithm is invalid: %v", cfg.Algorithm)
+	// Verify no algorithm is set
+	if cfg.Algorithm != 0 {
+		t.Fatalf("Algorithm = %v, want it unset", cfg.Algorithm)
 	}
 
 	// Verify DeploymentID is passed through
@@ -48,9 +48,25 @@ func TestDefaultBarrierConfig(t *testing.T) {
 	}
 }
 
+// TestDefaultBarrierConfig_LeavesTheAlgorithmUnset checks that the defaults
+// name no algorithm and that a barrier can be built from them.
+func TestDefaultBarrierConfig_LeavesTheAlgorithmUnset(t *testing.T) {
+	cfg := DefaultBarrierConfig(1)
+	if cfg.Algorithm != 0 {
+		t.Fatalf("Algorithm = %v, want it unset", cfg.Algorithm)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil", err)
+	}
+	if _, err := NewBarrier(cfg); err != nil {
+		t.Fatalf("NewBarrier() = %v, want nil", err)
+	}
+}
+
 // TestDefaultBarrierConfig_DeploymentID verifies that the provided DeploymentID
 // is correctly passed through to the returned config.
-// TestBarrierConfig_Validate verifies that a valid config returns nil error.
+// TestBarrierConfig_Validate verifies that a valid config returns nil error,
+// and that in FIPS mode a registered ChaCha20 algorithm is refused instead.
 func TestBarrierConfig_Validate(t *testing.T) {
 	for _, tt := range knownAlgorithms {
 		t.Run(tt.name, func(t *testing.T) {
@@ -60,6 +76,13 @@ func TestBarrierConfig_Validate(t *testing.T) {
 				NonceTracking: BoolPtr(true),
 			}
 			err := cfg.Validate()
+			chacha := tt.alg == AlgChaCha20Poly1305 || tt.alg == AlgXChaCha20Poly1305
+			if chacha && FIPSEnabled() {
+				if !errors.Is(err, ErrAlgorithmNotFIPSApproved) {
+					t.Fatalf("Validate() in FIPS mode = %v, want ErrAlgorithmNotFIPSApproved", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("validate() failed for valid config: %v", err)
 			}

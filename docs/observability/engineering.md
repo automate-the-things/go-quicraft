@@ -1,7 +1,7 @@
 # Observability: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-12-23
+> notifications · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale and the scope fence are in [`architecture.md`](architecture.md).
@@ -106,8 +106,8 @@ with `waldb.WithMetrics`.
   - `IncMessagesDropped`: `unresolved_target`, `queue_full`,
     `stream_unavailable`, `write_failed`, `marshal_failed`,
     `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`.
-    `shardID` and `to` are both 0 for `protocol_violation`, where the frame is
-    discarded before its messages are parsed.
+    `shardID` and `to` are both 0 for `protocol_violation`, which counts a
+    whole frame or a peer refused by peer verification, not one message.
   - `IncSnapshotsRejected`: `shutdown`, `concurrency_limit`, `memory_budget`,
     `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`,
     `not_accepting`. `shardID` is 0 when the transfer was rejected before its
@@ -196,8 +196,9 @@ not a `HostConfig` field. The mode is reported as
 `NewHost` builds its logger from `LogConfig` unless `WithLogger` supplies one.
 `NewLogger` writes to stderr through `slog.NewTextHandler` or
 `slog.NewJSONHandler`. `SetDefaultLogger` installs that logger as the `slog`
-default. The host's own messages and those of the state machine adapter
-(`pkg/internal/rsm`) go to the host logger; lower layers (engine,
+default. The host's own messages, those of the state machine adapter
+(`pkg/internal/rsm`) and the configuration-tail messages of the raft peer
+(`pkg/internal/raft`) go to the host logger; lower layers (engine,
 transport, WAL, seal) log through `slog.Default()`.
 
 ### `config.EventListener` (`HostConfig.EventListener`)
@@ -376,8 +377,8 @@ the diagnostic, the callback is the signal to act on.
 The transport, the revocation checker and the snapshot receiver emit most of
 their diagnostics (accept errors, QUIC close failures, CRL/OCSP reload warnings,
 connection and snapshot-stream lifecycle lines) through the same queue.
-Send-path lines, dial lines and the lines about closing a removed peer's
-connection are logged directly on the calling goroutine, so keep the default
+Send-path lines, dial lines and the lines about closing the outbound connection
+to a removed peer are logged directly on the calling goroutine, so keep the default
 handler fast. Their messages are catalogued in
 [`../quic-transport/engineering.md`](../quic-transport/engineering.md).
 Write-ahead-log events are in

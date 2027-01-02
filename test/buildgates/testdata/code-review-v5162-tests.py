@@ -1,19 +1,19 @@
-"""Tests for code-review v5.16.2 (Tenant Agent order 20:52Z, 2026-12-05).
+"""Tests for code-review v5.16.2.
 
 The GPU host went down. The owner's order: no local-model review; Codex, with
-a Claude or Tenant review as the fallback. v5.16.2 puts the review-opencode
+a Claude or second-approver review as the fallback. v5.16.2 puts the review-opencode
 job (pre-review and fallback) behind one switch, the repository or
 organisation variable REVIEW_GPU, off by default.
 
   V  line 1 and the header entry
   E  the workflow env reads the switch: `on` or `true` is on, else off
   J  the review-opencode job's `if:` requires the switch on
-  U  codex_unavailable, run in bash: off -> the needs-a-Claude-or-Tenant-review
+  U  codex_unavailable, run in bash: off -> the needs-a-Claude-or-second-approver-review
      error and no skip; on -> the v5.15.0 warning
-  C  the unavailable comment: off -> names the Claude or Tenant review; the
+  C  the unavailable comment: off -> names the Claude or second-approver review; the
      step files no review (comments only)
 
-From v5.17.0 (owner ruling 1856) Codex-unavailable always hands the head to
+From v5.17.0 Codex-unavailable always hands the head to
 code-review-claude.yml, whatever REVIEW_GPU says, and the local model never
 stands in; U and C then check that replacement (V, E and J stand unchanged).
 The v5.17.0 behaviour itself is tested in code-review-v5170p1-tests.py.
@@ -68,13 +68,13 @@ def section_v(src):
     check(re.match(r"# code-review-template: v5\.(16\.([2-9]|\d\d+)|(1[7-9]|[2-9]\d)\.\d+) --", src) is not None,
           "V1 line 1 is v5.16.2 or later")
     head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
-    check("\n# v5.16.2 (2026-12-05, Tenant Agent order 20:52Z" in head and "code-review-v5162-tests.py" in head,
+    check("\n# v5.16.2 (2026-12-05)" in head and "code-review-v5162-tests.py" in head,
           "V2 the header has the v5.16.2 entry and names this suite")
 
 
 def section_e(src):
     env = once(r"\nenv:\n(.*?)\n(?:jobs|concurrency|permissions):", src, "the workflow env")
-    # v5.20.0 (ruling 1900): the switch is the route; REVIEW_GPU is gone.
+    # v5.20.0: the switch is the route; REVIEW_GPU is gone.
     check("\n  REVIEW_GPU:" not in "\n" + env, "E1 v5.20.0: no REVIEW_GPU switch; only the route starts the GPU job")
 
 

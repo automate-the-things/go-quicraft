@@ -78,8 +78,8 @@ func warmLockedMemory(t *testing.T) {
 // reasons unrelated to the call being measured. VmLck is process-wide, and these
 // tests share a binary with everything else in the package.
 //
-// It is 64 KiB — sixteen pages, well above any incidental allocation and two
-// orders of magnitude below the ~1 MiB gap that the defect these tests exist for
+// It is 64 KiB — sixteen pages, well above any incidental allocation and
+// sixteen times below the ~1 MiB gap that the defect these tests exist for
 // produced. It buys robustness without buying the bug back.
 const slackBytes = 64 << 10
 
@@ -87,7 +87,7 @@ const slackBytes = 64 << 10
 // prices what the KERNEL charges.
 //
 // A test that asserts this property from the accounting under test cannot
-// detect a gap: byte-summed pricing says 1,536 bytes where the kernel charges
+// detect a gap: byte-summed pricing says 1,532 bytes where the kernel charges
 // 1,044,480, and nothing in such an assertion can tell the difference. go-enclave rounds every allocation up to a whole page
 // (mapping.go), a 255-share split takes 255 SEPARATE allocations, and the
 // per-share rounding — not the secret — is then the whole figure.
@@ -99,7 +99,7 @@ const slackBytes = 64 << 10
 //
 // MUTATION CHECK. Drop the page rounding from splitLockedBytes — price the terms
 // in requested bytes — and the 255-share case
-// prices at 1,536 against a measured 1,044,480, and this fails. Restore it and it
+// prices at 1,532 against a measured 1,044,480, and this fails. Restore it and it
 // passes. That is the property; the count of regions handed out is not.
 func TestSplitProtected_BudgetIsATrueUpperBound(t *testing.T) {
 	warmLockedMemory(t)
@@ -117,7 +117,8 @@ func TestSplitProtected_BudgetIsATrueUpperBound(t *testing.T) {
 		// rounding is a rounding error rather than the whole figure. It is here
 		// so the bound is witnessed across the range and not only where the
 		// defect was loudest; it does NOT detect the mutation on its own, since
-		// a byte-summed price of a large secret still exceeds five pages.
+		// a byte-summed price of a large secret still exceeds what its five
+		// shares lock.
 		{"5-of-5 of the largest secret the package accepts", MaxSecretBytes, 5, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -133,9 +134,9 @@ func TestSplitProtected_BudgetIsATrueUpperBound(t *testing.T) {
 				t.Fatalf("SplitProtected: %v", err)
 			}
 			// Read with the shares still held. The transient regions —
-			// coefficients, vector, payload, scratch — are destroyed by the
+			// coefficients, vector, payload — are destroyed by the
 			// deferred teardown on the way out, so this is the resident part of
-			// the peak: one page per returned share, and a lower bound on the
+			// the peak: the pages of every returned share, and a lower bound on the
 			// peak the price is meant to cover.
 			after := vmLockedBytes(t)
 			measured := after - before
@@ -191,7 +192,7 @@ func TestSplitProtected_BudgetIsATrueUpperBound(t *testing.T) {
 // cannot be authenticated.
 //
 // MUTATION CHECK. Drop the page rounding from elementLockedBytes and this
-// fails: the priced figure drops to ~25 KiB against a measured ~1 MiB. The
+// fails: the priced figure drops to ~12 KiB against a measured ~1 MiB. The
 // priced figure comes from shareSetLockedBytes, the function admission itself
 // called — not from a sum this test recomputes, which would agree with a wrong
 // guard as readily as a right one.
@@ -213,7 +214,7 @@ func TestUnmarshalShareSet_BudgetIsATrueUpperBound(t *testing.T) {
 	// The figure the guard ITSELF computes — shareSetLockedBytes is the single
 	// copy of that arithmetic, and admission called this same function. Summing
 	// it again here instead would track the correct answer no matter what the
-	// guard did, and the mutation below would pass.
+	// guard did, and the mutation above would pass.
 	var raw []json.RawMessage
 	if err := json.Unmarshal(doc, &raw); err != nil {
 		t.Fatalf("Unmarshal into elements: %v", err)

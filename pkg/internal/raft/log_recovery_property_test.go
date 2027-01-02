@@ -246,9 +246,8 @@ func checkProbeAcknowledgements(tb testing.TB, c logRecoveryCase, lr *testLogRea
 			if !c.reachableFromRecovery() {
 				// The probe is still driven -- handleAppend must be total over
 				// any recovered state -- but the acknowledgement property is
-				// not asserted against a state recovery rejects first. At
-				// ss.Index == MaxUint64 the markerIndex overflow makes the
-				// replica ack the ceiling index; see reachableFromRecovery.
+				// not asserted against a state recovery rejects first; see
+				// reachableFromRecovery.
 				continue
 			}
 			for i := range r.msgs {
@@ -412,10 +411,9 @@ func TestLogRecoveryPathologicalCases(t *testing.T) {
 			// A log compacted PAST its own commit index with no snapshot
 			// record to explain it. recoverLogReader rejects this pair
 			// (LogReader.SetRange -> ErrLogGapDetected) before newRaftLog
-			// sees it, so it is excluded from the frontier assertions -- but
-			// see the report: newRaftLog seeds processed = firstIndex-1 while
-			// committed stays at the recovered commit, so it would come up
-			// with processed > committed if it ever were reached.
+			// sees it, so it is excluded from the frontier assertions.
+			// newRaftLog seeds processed = firstIndex-1 above the recovered
+			// commit here and then lowers it to committed.
 			name: "gapped-start-no-snapshot",
 			c: logRecoveryCase{
 				firstIndex: 100, entryCount: 3, entryTerm: 7,
@@ -432,8 +430,8 @@ func TestLogRecoveryPathologicalCases(t *testing.T) {
 
 // logRecoveryFirstIndexes, logRecoveryCounts, logRecoverySnapshots and
 // logRecoveryCommits are the coordinate sets the exhaustive sweep is taken
-// over. Every combination of zero, below-range, in-range, at-boundary and
-// above-range is present in each.
+// over. Together they place the snapshot and the commit index at zero, below,
+// inside, at the boundary of and above the entry range.
 var (
 	logRecoveryFirstIndexes = []uint64{0, 1, 5}
 	logRecoveryCounts       = []uint64{0, 1, 5}
@@ -442,8 +440,7 @@ var (
 )
 
 // TestLogRecoverySweep is the exhaustive property test over the full
-// (entry range, snapshot index, HardState.Commit) product, in both the
-// coherent and the torn recovery orderings.
+// (entry range, snapshot index, HardState.Commit) product.
 func TestLogRecoverySweep(t *testing.T) {
 	quietLogs(t)
 	cov := &recoveryCoverage{}
@@ -490,7 +487,7 @@ func TestLogRecoverySweep(t *testing.T) {
 }
 
 // randomLogRecoveryCase derives a case from raw uint64s. It is shared by the
-// deterministic sweep and the fuzz target so both explore the same space.
+// fixed-seed random sweep and the fuzz target so both explore the same space.
 func randomLogRecoveryCase(a, b, c, d, e, f uint64) logRecoveryCase {
 	// Bound the entry count: the case is about index arithmetic, not about
 	// materialising a large log.

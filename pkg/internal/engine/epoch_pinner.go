@@ -68,8 +68,8 @@ func (p *epochPinner) track(epoch uint64) {
 // contextAAD is the frame's positional context (see engine.SnapshotAAD); it is
 // folded into the AEAD AAD alongside the epoch so a frame cannot be replayed at
 // a different ordinal, snapshot index, replica or shard. A nil context is
-// byte-identical to the epoch-only binding and is what a hardware-mode barrier
-// requires.
+// byte-identical to the epoch-only binding and is what a barrier that cannot
+// bind a context (SupportsContextAAD is false) requires.
 func (p *epochPinner) sealFrame(plain, contextAAD []byte) ([]byte, uint64, error) {
 	ct, epoch, err := p.barrier.EncryptWithEpochPinnedContext(nil, plain, contextAAD)
 	if err != nil {
@@ -83,8 +83,8 @@ func (p *epochPinner) sealFrame(plain, contextAAD []byte) ([]byte, uint64, error
 // must release each exactly once once the artifact's epoch is durable.
 func (p *epochPinner) epochs() []uint64 { return p.order }
 
-// releaseAll drops every pin this pinner took. Used on the error paths, where
-// the caller never receives the set.
+// releaseAll drops every pin this pinner took. Used on the error paths, and
+// after a successful seal once the snapshot's epoch is durably recorded.
 func (p *epochPinner) releaseAll() {
 	for _, e := range p.order {
 		p.barrier.DeregisterInFlightEpoch(e)

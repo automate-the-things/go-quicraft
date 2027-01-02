@@ -244,8 +244,8 @@ func TestApplyWorker_DispatchSkipsUnloadedShard_NoNode(t *testing.T) {
 		return len(applyC) == 0
 	})
 
-	// Stop cleanly. If dispatch panicked or leaked a goroutine, this
-	// would hang or the test would have already failed.
+	// Stop the worker. The test does not wait for run() to return, so a
+	// leaked goroutine is not detected here.
 	close(stopC)
 }
 
@@ -327,9 +327,8 @@ func TestApplyWorker_UnloadThenReload(t *testing.T) {
 	}
 
 	// Step 4: Re-load shard 5 (clears unloaded entry). In production,
-	// LoadNode creates a fresh Node, so we do the same to avoid sharing
-	// the old node's non-atomic fields with the old goroutine (which
-	// may still be draining).
+	// Host.StartShard creates a fresh Node for LoadNode, so we do the
+	// same. The old goroutine has already exited (step 2).
 	// The reload rendezvouses with the dispatcher, which applies it before
 	// it can pick up the item queued below.
 	aw.requestReload(5)
@@ -340,9 +339,9 @@ func TestApplyWorker_UnloadThenReload(t *testing.T) {
 	cfg2.SetDefaults()
 	node2 := NewNode(nil, goodApplier2, nil, cfg2, nil, "", nil)
 	// Host.StartShard seeds the new incarnation's applied marker from raft's
-	// processed marker before LoadNode. Index 2 was dropped by the unloaded
-	// guard above and re-offered to this incarnation as part of its recovered
-	// frontier, so the next batch legitimately starts at 3.
+	// processed marker before LoadNode. This incarnation starts with index 2
+	// already in its recovered frontier, so the next batch legitimately
+	// starts at 3.
 	node2.SeedLastApplied(2, 1)
 
 	// Step 5: Send a new item. It should be applied normally.
@@ -430,7 +429,6 @@ func TestApplyWorker_UnloadedMapCleanup(t *testing.T) {
 	})
 
 	close(stopC)
-	// wg.Wait in run() should complete promptly if no goroutine leaked.
 }
 
 // TestSMPanicError_ErrorMessage verifies the error message format.
@@ -604,9 +602,9 @@ func TestApplyWorker_GapDetection_FailsShard(t *testing.T) {
 	item.node = node
 	applyC <- item
 
-	// failApply reports the batch through OnProposalFailed BEFORE it marks
-	// the node failed, so waiting on the callback count alone reads
-	// IsFailed before the worker has set it. commitPending is cleared by
+	// failApply marks the node failed BEFORE it reports the batch through
+	// OnProposalFailed, so waiting on IsFailed alone reads the callback
+	// count before the worker has raised it. commitPending is cleared by
 	// the per-shard goroutine's defer after failApply has returned, which
 	// pins every read below.
 	waitFor(t, 5*time.Second, time.Millisecond,
@@ -637,9 +635,9 @@ func TestApplyWorker_GapDetection_FailsShard(t *testing.T) {
 // A fresh shard is seeded with SeedLastApplied(0, 0) and raft's processed
 // marker is 0 with it, so raft offers its first batch at index 1. A first
 // batch that starts anywhere above 1 therefore means an earlier batch was
-// dropped by one of the three drop paths (the commit worker's unloaded skip,
-// the apply dispatcher's unloaded/shutdown drop, a failed Peer.Commit), each
-// of which relies on this check as its safety net. Peer.Commit has already
+// dropped after Peer.Commit took it (the apply dispatcher's unloaded/shutdown
+// drop), and this check protects the state machine against a batch that
+// already has such a gap below it. Peer.Commit has already
 // advanced the processed marker past the missing range, so it can never be
 // re-offered: applying over the hole would leave the replica acking the leader
 // and serving reads from a state machine missing committed entries — a state
@@ -678,7 +676,7 @@ func TestApplyWorker_GapDetection_FailsShardWhenNothingApplied(t *testing.T) {
 	applyC <- item
 
 	// See TestApplyWorker_GapDetection_FailsShard: the deferred commitPending
-	// clear is the only mark that follows failed.Store.
+	// clear is the mark that follows all of failApply.
 	waitFor(t, 5*time.Second, time.Millisecond,
 		"timed out waiting for the gapped batch to be processed",
 		func() bool { return !node.commitPending.Load() })

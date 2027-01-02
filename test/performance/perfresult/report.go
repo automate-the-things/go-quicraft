@@ -215,7 +215,8 @@ func FormatDurationNs(ns int64) string {
 	}
 }
 
-// Truncate shortens a string to maxLen characters.
+// Truncate shortens a string longer than maxLen bytes to maxLen bytes, the last
+// three of them "...". It panics when it has to shorten and maxLen is below 3.
 func Truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s

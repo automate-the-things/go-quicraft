@@ -109,8 +109,8 @@ func TestHostIDPersistAcrossRestart(t *testing.T) {
 }
 
 // TestHostIDPersistMalformedFile covers (e): a host.id that is not 32 hex
-// characters is replaced by a new valid ID written with mode 0600, and the
-// Host never reports the malformed content.
+// characters fails NewHost with a *HostInitError for host_id, and the file
+// keeps its content and mode.
 func TestHostIDPersistMalformedFile(t *testing.T) {
 	cases := []struct {
 		name    string

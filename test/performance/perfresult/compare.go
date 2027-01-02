@@ -114,9 +114,10 @@ func (ct *ComparisonTable) Compare() *ComparisonReport {
 	return report
 }
 
-// orderedSystems returns system names in a stable order.
+// orderedSystems returns quicraft, etcd, dragonboat and openraft in that order,
+// then any other system names in no particular order.
 func (ct *ComparisonTable) orderedSystems() []string {
-	// Preferred order: quicraft first, then alphabetical.
+	// Preferred order: quicraft first, then the engines it is compared with.
 	preferred := []string{"quicraft", "etcd", "dragonboat", "openraft"}
 	var result []string
 	seen := make(map[string]bool)

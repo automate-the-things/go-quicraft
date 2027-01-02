@@ -61,10 +61,9 @@ func TestStagingGuardCannotMatchItself(t *testing.T) {
 
 	checked := 0
 	for _, line := range lines {
-		// Skip comments. The fix is documented in a comment that quotes the
-		// broken pattern verbatim to explain it, and flagging the explanation
-		// as the defect would make this test impossible to satisfy alongside
-		// the prose that stops the bug being reintroduced.
+		// Skip comments. The script explains the bracket in a comment that
+		// names pgrep, and only an executable line can be the
+		// defect.
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}

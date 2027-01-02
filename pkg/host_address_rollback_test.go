@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -87,7 +86,10 @@ func TestRequestConfigChange_AddressRollback_KeepsCommittedAddress(t *testing.T)
 
 // waitAddApplied waits until a config change newer than before has applied
 // (the shard's config change index moved past before and the applied index
-// reached it) and the shard's membership names replica at addr.
+// reached it), the shard's membership names replica at addr, and the host has
+// followed a log view without the applied entries. The step worker reports that
+// view on its own, maybe after the apply, and a test that calls
+// followPendingAddresses itself must not be overtaken by it.
 func waitAddApplied(t *testing.T, ns *nodeState, before, replica uint64, addr string, wait time.Duration) {
 	t.Helper()
 	applied := waitUntil(wait, func() bool {
@@ -96,8 +98,21 @@ func waitAddApplied(t *testing.T, ns *nodeState, before, replica uint64, addr st
 			return false
 		}
 		ns.nodesMu.RLock()
-		defer ns.nodesMu.RUnlock()
-		return ns.nodes[replica] == addr
+		named := ns.nodes[replica] == addr
+		ns.nodesMu.RUnlock()
+		if !named {
+			return false
+		}
+		// An entry is in the view before it can commit, so one that applied and
+		// is not in the view has left it.
+		ns.lifecycleMu.Lock()
+		defer ns.lifecycleMu.Unlock()
+		for _, entry := range ns.pendingAddrs {
+			if entry.Index <= cc {
+				return false
+			}
+		}
+		return true
 	})
 	if !applied {
 		t.Fatalf("the add of replica %d at %q did not apply within %v", replica, addr, wait)
@@ -155,7 +170,7 @@ func TestRequestConfigChange_AddressRollback_EndsAtCommittedAddress(t *testing.T
 			recs := make([]*speculativeAddress, len(tc.addrs))
 			for i, addr := range tc.addrs {
 				recs[i], err = h.preRegisterAddress(ns, ns.peer,
-					proto.ConfigChange{Type: proto.AddNode, ReplicaID: replica, Address: addr})
+					proto.ConfigChange{Type: proto.AddNode, ReplicaID: replica, Address: addr}, nextRequestKey())
 				if err != nil {
 					t.Fatalf("preRegisterAddress(%q): %v", addr, err)
 				}
@@ -316,7 +331,6 @@ func TestRequestConfigChange_PreRegister_RestartKeepsCommittedAddress(t *testing
 				t.Fatalf("StopShard: %v", err)
 			}
 			scfg := testShardConfig(1, 1)
-			scfg.CheckQuorum = config.BoolPtr(false)
 			if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 				t.Fatalf("StartShard on the kept log: %v", err)
 			}

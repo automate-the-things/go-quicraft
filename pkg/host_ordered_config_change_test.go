@@ -44,9 +44,9 @@ func runOrderedConfigChangeSequence(ctx context.Context, t *testing.T, ordered *
 		ReplicaID:           1,
 		OrderedConfigChange: ordered,
 		// The lone live voter must keep leadership once the voting set
-		// grows to two; with CheckQuorum it would step down after an
-		// election timeout and the refusals below would race NotLeader.
-		CheckQuorum: config.BoolPtr(false),
+		// grows to two; it steps down after an election timeout, and with a
+		// short one the refusals below would race NotLeader.
+		ElectionRTT: steadyElectionRTT,
 	}
 	scfg.SetDefaults()
 	if got := scfg.GetOrderedConfigChange(); ordered != nil && got != *ordered {
@@ -56,7 +56,7 @@ func runOrderedConfigChangeSequence(ctx context.Context, t *testing.T, ordered *
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	// (a) Replica 2 is never started: once this commits the shard needs
 	// two votes and nothing further can commit.

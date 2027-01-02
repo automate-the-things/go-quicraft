@@ -110,7 +110,8 @@ func unknownShardCases() []unknownShardCase {
 			_, err := nh.GetNodeUser(unknownShardID)
 			return wantShardNotFound(ctx, err)
 		}},
-		// (b) calls whose doc comment names another result.
+		// (b) calls whose doc comment names another result, or one
+		// more than ErrShardNotFound.
 		{"RequestCompaction", func(_ context.Context, nh *NodeHost) string {
 			// Doc: a shard that is not loaded is treated as already
 			// retired via RemoveData; the call succeeds.
@@ -185,7 +186,7 @@ func requireRunningShardServes(ctx context.Context, t *testing.T, nh *NodeHost) 
 	}
 }
 
-// TestNodeHost_UnknownShard drives every NodeHost call that names a shard
+// TestNodeHost_UnknownShard drives the NodeHost calls of unknownShardCases
 // with shard 99, which this host does not run, and checks each returns
 // ErrShardNotFound or the result its doc comment names; shard 1 keeps
 // serving afterwards.

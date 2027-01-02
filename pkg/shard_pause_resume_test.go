@@ -78,7 +78,10 @@ func TestShardPauseResume_FiveCycles(t *testing.T) {
 		pauseResumeCreateFunc, testShardConfig(shardID, 1)); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, shardID)
+	// Not waitForLeader: it stores the host's view by hand, with term 0, and the
+	// loop needs the real term.
+	waitForLeaderReport(t, h, shardID)
+	ns := testLoadNode(h, shardID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -107,6 +110,7 @@ func TestShardPauseResume_FiveCycles(t *testing.T) {
 			propose(fmt.Sprintf("c%d-before-%d", cycle, i))
 		}
 
+		_, termBefore, _, _ := ns.leaderTermReady()
 		if err := h.PauseShard(ctx, shardID); err != nil {
 			t.Fatalf("cycle %d: PauseShard: %v", cycle, err)
 		}
@@ -164,7 +168,19 @@ func TestShardPauseResume_FiveCycles(t *testing.T) {
 		if shardPaused(t, h, shardID) {
 			t.Fatalf("cycle %d: ShardInfo reports the shard paused after ResumeShard", cycle)
 		}
-		waitForLeader(t, h, shardID)
+		// The replica rejoins as a follower and, as the only voter, leads again
+		// only in a later term. The host learns of the loss and of the new term
+		// behind the raft peer, and the report of the loss fails every proposal
+		// already handed to raft, so wait for the host's own view of the new term.
+		var leaderID, term uint64
+		var isLeader, readReady bool
+		if !waitUntil(mustSucceedLimit, func() bool {
+			leaderID, term, isLeader, readReady = ns.leaderTermReady()
+			return isLeader && readReady && term > termBefore
+		}) {
+			t.Fatalf("cycle %d: the host did not report the replica as read-ready leader after term %d within %v; last view: leader %d, term %d, is leader %v, read-ready %v",
+				cycle, termBefore, mustSucceedLimit, leaderID, term, isLeader, readReady)
+		}
 		checkHash(fmt.Sprintf("cycle %d resumed", cycle))
 
 		propose(fmt.Sprintf("c%d-after", cycle))

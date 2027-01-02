@@ -29,23 +29,29 @@ const (
 	voteLost
 )
 
-// numVotingMembers returns the total number of voting members in the
-// cluster, including remotes, witnesses, and the local node (self).
-func numVotingMembers(remotes map[uint64]*remote, witnesses map[uint64]*remote) int {
-	return len(remotes) + len(witnesses) + 1 // +1 for self
+// votingMembers returns how many voters and witnesses the configuration lists,
+// and whether this replica is one of them. Every majority is counted from it:
+// commit, votes, pre-votes, CheckQuorum, ReadIndex and the read lease. The
+// remotes and witnesses maps never hold this replica, so self is the only
+// place that says whether it counts; no caller adds it on its own.
+//
+// n is zero when the configuration lists no voting member. quorumOf(0) is 1,
+// which no count of zero members reaches.
+func (r *raft) votingMembers() (n int, self bool) {
+	n = len(r.remotes) + len(r.witnesses)
+	self = !r.selfRemoved && !r.isObserver
+	if self {
+		n++
+	}
+	return n, self
 }
 
 // quorumOf returns the majority threshold over a voting set of n members.
-// This is the single definition of the majority rule; quorum() and the
-// membership validators (validateAddWitness, validateRemoveNode) all derive
-// from it so the admission checks and the runtime quorum can never diverge.
-func quorumOf(n int) int {
-	return n/2 + 1
-}
-
-// quorum returns the number of voting members needed for a quorum over the
-// full voting set (remotes + witnesses + self). This is the SINGLE quorum
-// used for BOTH elections and commit advancement.
+// This is the single definition of the majority rule; the runtime counts
+// (over votingMembers) and the membership validators (validateAddWitness,
+// validateRemoveNode) all derive from it so the admission checks and the
+// runtime quorum can never diverge. It is used for BOTH elections and commit
+// advancement.
 //
 // Using one unified quorum is a Raft safety requirement: witnesses vote in
 // elections, so they MUST also be counted toward the commit quorum, or the
@@ -57,6 +63,6 @@ func quorumOf(n int) int {
 // one node, unrecoverable if that node suffers permanent storage loss) and
 // the WitnessConfig membership-shape bounds are documented canonically in
 // docs/raft-consensus/engineering.md Section 6. Matches the dragonboat reference.
-func quorum(remotes map[uint64]*remote, witnesses map[uint64]*remote) int {
-	return quorumOf(numVotingMembers(remotes, witnesses))
+func quorumOf(n int) int {
+	return n/2 + 1
 }

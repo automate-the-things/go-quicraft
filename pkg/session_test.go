@@ -63,7 +63,7 @@ func TestNewNoOPSession_Fields(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// PrepareForPropose
+// ProposalCompleted
 // ---------------------------------------------------------------------------
 
 func TestProposalCompleted_Monotonic(t *testing.T) {

@@ -19,8 +19,8 @@ import (
 	"testing"
 )
 
-// TestErrorTypes checks, for each typed error of the package, the exact
-// Error() message and that errors.Is reaches the wrapped cause through Unwrap.
+// TestErrorTypes checks, for each typed error listed, the exact Error() message
+// and, where the case names a cause, that errors.Is reaches it through Unwrap.
 func TestErrorTypes(t *testing.T) {
 	writeErr := errors.New("write failed")
 	inner := errors.New("inner")

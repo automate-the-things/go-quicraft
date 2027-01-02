@@ -31,8 +31,7 @@ type rejoinCase struct {
 }
 
 // newRejoinPeer returns replica 1 of a three-replica shard, started from
-// state, with the peer's update baseline taken so the next GetUpdate shows
-// only what changed after setup.
+// state.
 func newRejoinPeer(ctx context.Context, t *testing.T, state proto.State) *Peer {
 	t.Helper()
 	if err := ctx.Err(); err != nil {
@@ -124,8 +123,8 @@ func rejoinSubject(ctx context.Context, t *testing.T, c rejoinCase) (*Peer, prot
 	return p, takeUpdate(ctx, t, p)
 }
 
-// TestPeer_RejoinAfterPause_KeepsTermVoteAndFollowerLeader pins (a), (b) and
-// the role half of (c): the replica is a follower at the same term with the
+// TestPeer_RejoinAfterPause_KeepsTermVoteAndFollowerLeader pins the role
+// after a rejoin: the replica is a follower at the same term with the
 // same vote, a follower keeps its leader, and a leader, candidate or
 // pre-candidate has no leader.
 func TestPeer_RejoinAfterPause_KeepsTermVoteAndFollowerLeader(t *testing.T) {
@@ -159,8 +158,8 @@ func TestPeer_RejoinAfterPause_KeepsTermVoteAndFollowerLeader(t *testing.T) {
 	}
 }
 
-// TestPeer_RejoinAfterPause_RefusesSecondVoteInTerm pins the vote half of
-// (c), checked in every role: a RequestVote from another replica at the
+// TestPeer_RejoinAfterPause_RefusesSecondVoteInTerm pins the kept
+// vote, checked in every role: a RequestVote from another replica at the
 // rejoined term, with a log at least as up to date, is refused because the
 // vote in that term is already cast, and the vote does not move.
 func TestPeer_RejoinAfterPause_RefusesSecondVoteInTerm(t *testing.T) {
@@ -201,7 +200,7 @@ func TestPeer_RejoinAfterPause_RefusesSecondVoteInTerm(t *testing.T) {
 	}
 }
 
-// TestPeer_RejoinAfterPause_PersistsNothing pins (d): the GetUpdate after the
+// TestPeer_RejoinAfterPause_PersistsNothing pins that the GetUpdate after the
 // rejoin carries the same HardState as the one before it, so the rejoin
 // writes nothing to the log store.
 func TestPeer_RejoinAfterPause_PersistsNothing(t *testing.T) {
@@ -239,15 +238,16 @@ func TestPeer_RejoinAfterPause_PersistsNothing(t *testing.T) {
 	}
 }
 
-// TestPeer_RejoinAfterPause_ElectionTimeoutCampaigns pins (e): after the
+// TestPeer_RejoinAfterPause_ElectionTimeoutCampaigns pins that after the
 // rejoin, ticking past the election timeout starts a campaign as usual.
 func TestPeer_RejoinAfterPause_ElectionTimeoutCampaigns(t *testing.T) {
 	ctx := t.Context()
 	for _, c := range rejoinCases() {
 		t.Run(c.name, func(t *testing.T) {
 			p, _ := rejoinSubject(ctx, t, c)
-			// Seed a timer one tick short of expiry. Set directly: ticking a
-			// leader or candidate there would change its role first.
+			// Seed a timer one tick short of expiry. Set directly: a leader's
+			// electionTick restarts at the election timeout, so ticking may
+			// never reach that value.
 			p.r.electionTick = p.r.randomizedElectionTimeout - 1
 
 			p.RejoinAfterPause()

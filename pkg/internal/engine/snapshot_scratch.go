@@ -76,7 +76,7 @@ func (osScratchFS) Remove(name string) error {
 // out with a name: plaintext decrypted into it would be a complete, readable
 // copy of the state machine that a SIGKILL or power loss before its Close
 // leaves at rest. The handle is closed and the name removed once more, best
-// effort; a name that survives that too is still EMPTY, and is counted on
+// effort; a name that survives that too is still empty, and is counted on
 // StaleDecryptSweepFailures and left to the decrypt-scratch sweep of the
 // replica directory (SweepStaleDecryptTmpTree). dir must therefore be a
 // directory that sweep covers — the replica's own snapshot directory

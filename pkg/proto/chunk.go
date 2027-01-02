@@ -59,9 +59,10 @@ type SnapshotChunk struct {
 	OnDiskIndex uint64
 	// DeploymentID identifies the deployment.
 	DeploymentID uint64
-	// BinVer is the transport wire format version. Senders stamp
-	// WireVersion; receivers require it to be in their WireWindow (see
-	// UnmarshalFromWindow).
+	// BinVer is the transport wire format version. The transport stamps
+	// the version it sends the stream at; receivers require it to be in
+	// their WireWindow (see UnmarshalFromWindow). The default window refuses
+	// an unstamped chunk (BinVer 0); a window with a zero Previous accepts it.
 	BinVer uint64
 	// Epoch is the barrier encryption epoch used when the snapshot was
 	// saved. Zero indicates no encryption (plaintext snapshot). The
@@ -69,8 +70,8 @@ type SnapshotChunk struct {
 	Epoch uint64
 	// Data is the chunk payload. After UnmarshalFrom, Data aliases the
 	// source buffer (zero-copy), like Entry.Cmd. The caller must copy if
-	// the data needs to outlive the buffer — on the receive path the
-	// buffer is pooled and is returned before the handler runs.
+	// the data needs to outlive the buffer. On the receive path each
+	// chunk is read into a buffer of its own, which is not pooled.
 	Data []byte
 }
 
@@ -125,12 +126,13 @@ func (sc *SnapshotChunk) MarshalTo(buf []byte) (int, error) {
 		return 0, ErrChunkSizeMismatch
 	}
 	// NOTE: BinVer is deliberately NOT validated here. An unstamped chunk
-	// (BinVer 0) is indistinguishable from a v1 sender's on the read side, and
+	// (BinVer 0) is refused on the read side by the default window, and
 	// refusing it at marshal would be the stricter choice — but
 	// TestSnapshotChunkValidatesBinVer marshals exactly such a chunk in order
 	// to exercise the READER's version gate, and both production producers
 	// (host.go emptySnapshotChunk and forEachSnapshotChunk) already stamp
-	// WireVersion. Adding the write-side gate is a behaviour change for
+	// PreviousWireVersion, which the transport replaces with the version it
+	// sends at. Adding the write-side gate is a behaviour change for
 	// callers rather than a bounds fix, so it is left to a deliberate decision.
 	putUint64(buf[0:], sc.ShardID)
 	putUint64(buf[8:], sc.ReplicaID)
@@ -248,8 +250,8 @@ func (sc *SnapshotChunk) UnmarshalFromWindow(buf []byte, w WireWindow) (int, err
 	// would buy nothing and would have to carry a decode path per version for
 	// a format nothing persists.
 	//
-	// BinVer is a required field: senders stamp WireVersion, and an
-	// unstamped chunk (BinVer 0) is indistinguishable from a v1 sender's.
+	// The transport stamps BinVer on every chunk. The default window refuses
+	// an unstamped chunk (BinVer 0); a window with a zero Previous accepts it.
 	if !w.Accepts(sc.BinVer) {
 		return 0, ErrUnsupportedVersion
 	}

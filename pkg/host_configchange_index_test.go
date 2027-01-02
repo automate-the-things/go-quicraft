@@ -20,15 +20,16 @@ import (
 	"time"
 )
 
-// nodeState.configChangeIndex is the staleness guard every membership change is
-// compare-and-swapped against: RequestAddNode/RemoveNode reject a caller whose
-// ConfigChangeID does not match, which is what stops two operators racing
+// nodeState.configChangeIndex is the staleness guard a membership change is
+// checked against: RequestAddNode/RequestRemoveNode reject a caller whose
+// non-zero ConfigChangeID does not match (0 is checked only under
+// WithBoundConfigChangeIndex), which is what stops two operators racing
 // contradictory changes.
 //
-// Two writers advance it, and they run on different goroutines with no ordering
-// between them:
+// Two writers advance it on a running shard, and they run on different
+// goroutines with no ordering between them:
 //
-//	OnApplied (incremental)          Store(entry.Index) as each config change applies
+//	OnApplied (incremental)          raises it to entry.Index as each config change applies
 //	reconcileMembershipFromPeer      seeds it from a snapshot-adopted membership,
 //	                                 whose config-change entries were compacted
 //	                                 out of the log and so never re-fire OnApplied
@@ -38,8 +39,7 @@ import (
 // unconditionally would REGRESS the guard, and a regressed guard rejects the
 // very ConfigChangeID that SyncGetShardMembership just handed the caller —
 // wedging membership changes on that shard until something else advances it.
-// Hence the never-regress compare-and-swap loop, which had no test at all:
-// replacing the whole loop with an unconditional Store left ./pkg/ fully green.
+// Hence the never-regress compare-and-swap loop (advanceConfigChangeIndex).
 
 // TestReconcileMembershipFromPeer_NeverRegressesConfigChangeIndex drives the
 // membership-restored path with a LOWER ConfigChangeID than the guard already
@@ -88,7 +88,7 @@ func TestReconcileMembershipFromPeer_NeverRegressesConfigChangeIndex(t *testing.
 	// BEHIND the membership it is restoring — that is the whole reason the
 	// seeding exists (a snapshot compacts the config-change entries away, so
 	// OnApplied never fires for them and a fresh nodeState would sit at 0 and
-	// reject every membership change forever). Without this half, a mutation
+	// reject every change that names a non-zero ConfigChangeID). Without this half, a mutation
 	// that simply deleted the write would pass the assertion above.
 	ns.configChangeIndex.Store(0)
 	cb.reconcileMembershipFromPeer(1, ns)

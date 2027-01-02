@@ -36,7 +36,7 @@ import "github.com/jeremyhahn/go-quicraft/pkg/proto"
 // wildcard or shared certificate satisfies it for every member. It still gates
 // the address-scoped decisions: learning a route from a message's source
 // address, and the transport's in-band address checks (SourceAddress clearing,
-// peer-epoch changes, live-outbound eviction, snapshot-sender binding). That is
+// peer-epoch changes, live-outbound eviction). That is
 // why StartShard and every membership add refuse a certificate shared between
 // members (ErrSharedPeerCertificate).
 //
@@ -72,7 +72,7 @@ func (p PeerAuth) Authorizes(address string) bool {
 }
 
 // MessageHandler defines the interface for handling inbound Raft messages
-// and snapshots. The engine implements this interface to receive messages
+// and snapshots. The host implements this interface to receive messages
 // from the transport layer.
 type MessageHandler interface {
 	// HandleMessage processes an inbound batch of Raft messages.

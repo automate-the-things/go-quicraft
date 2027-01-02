@@ -38,6 +38,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 	"github.com/jeremyhahn/go-quicraft/test/leaderwait"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
@@ -117,77 +118,8 @@ const membershipTimeout = 30 * time.Second
 
 // Wire format: [op:1][keyLen:2 BigEndian][key][value]
 const (
-	opPut byte = 1
+	opPut = applyorder.OpPut
 )
-
-// encodeKVPut encodes a put command for the kvStateMachine.
-func encodeKVPut(key, value string) []byte {
-	keyBytes := []byte(key)
-	valBytes := []byte(value)
-	buf := make([]byte, 1+2+len(keyBytes)+len(valBytes))
-	buf[0] = opPut
-	binary.BigEndian.PutUint16(buf[1:3], uint16(len(keyBytes)))
-	copy(buf[3:3+len(keyBytes)], keyBytes)
-	copy(buf[3+len(keyBytes):], valBytes)
-	return buf
-}
-
-// ---------------------------------------------------------------------------
-// Apply-Order Violations
-// ---------------------------------------------------------------------------
-
-// applyOrderViolations collects apply-order invariant breaches observed by any
-// kvStateMachine in the package. The state machines are driven by engine
-// goroutines that have no *testing.T, so a breach is parked here and surfaced
-// by the t.Cleanup that assertApplyOrder installs. Integration tests in this
-// package never run in parallel, so one package-level sink is unambiguous.
-var applyOrderViolations struct {
-	mu      sync.Mutex
-	list    []string
-	armedBy *testing.T
-}
-
-// recordApplyViolation parks an apply-order breach for the running test.
-func recordApplyViolation(format string, args ...interface{}) {
-	msg := fmt.Sprintf(format, args...)
-	applyOrderViolations.mu.Lock()
-	applyOrderViolations.list = append(applyOrderViolations.list, msg)
-	applyOrderViolations.mu.Unlock()
-}
-
-// assertApplyOrder arms the violation sink for t and installs a t.Cleanup that
-// fails the test if any state machine observed a duplicate, backward or
-// replayed apply while the test was running. It is idempotent: arming the
-// same test twice must not discard breaches already recorded for it.
-func assertApplyOrder(t *testing.T) {
-	t.Helper()
-
-	applyOrderViolations.mu.Lock()
-	if applyOrderViolations.armedBy == t {
-		applyOrderViolations.mu.Unlock()
-		return
-	}
-	applyOrderViolations.armedBy = t
-	applyOrderViolations.list = nil
-	applyOrderViolations.mu.Unlock()
-
-	t.Cleanup(func() {
-		applyOrderViolations.mu.Lock()
-		found := applyOrderViolations.list
-		applyOrderViolations.list = nil
-		applyOrderViolations.armedBy = nil
-		applyOrderViolations.mu.Unlock()
-		if len(found) == 0 {
-			return
-		}
-		shown := found
-		if len(shown) > 20 {
-			shown = shown[:20]
-		}
-		t.Errorf("state machine apply-order violations (%d total):\n  %s",
-			len(found), strings.Join(shown, "\n  "))
-	})
-}
 
 // ---------------------------------------------------------------------------
 // KV State Machine
@@ -217,7 +149,7 @@ type kvStateMachine struct {
 func (kv *kvStateMachine) checkIndexLocked(index uint64) {
 	switch {
 	case index <= kv.prevIndex:
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: applied index did not advance: entry index %d applied after %d (duplicate, reordered or replayed apply)",
 			index, kv.prevIndex)
 	case index > kv.prevIndex+1:
@@ -355,7 +287,7 @@ func (kv *kvStateMachine) RecoverFromSnapshot(_ context.Context, r io.Reader, st
 	}
 	snapshotIndex := binary.BigEndian.Uint64(indexBuf)
 	if snapshotIndex < kv.prevIndex {
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: snapshot rolled the state machine backward: recovered at index %d, already applied through %d",
 			snapshotIndex, kv.prevIndex)
 	}
@@ -517,7 +449,7 @@ func hostConfigAt(walDir, nodeHostDir, addr string, mtls *config.MTLSConfig) con
 // shared across all nodes in a cluster for mutual verification.
 func testHostConfig(t *testing.T, listenAddr string, mtls *config.MTLSConfig) config.HostConfig {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	cfg := hostConfigAt(t.TempDir(), t.TempDir(), listenAddr, mtls)
 	// The WAL still writes every record through the real segment code; only
 	// the fdatasync is skipped. Raft persists term and vote before a
@@ -628,7 +560,7 @@ func nodeIdentities(hosts []*quicraft.Host) []string {
 func newTestCluster(t *testing.T, numNodes int) *testCluster {
 	t.Helper()
 
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, numNodes)
@@ -1119,7 +1051,7 @@ func proposeAndWait(t *testing.T, cluster *testCluster, trackers []*smTracker, s
 	// Retry the propose cycle to handle leadership changes that can
 	// occur during rolling restarts. The leader found by findLeader
 	// may step down before or during the Propose call.
-	cmd := encodeKVPut(key, value)
+	cmd := applyorder.EncodeKVPut(key, value)
 	retryTicker := time.NewTicker(100 * time.Millisecond)
 	defer retryTicker.Stop()
 	overallDeadline := time.NewTimer(defaultTimeout)
@@ -1779,9 +1711,14 @@ func assertSnapshotArtifact(t *testing.T, dir string, minIndex uint64, timeout t
 // be taken or notice that it failed.
 //
 // A snapshot whose index does not advance past the recorded one is a no-op
-// that reports index 0 (snapshot_pool.go), so callers must make the applied
-// index advance before asking; a zero index here is treated as a failure.
-func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64) uint64 {
+// that reports index 0 (snapshot_pool.go). An entry the caller committed
+// before asking does not rule that out: an automatic snapshot saved late can
+// cover it too, and then no save advances until something new is applied. So
+// commitEntry, which must commit one new entry on the shard, is called after
+// every attempt that reported index 0, before the next one. It is nil only
+// where a new entry would break what the test proves; such a caller must keep
+// automatic snapshots off. Index 0 on every attempt fails the test.
+func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64, commitEntry func()) uint64 {
 	t.Helper()
 
 	const maxAttempts = 20
@@ -1813,13 +1750,15 @@ func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64) uin
 			t.Fatalf("snapshot on shard %d did not complete: %v", shardID, resErr)
 		}
 		if result.Value == 0 {
-			// Index 0 is what a SKIPPED save reports. Retry rather than fail
-			// on the first one: the host completes every pending snapshot
-			// request for a shard from any one completion, so a concurrent
-			// automatic no-op can resolve this request. An engine that never
-			// snapshots reports 0 every time and still fails below.
+			// Index 0 is what a SKIPPED save reports: the recorded snapshot
+			// already covers everything applied. Asking again changes nothing
+			// until a new entry is applied, so commit one first. An engine
+			// that never snapshots reports 0 every time and still fails below.
 			t.Logf("snapshot on shard %d reported index 0 (skipped save), retrying (attempt %d/%d)",
 				shardID, attempt+1, maxAttempts)
+			if commitEntry != nil {
+				commitEntry()
+			}
 			retryTimer := time.NewTimer(retryInterval)
 			<-retryTimer.C
 			retryTimer.Stop()

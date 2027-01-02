@@ -16,8 +16,9 @@
 // results of one machine profile into SVG charts and markdown comparison
 // documents.
 //
-// Everything it reads and writes lives inside a profile directory, because a
-// benchmark number means nothing without the machine it was measured on. See
+// Stored results and generated documents live inside a profile directory, because
+// a benchmark number means nothing without the machine it was measured on. A run
+// without --profile stores no results and writes its logs to ./logs. See
 // test/performance/README.md.
 //
 // Usage:
@@ -386,8 +387,8 @@ func goRunArgs(docker dockerGoConfig) []string {
 	return append(args, docker.image)
 }
 
-// hostSocketBufferBytes is the value every net.core socket buffer limit on the
-// bench host is raised to before a run. QUIC needs large UDP buffers for
+// hostSocketBufferBytes is the value net.core rmem_max, wmem_max, rmem_default and
+// wmem_default on the bench host are set to before a run, even from a higher one. QUIC needs large UDP buffers for
 // multi-node scenarios on loopback; TCP engines are unaffected or helped.
 // Setting it once for every engine, instead of from one engine's container,
 // keeps the host identical for all of them regardless of run order.
@@ -409,7 +410,7 @@ func hostNetworkArgs() []string {
 // runs. It is a variable so unit tests, which have no docker, can replace it.
 var prepareHost = prepareHostNetwork
 
-// prepareHostNetwork raises the bench host's socket buffer limits before any
+// prepareHostNetwork sets the bench host's socket buffer limits before any
 // engine runs. It fails the run rather than continuing on defaults, because a
 // run where the limits differ between engines is not a fair comparison.
 func prepareHostNetwork(ctx context.Context) error {
@@ -422,8 +423,8 @@ func prepareHostNetwork(ctx context.Context) error {
 	return nil
 }
 
-// moduleAuthEnv names both the BuildKit secret the benchmark Dockerfiles mount
-// for `go mod download` and the environment variable that carries its payload.
+// moduleAuthEnv names the environment variable that carries the payload of the
+// BuildKit secret (id gomodauth) the quicraft Dockerfile mounts for `go mod download`.
 // One name at every entrypoint that builds an image, shared with the sibling
 // repositories' images, so no two paths to the same image can disagree about
 // how it authenticates.
@@ -434,7 +435,7 @@ const moduleAuthEnv = "GOMODAUTH"
 // decides presence: without the rewrite there is nothing to authenticate.
 var moduleAuthVars = [...]string{"GOPRIVATE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
 
-// moduleAuth returns the GOPRIVATE and git credential lines the Dockerfiles source before go mod download, from GOMODAUTH or the runner's variables; empty for a public build.
+// moduleAuth returns the GOPRIVATE and git credential lines the quicraft Dockerfile sources before go mod download, from GOMODAUTH or the runner's variables; empty for a public build.
 func moduleAuth(getenv func(string) string) string {
 	if payload := getenv(moduleAuthEnv); payload != "" {
 		return payload
@@ -519,8 +520,8 @@ func runOpenraft(ctx context.Context, cfg runConfig) (*perfresult.BenchmarkSuite
 	}
 
 	fmt.Println("  running OpenRaft benchmarks in Docker...")
-	// The OpenRaft binary's flag parser only recognizes the "--flag=value"
-	// form (not space-separated), so pass benchtime/timeout with "=".
+	// The OpenRaft binary only recognizes the "--benchtime=value" form (not
+	// space-separated), so pass it with "=". It ignores --timeout.
 	runArgs := []string{"run", "--rm", "--network=host"}
 	runArgs = append(runArgs, benchTmpMount()...)
 	runArgs = append(runArgs, openraftImage,
@@ -560,8 +561,8 @@ func runOpenraft(ctx context.Context, cfg runConfig) (*perfresult.BenchmarkSuite
 // container's exit status would then be the only surviving fact.
 //
 // Stderr is still relayed live to the orchestrator's own stderr, so a run in
-// progress still shows the engines talking; it is teed into the same file so
-// the file is the console as the container produced it, in order.
+// progress still shows the engines talking; it is teed into the same file. Each
+// stream is in order there; the order between the two is only approximate.
 //
 // A log that cannot be opened fails the run. There is no quiet fallback: the
 // whole point is that the next failure is explainable.
@@ -583,8 +584,8 @@ func runContainer(cmd *exec.Cmd, logPath string) ([]byte, error) {
 	// with the obvious `defer file.Close()`:
 	//
 	//   - A write error on the log (disk full, an NFS mount going away) would
-	//     stop that stream's copier, and a container blocked on a full pipe
-	//     stalls the benchmark. consoleLog keeps draining regardless.
+	//     stop that stream's copier and close its pipe, so the rest of the
+	//     stream would be lost. consoleLog keeps draining regardless.
 	//   - os/exec discards a copier's write error when the process also exits
 	//     non-zero, and a deferred Close discards its own error always. So a
 	//     truncated console -- missing exactly the late `--- FAIL:` lines the
@@ -607,13 +608,13 @@ func runContainer(cmd *exec.Cmd, logPath string) ([]byte, error) {
 // accepting writes after the file has failed.
 //
 // Serialization: os/exec copies stdout and stderr on separate goroutines, and
-// both are teed into the same log, so without the mutex the two copiers would
-// interleave mid-line.
+// both are teed into the same log, so the mutex keeps each Write whole and guards
+// fail. A line split across two Writes can still be interleaved.
 //
 // Draining: Write always reports the full length as written, even once the
 // underlying file has errored. Returning the short write instead would make
-// os/exec stop copying that stream, and a container with nobody reading its
-// pipe blocks -- turning a full log disk into a hung benchmark. The first
+// os/exec stop copying that stream and close its pipe -- turning a full log disk
+// into a failed benchmark or a truncated result. The first
 // error is kept and surfaced by err() after the process exits, so the
 // operator learns the console is incomplete rather than trusting it.
 type consoleLog struct {
@@ -644,7 +645,7 @@ func (c *consoleLog) err() error {
 }
 
 // findRepoRoot walks up from the working directory to find the repository root
-// (directory containing go.mod with the module name).
+// (the nearest directory containing a .git entry).
 func findRepoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {

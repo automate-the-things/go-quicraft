@@ -20,9 +20,10 @@
 // TestNetPartition_ProposeToLeader_ResolvesPastAnIsolatedIncumbent, and
 // it lives in the netfault build for the same reason: the failure needs a live
 // replica that has lost leadership AND does not yet know who took over.
-// handleFollowerReadIndex forwards a ReadIndex whenever the follower knows the
-// leader, and refuses it with "not leader ... leader unknown" only when it does
-// not. A process kill cannot construct that state — a killed node answers
+// handleFollowerReadIndex forwards a ReadIndex when the follower knows the
+// leader and has committed an entry of the current term, and refuses it with
+// "not leader ... leader unknown" only when it does not know the
+// leader. A process kill cannot construct that state — a killed node answers
 // ErrClosed, not not-leader — but isolation can: the node keeps running, steps
 // down when check-quorum fires, and hears nothing about its successor.
 //
@@ -37,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
@@ -57,7 +59,7 @@ func TestNetPartition_ReadFromLeader_ResolvesPastAnIsolatedIncumbent(t *testing.
 	trackers := cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 
-	proposeToLeader(t, cluster, shardID, encodeKVPut("rfl-pre", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("rfl-pre", "ok"), defaultTimeout)
 	waitForReplication(t, cluster, trackers, shardID, "rfl-pre", "ok", defaultTimeout)
 
 	// The observation a test would cache and then treat as fixed.

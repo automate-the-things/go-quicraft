@@ -44,9 +44,13 @@ func writeStub(t *testing.T, dir, name, code string) {
 
 // runRemoteTools runs `make remote-tools` with ssh replaced by a local `sh
 // -c`, HOME in a temporary directory holding a stub go that exits goExit,
-// and a PATH of stub curl and ssh-keyscan (so nothing reaches the network),
+// and a PATH of stub go, curl and ssh-keyscan (so nothing reaches the network),
 // the stub tools named in present, and /usr/bin:/bin. The stub curl succeeds
 // and delivers nothing, so an install through it leaves its tool missing.
+//
+// The go on PATH is the one the Makefile asks for GOMODCACHE while it is read.
+// A host with a /usr/bin/go older than go.mod would otherwise download a
+// toolchain into HOME, whose read-only files fail the clean-up of the test.
 func runRemoteTools(t *testing.T, goExit string, present ...string) (string, error) {
 	t.Helper()
 	requireTools(t, "make", "sh")
@@ -68,6 +72,7 @@ func runRemoteTools(t *testing.T, goExit string, present ...string) (string, err
 	home := t.TempDir()
 	writeStub(t, filepath.Join(home, "sdk", "go"+goDirective[0], "bin"), "go", goExit)
 	stubs := t.TempDir()
+	writeStub(t, stubs, "go", "1")
 	writeStub(t, stubs, "curl", "0")
 	writeStub(t, stubs, "ssh-keyscan", "1")
 	for _, tool := range present {
@@ -103,11 +108,11 @@ func TestRemoteToolsStopsOnAFailedInstall(t *testing.T) {
 }
 
 func TestRemoteToolsFailsOnAMissingTool(t *testing.T) {
-	out, err := runRemoteTools(t, "0", "golangci-lint", "gosec", "govulncheck")
+	out, err := runRemoteTools(t, "0", "golangci-lint", "govulncheck", "trivy")
 	if err == nil {
-		t.Fatalf("remote-tools passed with trivy missing from PATH:\n%s", out)
+		t.Fatalf("remote-tools passed with gosec missing from PATH:\n%s", out)
 	}
-	if !strings.Contains(out, "not on the remote PATH: trivy") {
+	if !strings.Contains(out, "not on the remote PATH: gosec") {
 		t.Fatalf("remote-tools failed without naming the missing tool:\n%s", out)
 	}
 }
@@ -188,8 +193,8 @@ func TestRemoteSyncSendsBuildDocker(t *testing.T) {
 	}
 }
 
-// TestMakefileInstallsNoLatest: every `go install` and `go get` in a recipe
-// names a pinned version, so a host install cannot drift from the image's.
+// TestMakefileInstallsNoLatest: no line of the Makefile but a comment names
+// @latest, which would let a host install drift from the image's.
 func TestMakefileInstallsNoLatest(t *testing.T) {
 	body := readRepoFile(t, filepath.Join(repoRoot, "Makefile"))
 	installs := 0

@@ -1,6 +1,5 @@
 """code-review-v5160-tests.py -- the regression tests for code-review.yml
-v5.16.0: one allowlisted approval of the head is enough (owner ruling 590,
-software/conventions/sdlc.md; Tenant Agent order 2026-12-05 06:58Z).
+v5.16.0: one allowlisted approval of the head is enough.
 
 The gates and the queue job read the verdict through approval_of: the
 allowlist is REVIEW_APPROVERS plus $REVIEWER; each allowlisted login's latest
@@ -28,7 +27,7 @@ on a live review of the head only, never on a failed one.
   F. The folded gate step (the codex job), run whole the same way.
   Q. The queue job's step, run whole the same way.
 
-Cases 1-5 of the order run in P, G, F and Q: (1) the Tenant Agent's
+Cases 1-5 run in P, G, F and Q: (1) the second approver's
 approval of the head passes; (2) an approval of an older head only fails;
 (3) a lane App's approval fails; (4) the author's own approval fails;
 (5) an allowlisted REQUEST_CHANGES beside another approval fails.
@@ -208,7 +207,7 @@ def load(name):
 # Near misses of an allowlisted login: a suffix, a prefix, a user without [bot].
 NEAR = ["automatethethings-agent[bot]-evil", "xautomatethethings-agent[bot]", "automatethethings-agent",
         "jeremyhahn2", "automatethethings-codex-review"]
-# Page one: 100 reviews of the head by the Tenant Agent (comments, then its approval).
+# Page one: 100 reviews of the head by the second approver (comments, then its approval).
 PAGE1 = None
 
 
@@ -433,7 +432,7 @@ def shared_cases():
         ("16 the author unread: fail closed", [t], {"author": None}, {}, False, ["author"]),
         ("17 a failed review, then a live one: live wins (fails)", [t],
          {"attempts": FAILED_AFTER + LIVE}, {}, False, ["run 62"]),
-        # Round 11 (Tenant Agent 07:53Z): each allowlisted login's latest
+        # Round 11: each allowlisted login's latest
         # decisive review across all heads stands.
         ("18 Codex REQUEST_CHANGES on an older head, then the Tenant's approval of the head, fails",
          [rv(1, "CHANGES_REQUESTED", REVIEWER, sha=OLD), rv(2, "APPROVED", TENANT)], {}, {}, False,
@@ -488,10 +487,10 @@ def section_v():
     m = re.match(r"# code-review-template: v5\.(1[6-9]|[2-9]\d)\.\d+ ", SRC)
     check(m is not None, "V1 line 1 is v5.16.0 or later")
     head = SRC.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
-    entry = block(head, "# v5.16.0 (2026-12-05, Tenant Agent order 06:58Z", "# v5.15.2 (") or ""
-    check(bool(entry), "V2 the header has the v5.16.0 changelog entry (2026-12-05, Tenant Agent order 06:58Z)")
-    check("ruling 590" in entry and "sdlc.md" in entry and "code-review-v5160-tests.py" in entry,
-          "V3 the entry names owner ruling 590, sdlc.md and these tests")
+    entry = block(head, "# v5.16.0 (2026-12-05)", "# v5.15.2 (") or ""
+    check(bool(entry), "V2 the header has the v5.16.0 changelog entry (2026-12-05)")
+    check("ONE ALLOWLISTED APPROVAL" in entry and "CI Gate" in entry and "code-review-v5160-tests.py" in entry,
+          "V3 the entry names the rule (one allowlisted approval and a green CI Gate) and these tests")
     ips = re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", SRC)
     check(not ips, f"V4 the template names no IPv4 address ({ips[:3]})")
     check(re.search(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}(?![\w:])", SRC) is None,
@@ -512,12 +511,12 @@ def section_h():
         check(all(got) and got[0] == got[1] == got[2],
               f"H1 {fn}() is the same in the hosted gate, the folded gate step and the queue job",
               [g is not None for g in got])
-    note = [block(t, "# v5.16.0 (owner ruling 590, sdlc.md): THE APPROVAL READER", "approval_of() {")
+    note = [block(t, "# THE APPROVAL READER", "approval_of() {")
             for t in s.values()]
     check(all(note) and note[0] == note[1] == note[2], "H2 the approval reader's comment is the same in all three")
     # The decision runs from the v5.16.0 comment to the verdict case's
     # esac at the step's own indent (none, once dedented).
-    g = [re.search(r"(?ms)^# v5\.16\.0 \(owner ruling 590\): the allowlisted verdict.*?^esac\n", x or "")
+    g = [re.search(r"(?ms)^# (?:v5\.16\.0 [^\n]*?: t|T)he allowlisted verdict.*?^esac\n", x or "")
          for x in (s["hosted gate"], s["folded gate step"])]
     check(all(g) and g[0].group(0) == g[1].group(0),
           "H3 the gates' decision (approval_of to the verdict case) is the same in both gates")
@@ -561,14 +560,20 @@ DIGESTS = {
 
 
 def v5210_undo(k, v):
-    """The named v5.21.0 changes taken out again, so B1 still pins everything else: Y-6 names `statuses`
-    (decision 16), the comment-only lines (shortened for the size ceiling), and the no-review exits'
-    green-CI Gate read and their message (ruling 2029 (b))."""
+    """The named v5.21.0 changes taken out again, so B1 still pins everything else: Y-6 names `statuses`, the comment-only lines (shortened for the size ceiling), and the no-review exits'
+    green-CI Gate read and their message."""
     if not v:
         return v
     if k == "env CONFIG_ONLY_*":
         return v.replace("|permissions|statuses|write-all|", "|permissions|write-all|", 1)
     v = "".join(l for l in v.splitlines(True) if not l.lstrip().startswith("#"))
+    if k.endswith("the config-only reader"):  # v5.24.0: compressed answers, and 300 s with a stall limit for 60
+        v = v.replace("curl -sS --compressed ", "curl -sS ").replace("-m 300 -Y 1000 -y 45 ", "--max-time 60 ")
+    if k.endswith("reads before the verdict"):  # v5.25.0: the hosted gate keeps a cancelled review job's reason for outstanding()
+        why = "this run's Codex review job was cancelled, so no earlier approval of $EVENT_SHA is reused (v5.12.12)"
+        v = v.replace("  cancelled)\n    cancelled=\"" + why + "\"\n"
+                      "    [ \"$FORGE\" = github ] && [ \"${GITHUB_JOB:-}\" = gate ] || fail \"$cancelled\" ;;\n",
+                      "  cancelled) fail \"" + why + "\" ;;\n")
     if k.endswith("the no-review exits"):
         v = re.sub(r"(?ms)^  if \[ -z \"\$config\" \] && \[ \"\$FORGE\" = github \]; then\n    ci=\$\(get .*?\n  fi\n", "", v, count=1)
         v = v.replace("All $n changed files are not code (ruling 2029: CI and build files, generated files and documents): "
@@ -584,10 +589,10 @@ def unchanged_parts(src):
     out["env CONFIG_ONLY_*"] = "".join(l + "\n" for l in head.split("\n") if l.startswith("  CONFIG_ONLY_"))
     for name, t in s.items():
         r = block(t, "THE CONFIG-ONLY READER", "# End of the config-only reader.")
-        # v5.19.0 (Tenant review B1): the reader's one added line, the Tenant's approval on a
+        # v5.19.0 (B1): the reader's one added line, the second approver's approval on a
         # sensitive path (code-review-v5190-tests.py), is the only change since aeaaa17.
         out[f"{name}: the config-only reader"] = r and "".join(
-            l for l in r.splitlines(True) if not l.rstrip().endswith("# v5.19.0 B1"))
+            l for l in r.splitlines(True) if '"$HEAD_APPROVAL_JQ"' not in l)
     for name in ("hosted gate", "folded gate step"):
         t = s[name]
         m = re.search(r"(?ms)^config=''\n.*?\n  exit 0\nfi\n", t or "")
@@ -597,7 +602,7 @@ def unchanged_parts(src):
         out[f"{name}: the failed-review, scope and hold reads before the verdict"] = m and m.group(0)
     q = s["queue job"]
     out["queue job: the hold"] = block(q, "`needs-owner` is the only hold", "on hold (needs-owner)")
-    m = re.search(r"(?ms)^# End of the config-only reader\.\n.*?(?=^# v5\.14\.2 \(P1-a and P1-b\): THE ATTEMPT)", q or "")
+    m = re.search(r"(?ms)^# End of the config-only reader\.\n.*?(?=^# (?:v5\.14\.2 [^\n]*?: )?THE ATTEMPT)", q or "")
     out["queue job: the config-only exit"] = m and m.group(0)
     return out
 

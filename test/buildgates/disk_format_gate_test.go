@@ -912,8 +912,8 @@ func TestDecodesPrevious(t *testing.T) {
 	// internalShadowsExternal is a test of the internal package with the
 	// name of the external package's decoding test and a passing subtest
 	// "old": both are compiled into one test binary, the internal one runs
-	// first, so it is reported as TestDecodesPrevious/old and the decoding
-	// one as TestDecodesPrevious#01/old.
+	// first, so its subtest is reported as TestDecodesPrevious/old and the
+	// decoding one as TestDecodesPrevious/old#01.
 	internalShadowsExternal = `package proto
 
 import "testing"
@@ -1011,6 +1011,117 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// lowerCaseNameReadsKept decodes the kept bytes in a function go test does
+	// not run: the rune after "Test" is a lower-case letter outside ASCII.
+	lowerCaseNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func Testé(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// upperCaseNameReadsKept decodes the kept bytes in a test whose name goes
+	// on with an upper-case letter outside ASCII.
+	upperCaseNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestÉtat(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// emptyNameReadsKept decodes the kept bytes in a subtest with an empty
+	// name, which testing reports as "TestDecodesPrevious/#00".
+	emptyNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// numberShadowsEmpty starts a passing subtest "#00" before the subtest with
+	// an empty name that decodes the kept bytes and skips: the decoder runs as
+	// "#01" and the sibling's PASS line is the one named "#00".
+	numberShadowsEmpty = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("#00", func(t *testing.T) {})
+	t.Run("", func(t *testing.T) {
+		t.Skip("later")
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// emptyShadowsNumber starts a passing subtest with an empty name, reported
+	// as "#00", before the subtest "#00" that decodes the kept bytes and skips.
+	emptyShadowsNumber = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("", func(t *testing.T) {})
+	t.Run("#00", func(t *testing.T) {
+		t.Skip("later")
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -1048,8 +1159,8 @@ const (
 )
 
 // diskGateRepo is a throwaway git repository holding a copy of the disk gate
-// script, one fixture committed and tagged at diskGateBaseline, and a HEAD
-// commit on top.
+// script, with one fixture committed and tagged at diskGateBaseline. A case
+// commits its HEAD on top.
 type diskGateRepo struct {
 	t   *testing.T
 	dir string
@@ -1162,6 +1273,7 @@ func (r *diskGateRepo) change(keep bool, test string) {
 }
 
 func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	for _, tc := range []struct {
 		name     string
@@ -1182,11 +1294,14 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
 		{"kept copy decoded in a '/' subtest beside repeated unrelated siblings passes", true, true, flatBesideRepeatedSiblings, "", true},
 		{"skipped '/' decode subtest behind a generated parent suffix fails", true, true, generatedParentShadows, "", false},
+		{"kept copy decoded in a test named with an upper-case letter outside ASCII passes", true, true, upperCaseNameReadsKept, "", true},
+		{"kept copy decoded in a subtest with an empty name passes", true, true, emptyNameReadsKept, "", true},
 		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
 		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			if tc.codec != "" {
 				r.write("pkg/proto/codec.go", tc.codec)
@@ -1210,6 +1325,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	}
 
 	t.Run("kept copy with other bytes fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.bump()
 		r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1222,6 +1338,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("removed fixture without a kept copy fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.bump()
 		r.git("rm", "-q", diskGateFixture)
@@ -1232,6 +1349,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("changed fixture kept and decoded without a version bump fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.write(diskGateFixture, "new bytes\x00\x02")
 		r.write(diskGateKept, "old bytes\x00\x01")
@@ -1247,6 +1365,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("missing tag is refused", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.git("tag", "-d", diskGateBaseline)
 		if out, err := r.gate(version); err == nil {
@@ -1260,8 +1379,10 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 // with a version bump and its old bytes kept and decoded, and fails without
 // the bump; against an earlier tag a layout changed in place passes.
 func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
+	t.Parallel()
 	for _, version := range []string{"1.0.0", "v1.0.0", "1.1.0", "1.0.1-rc.1", "2.0.0-rc.1", "1.0.0-rc.3"} {
 		t.Run(version, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.change(true, readsKept)
 			if out, err := r.gate(version); err != nil {
@@ -1280,6 +1401,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 
 	t.Run("unchanged tree passes", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		if out, err := r.gate("1.0.0"); err != nil {
@@ -1288,6 +1410,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	})
 
 	t.Run("version defaults to VERSION", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name     string
 			bump     bool
@@ -1316,6 +1439,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	})
 
 	t.Run("malformed release version is refused", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		if out, err := r.gate("1.0"); err == nil {
@@ -1327,6 +1451,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	// changed in place against it, with nothing kept, passes.
 	for _, tag := range []string{"v1.0.0-rc.1", "v0.24.0-alpha", "v1.0.0-beta.1"} {
 		t.Run("in place since "+tag, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.git("-c", "tag.gpgsign=false", "tag", tag, diskGateBaseline)
 			r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1351,12 +1476,14 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 // gate compares the discriminator's value; otherwise it names the layout as
 // new since the tag.
 func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	t.Parallel()
 	const (
 		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
 		hostID      = "pkg/testdata/golden/host-identity.bin"
 		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
 	)
 	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		out, err := r.gate("1.0.0-rc.3")
@@ -1368,6 +1495,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("layout new since the tag is named", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		out, err := r.gate("1.0.0-rc.3")
@@ -1379,6 +1507,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.write(diskGateDiscriminator, movedState)
 		r.commit("move the state payload type")
@@ -1391,6 +1520,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
 		r.write(diskGateDiscriminator, movedState)
@@ -1515,6 +1645,7 @@ func TestDecodesPrevious(t *testing.T) {
 // test that reads the kept file and decodes other bytes, or feeds them to
 // another package's function of the reader's name, is refused.
 func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	for _, tc := range []struct {
 		name     string
@@ -1525,11 +1656,13 @@ func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
 		{"kept bytes read, other bytes decoded, is refused", nil, unrelatedDecodeReadsKept, false},
 		{"kept bytes fed to another package's function of the reader's name is refused",
 			map[string]string{"pkg/proto/extcodec/extcodec.go": extCodec}, otherPackageDecodeReadsKept, false},
+		{"kept bytes decoded in a function go test does not run are refused", nil, lowerCaseNameReadsKept, false},
 		{"kept bytes reaching the reader through local variables pass", nil, localFlowReadsKept, true},
 		{"kept bytes fed to a production method of a local value pass",
 			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			for rel, content := range tc.files {
 				r.write(rel, content)
@@ -1556,6 +1689,7 @@ func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
 // and not of its source text: a comment or a change of numeric form is no
 // bump, and a value moved behind an unchanged alias is one.
 func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
 	for _, tc := range []struct {
@@ -1576,6 +1710,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", "s:QR//A", "s:QR//B", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
 			r.commit("declare the discriminator")
@@ -1628,6 +1763,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		"\tpayloadTypeEntries byte = 0x0b + 1\n",
 	} {
 		t.Run("unevaluable discriminator fails: "+strings.TrimSpace(decl), func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.write(diskGateDiscriminator, head+decl+")\n")
 			r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1651,6 +1787,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 // at the tag stays kept, unchanged, and decoded by a passing test, whether or
 // not the current fixture changed.
 func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	t.Parallel()
 	const (
 		prev    = "v1.0.0-rc.3"
 		version = "1.0.0-rc.4"
@@ -1665,6 +1802,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 	}
 
 	t.Run("retained record still read passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.commit("no layout change")
 		if out, err := r.gateAt(prev, version); err != nil {
@@ -1672,6 +1810,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read through the shared fixture loader passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/internal/golden/golden.go", readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go")))
 		r.write("pkg/proto/golden_previous_test.go", goldenLoaderReadsKept)
@@ -1681,6 +1820,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a subtest of a file importing testing under an alias passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", aliasedTestingReadsKept)
 		r.commit("import testing under an alias")
@@ -1689,6 +1829,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a test handing t to a resolved local method passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", localMethodReadsKept)
 		r.commit("check the decoded bytes through a local method")
@@ -1697,6 +1838,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a leaf test with an inline t.Cleanup callback passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", cleanupReadsKept)
 		r.commit("report a cleanup error through t")
@@ -1738,6 +1880,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness, "pkg/proto/holder_variant_test.go": helperVariant}, buildVariantReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := released(t)
 			r.write("pkg/internal/golden/golden.go", goldenSrc)
 			for rel, content := range tc.files {
@@ -1783,6 +1926,12 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		{"'/' decode subtest skipped behind a passing child of a generated parent suffix fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", generatedParentShadows)
 		}},
+		{"decode subtest with an empty name skipped behind a passing \"#00\" subtest fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", numberShadowsEmpty)
+		}},
+		{"\"#00\" decode subtest skipped behind a passing subtest with an empty name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", emptyShadowsNumber)
+		}},
 		{"decode subtest skipped behind a passing subtest a helper starts fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", helperShadowsKept)
 		}},
@@ -1810,6 +1959,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := released(t)
 			tc.drop(r)
 			r.commit("drop the older layout")

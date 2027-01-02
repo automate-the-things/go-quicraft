@@ -22,7 +22,8 @@ import (
 // Session-specific sentinel errors. These are independent of the quicraft
 // package to avoid import cycles (quicraft imports session transitively
 // via rsm, session must not import quicraft). The quicraft package
-// defines equivalent errors for the public API; these are the
+// defines equivalent errors for the public API, except for
+// ErrResponseEvicted and ErrSnapshotCorrupted; these are the
 // session-internal variants.
 var (
 	// ErrSessionLimitExceeded is returned when either the shard-wide
@@ -38,7 +39,8 @@ var (
 	ErrSessionAlreadyExists = errors.New("session: session already exists")
 
 	// ErrResponseLimitExceeded is returned when a session's response
-	// cache exceeds the configured maximum, indicating a misbehaving client.
+	// cache has no room under the configured maximum for another response,
+	// indicating a misbehaving client.
 	ErrResponseLimitExceeded = errors.New("session: response limit exceeded")
 
 	// ErrResponseEvicted is returned by CheckDuplicate when the
@@ -55,8 +57,8 @@ var (
 
 // maxResponseDataSize is the maximum allowed size for a single response
 // data payload during unmarshal. This prevents OOM from corrupted or
-// malicious snapshots that specify huge data lengths. 64 MiB matches
-// the default MaxEntrySize used by the Raft layer.
+// malicious snapshots that specify huge data lengths. MarshalTo refuses
+// a longer response, so a snapshot it writes stays within the limit.
 const maxResponseDataSize = 64 << 20 // 64 MiB
 
 // BoundsError is returned during snapshot unmarshal when a decoded count

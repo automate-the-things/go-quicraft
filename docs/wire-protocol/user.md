@@ -1,6 +1,6 @@
 # Wire Protocol — Usage
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Most people embedding go-quicraft never import `pkg/proto`. You reach it in
@@ -134,8 +134,10 @@ Read [`architecture.md`](architecture.md) first, then:
    `proto.PreviousWireVersion` to the value it replaced, so the new build still
    reads the previous release. Then regenerate the recorded layout with
    `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
-   `scripts/check-wire-version.sh` refuses a release whose layout moved while
-   the version did not.
+   A new message, entry or config-change type needs the same bump, and
+   `-run TestWireTypesGolden -update` regenerates the recorded types.
+   `scripts/check-wire-version.sh` refuses a release whose layout or types moved
+   while the version did not.
 2. **Move the persisted version** if the type is written to disk, and decode
    both the old and the new layout: a release opens the data directories the
    release before it wrote. Keep the old fixture beside the new one; see

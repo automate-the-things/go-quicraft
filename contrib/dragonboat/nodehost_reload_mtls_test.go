@@ -31,7 +31,7 @@ import (
 )
 
 // reloadFixture is a NodeHost serving mutual TLS from files on disk, with
-// the original PEM material kept so a subtest can restore it.
+// the original certificate and key PEM kept so a test can restore them.
 type reloadFixture struct {
 	nh       *dragonboat.NodeHost
 	ca       *testpki.CA

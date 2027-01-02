@@ -118,8 +118,9 @@ var (
 // decryptSnapshotToAnonymousScratch
 // ---------------------------------------------------------------------------
 
-// TestDecryptSnapshotToAnonymousScratch_FilesystemFailures verifies that every
-// filesystem failure on StartShard's recovery decrypt fails CLOSED: the caller
+// TestDecryptSnapshotToAnonymousScratch_FilesystemFailures verifies that a
+// scratch file that cannot be created and a source that cannot be opened both
+// fail StartShard's recovery decrypt CLOSED: the caller
 // is told which operation failed, no scratch name survives, and the canonical
 // encrypted snapshot is never modified — that untouched ciphertext is what
 // makes the recovery retryable once the fault clears.

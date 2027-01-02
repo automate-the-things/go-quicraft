@@ -28,10 +28,11 @@ import (
 // The session table is replicated state that lives ONLY inside the snapshot
 // stream: rsm.StateMachine writes it ahead of the user state machine's bytes and
 // reads it back in RecoverFromSnapshot. A DiskStateMachine whose Open() reports
-// a durable applied index never takes that path on restart — StartShard skips
-// RecoverFromSnapshot entirely, because recovering would replace the user's
-// database files and roll it back to the snapshot index — so the replica comes
-// up with the correct data and ZERO sessions.
+// a durable applied index at or above the local snapshot record's does not take
+// that path on restart — StartShard skips RecoverFromSnapshot, because
+// recovering would replace the user's database files and roll it back to the
+// snapshot index — so the replica comes up with the correct data and ZERO
+// sessions.
 //
 // Nothing downstream notices. The peers that still hold the session route a
 // session-managed entry into sm.Update; the restarted replica hits
@@ -114,8 +115,8 @@ func TestSessions_RefusedOnDiskStateMachine(t *testing.T) {
 	}
 
 	// The refusal must be an API-boundary decision, so nothing may have been
-	// proposed. A single-replica shard applies everything it commits, so the
-	// applied index still names the leader's term-opening no-op and nothing
+	// proposed. A single-replica shard commits everything it appends, so the
+	// committed index names at most the leader's term-opening no-op and nothing
 	// beyond it.
 	ns := testLoadNode(h, shardID)
 	engNode := h.engine.GetNode(shardID)

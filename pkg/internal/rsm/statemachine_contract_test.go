@@ -94,7 +94,8 @@ func TestAppliesResumeWhileOnDiskSnapshotStreams(t *testing.T) {
 // TestRLockContext_PollWakesReaderAfterNonSignallingWriter: a queued read gets
 // the guard also when the writer that held it releases it without signaling
 // the readers. Only the poll can wake the reader then. Several rounds make
-// sure the reader is parked in at least one of them when the guard is freed.
+// it likely that the reader is parked in at least one of them when the guard is
+// freed.
 func TestRLockContext_PollWakesReaderAfterNonSignallingWriter(t *testing.T) {
 	s := &StateMachine{}
 	for round := range 20 {

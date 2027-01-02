@@ -27,6 +27,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 const relocE2EShard = 1
@@ -84,7 +85,7 @@ func (w *relocWriter) put(key, value string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	//quicraft:direct-propose resolved by awaitLeaderHost just above; any error retries the same key
-	rs, err := h.Propose(ctx, relocE2EShard, encodeKVPut(key, value))
+	rs, err := h.Propose(ctx, relocE2EShard, applyorder.EncodeKVPut(key, value))
 	if err != nil {
 		return false
 	}
@@ -152,9 +153,9 @@ func relocateNode(t *testing.T, cluster *testCluster, idx int, dst string) quicr
 	cluster.hostsMu.RUnlock()
 	src := cfg.NodeHostDir
 	// An independent copy: RelocateReplica compares it with the original,
-	// which stays until the relocated replica has started and caught up.
-	// A destination left by an earlier move is such an original whose
-	// replica has since caught up, so it goes first.
+	// which stays. A destination left by an earlier move is such an original
+	// and goes first. Since that move the caller has waited for further
+	// acknowledged writes only, not for this replica to catch up.
 	if err := os.RemoveAll(dst); err != nil {
 		t.Fatalf("clear node[%d] destination %s: %v", idx, dst, err)
 	}
