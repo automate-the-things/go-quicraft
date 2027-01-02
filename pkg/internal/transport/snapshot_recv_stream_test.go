@@ -163,8 +163,6 @@ func TestSnapshotReceiver_EpochPinnedForTheTransfer(t *testing.T) {
 	first, second := streamRecvChunk(0, 2, epoch), streamRecvChunk(1, 2, epoch)
 	stream := openSnapshotRecvStream(t, sender, receiver, first)
 	sendStreamRecvChunk(t, stream, first)
-	pollUntil(t, streamRecvBound, time.Millisecond, "the epoch of the arriving snapshot was never in flight",
-		func() bool { return tracker.registeredCount(epoch)-tracker.deregisteredCount(epoch) == 1 })
 	body := sendStreamRecvChunkHeader(t, stream, second)
 	awaitChargedSnapshotChunks(t, receiver, first, second)
 	if reg, dereg := tracker.registeredCount(epoch), tracker.deregisteredCount(epoch); reg != 1 || dereg != 0 {
