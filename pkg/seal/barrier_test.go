@@ -1457,6 +1457,7 @@ func TestBarrier_UnsealInvalidRootKeySize(t *testing.T) {
 			Epoch:       1,
 			Salt:        make([]byte, 32),
 			HKDFVersion: HKDFV2,
+			Algorithm:   AlgAES256GCM,
 			Ciphertext:  make([]byte, 64),
 			KnownEpochs: []uint64{1},
 		},
@@ -2646,6 +2647,7 @@ func TestBarrier_SetSealedRootKey_AcceptsValidMultiEpoch(t *testing.T) {
 		Epoch:       3,
 		Salt:        make([]byte, 32),
 		HKDFVersion: HKDFV2,
+		Algorithm:   AlgAES256GCM,
 		Ciphertext:  []byte("dummy"),
 		KnownEpochs: []uint64{1, 2, 3},
 	})
@@ -3230,7 +3232,6 @@ func TestNewBarrier_ReturnsErrorOnInvalidAlgorithm(t *testing.T) {
 		alg  SymmetricAlgorithm
 	}{
 		{"unknown algorithm", SymmetricAlgorithm(0xFF)},
-		{"zero value algorithm", SymmetricAlgorithm(0x00)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

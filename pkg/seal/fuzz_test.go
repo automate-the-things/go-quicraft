@@ -19,7 +19,9 @@ package seal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -35,16 +37,14 @@ const (
 var fuzzPassphrase = []byte("fuzz-test-passphrase-32bytes!!")
 
 // newFuzzBarrier returns an initialized, unsealed Barrier backed by the
-// SoftwareStrategy with Argon2id at fuzzKDFMemoryKiB, which is what actually
-// keeps fuzz iterations fast — see that constant. The barrier uses
+// SoftwareStrategy newTestStrategy builds, whose reduced KDF cost is what
+// keeps fuzz iterations fast. The barrier uses
 // AES-256-GCM with nonce tracking disabled for speed.
 //
 // The no-op StatePersister is REQUIRED, not decoration: Rotate fails closed
 // with ErrNoStatePersister without one — a new epoch that is not durably
-// recorded makes every record written under it unreadable after a restart — so
-// FuzzBarrierDecryptWrongEpoch failed on all five of its own seeds without it.
-// The fixture, not the production requirement, was what needed fixing; CI now
-// runs these targets, which is why nothing caught it before.
+// recorded makes every record written under it unreadable after a restart — and
+// FuzzBarrierDecryptWrongEpoch rotates.
 func newFuzzBarrier(t testing.TB) *Barrier {
 	t.Helper()
 
@@ -72,7 +72,7 @@ func newFuzzBarrier(t testing.TB) *Barrier {
 
 // FuzzBarrierEncryptDecryptRoundTrip verifies that encrypting arbitrary
 // plaintext and decrypting the result always produces the original input.
-// It also verifies that distinct plaintexts yield distinct ciphertexts
+// It also verifies that encrypting one plaintext twice yields distinct ciphertexts
 // (with overwhelming probability due to random nonces).
 func FuzzBarrierEncryptDecryptRoundTrip(f *testing.F) {
 	// Corpus seeds covering key boundaries.
@@ -129,8 +129,8 @@ func FuzzBarrierDecryptGarbage(f *testing.F) {
 	f.Add([]byte{0x00})                     // 1 byte
 	f.Add(make([]byte, 8))                  // epoch only
 	f.Add(make([]byte, 9))                  // epoch + algID
-	f.Add(make([]byte, 21))                 // epoch + algID + nonce (partial)
-	f.Add(make([]byte, 37))                 // minimum valid header size
+	f.Add(make([]byte, 21))                 // epoch + algID + nonce, no tag
+	f.Add(make([]byte, 37))                 // minimum frame size
 	f.Add(make([]byte, 100))                // larger garbage
 	f.Add(bytes.Repeat([]byte{0xff}, 256))  // all-ones pattern
 	f.Add(bytes.Repeat([]byte{0x03}, 1024)) // algID=AES256GCM repeated
@@ -229,7 +229,8 @@ func FuzzBarrierDecryptWrongEpoch(f *testing.F) {
 		tampered[6] = 0
 		tampered[7] = 1
 
-		// Decrypt must fail because the AAD binds ciphertext to its epoch.
+		// Decrypt must fail because the header epoch selects
+		// epoch 1's DEK and is part of the AAD, and ct2 was sealed under neither.
 		_, err = barrier.Decrypt(nil, tampered)
 		if err == nil {
 			t.Fatal("Decrypt succeeded with tampered epoch header (cross-epoch splice)")
@@ -241,7 +242,7 @@ func FuzzBarrierDecryptWrongEpoch(f *testing.F) {
 }
 
 // FuzzBarrierEncryptVariableSizes fuzzes the barrier with plaintext of varying
-// lengths from 0 to fuzzMaxPlaintextSize. The fuzzer provides a seed byte to
+// lengths from 0 to 65535, the uint16 range. The fuzzer provides a seed byte to
 // fill the plaintext and a length. This exercises buffer management, nonce
 // generation, and AEAD seal/open across the full size range.
 func FuzzBarrierEncryptVariableSizes(f *testing.F) {
@@ -312,6 +313,62 @@ func FuzzBarrierEncryptVariableSizes(f *testing.F) {
 
 		if !bytes.Equal(plaintext, decrypted2) {
 			t.Fatalf("dst-buffered round-trip mismatch at size %d", plaintextLen)
+		}
+	})
+}
+
+// FuzzSealParameters reads an arbitrary record for a set of known epochs, as
+// SetSealedRootKey does. It is refused with one of the documented errors, or it
+// is stored back as it was read and every known epoch has the algorithms of the
+// last entry that starts at or below it.
+func FuzzSealParameters(f *testing.F) {
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{1, 2, 3}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"AES-128-GCM","kdf":"HKDF-SHA-256"},{"from":4,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{2, 5}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":9,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`), []byte{1}, byte(3))
+	f.Add([]byte(`{"epochs":[{"from":1,"aead":"aes-256-gcm","kdf":""}],"state_mac":{}}`), []byte{1}, byte(0))
+	f.Add([]byte(`{}`), []byte{1}, byte(3))
+	f.Add([]byte(`null`), []byte{}, byte(3))
+
+	f.Fuzz(func(t *testing.T, raw, epochs []byte, alg byte) {
+		sealed := &SealedRootKey{HKDFVersion: HKDFV3, Algorithm: SymmetricAlgorithm(alg)}
+		if err := json.Unmarshal(raw, &sealed.Parameters); err != nil {
+			return
+		}
+		for _, e := range epochs {
+			sealed.KnownEpochs = append(sealed.KnownEpochs, uint64(e))
+		}
+		before := cloneSealedRootKey(sealed)
+		a, err := recordedParameters(sealed)
+		if !reflect.DeepEqual(cloneSealedRootKey(sealed), before) {
+			t.Fatalf("the check changed the sealed root key to %+v, was %+v", sealed, before)
+		}
+		if err != nil {
+			if !errors.Is(err, ErrInvalidSealedParameters) && !errors.Is(err, ErrUnsupportedAlgorithm) && !errors.Is(err, ErrAlgorithmNotFIPSApproved) {
+				t.Fatalf("undocumented refusal: %v", err)
+			}
+			return
+		}
+		if !a.record().equal(sealed.Parameters) {
+			t.Fatalf("read %+v, would store %+v", sealed.Parameters, a.record())
+		}
+		purged := a.forEpochs(sealed.KnownEpochs[:1])
+		for i, epoch := range sealed.KnownEpochs {
+			var want EpochParameters
+			for _, e := range sealed.Parameters.Epochs {
+				if e.From <= epoch {
+					want = e
+				}
+			}
+			got, ok := a.at(epoch)
+			if !ok || got.EpochParameters != want || got.alg.String() != want.AEAD {
+				t.Fatalf("epoch %d has %+v, want %+v", epoch, got.EpochParameters, want)
+			}
+			if kept, ok := purged.at(epoch); i == 0 && (!ok || kept.EpochParameters != want) {
+				t.Fatalf("epoch %d has %+v after a purge, want %+v", epoch, kept.EpochParameters, want)
+			}
+		}
+		if _, err := sealedStateMAC(make([]byte, rootKeySize), 1, sealed); err != nil {
+			t.Fatalf("no state MAC for an accepted record: %v", err)
 		}
 	})
 }

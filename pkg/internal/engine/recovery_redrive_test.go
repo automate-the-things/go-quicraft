@@ -212,6 +212,11 @@ func TestRecoveryRedrive_PreRestorePanicTakesTheSamePath(t *testing.T) {
 	f := newRedriveFixtureWith(t, &gatedFailingLogDB{failures: 1 << 30, panics: true})
 	f.drive(t, 15*time.Second, f.node.IsFailed)
 	waitRecoveryIdle(t, f.node)
+	// A panicked recovery frees its slot before it fails the shard, and the
+	// failed state is set before the report, so neither wait above covers it.
+	waitFor(t, 5*time.Second, time.Millisecond, "the failed shard was never reported", func() bool {
+		return len(f.cb.getShardFailedCalls()) != 0
+	})
 
 	if got := f.db.attempts.Load(); got != maxRecoveryAttempts {
 		t.Fatalf("recovery attempts = %d, want exactly %d", got, maxRecoveryAttempts)
@@ -560,8 +565,9 @@ func TestRecoveryRedriveBackoff(t *testing.T) {
 	}
 }
 
-// waitRecoveryIdle waits until the node's snapshot slot is free, so a
-// recovery's settle (which reports before releasing the slot) has finished.
+// waitRecoveryIdle waits until the node's snapshot slot is free. A recovery
+// that returned reports a failed shard before it frees the slot; one that
+// panicked frees the slot first, so its report can still be due.
 func waitRecoveryIdle(t *testing.T, node *Node) {
 	t.Helper()
 	waitFor(t, 5*time.Second, time.Millisecond, "the recovery never released the snapshot slot", func() bool {

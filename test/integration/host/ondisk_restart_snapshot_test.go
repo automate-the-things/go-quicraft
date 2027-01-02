@@ -246,10 +246,13 @@ func (c *diskRestartCluster) propose(t *testing.T, n int) uint64 {
 	return last
 }
 
-// snapshotOn requests a snapshot on node idx and returns its index.
+// snapshotOn requests a snapshot on node idx and returns its index. It commits
+// no entry after a skipped save: these tests pin where the snapshot lies
+// relative to the last user entry, and a new one would move that. Automatic
+// snapshots are off here, so none can cover the entries first.
 func (c *diskRestartCluster) snapshotOn(t *testing.T, idx int) uint64 {
 	t.Helper()
-	return requestSnapshotIndex(t, c.hosts[idx], c.shardID)
+	return requestSnapshotIndex(t, c.hosts[idx], c.shardID, nil)
 }
 
 // restartAll stops every node cleanly, then reopens each host on its own

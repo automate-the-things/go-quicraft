@@ -302,7 +302,12 @@ write is acknowledged only after a quorum of voting members has fsynced it to
 the WAL. Every setting that acknowledges earlier is opt-in and named:
 `HostConfig.NoSyncWAL` (refused outside a `go test` binary),
 `HostConfig.NotifyCommit` (`CommittedC()` fires on local WAL persistence) and
-`writemode.WALDurable`. Tests in `pkg/config` and `pkg/writemode` fail if a
+`writemode.WALDurable`, and two store options: `WithMemoryLogDB()` (the
+Raft log is kept in memory only) and `WithLogDB(l)` (the store's own guarantee replaces the WAL's).
+Witnesses vote in the commit quorum but store no application commands, only
+the index and term of those entries (membership entries are stored whole), so
+with a witness in the shard a commit of an application write can rest on the
+leader's copy of the command alone. Tests in `pkg`, `pkg/config` and `pkg/writemode` fail if a
 default weakens durability or a new setting is left unclassified.
 [docs/durable-by-default/README.md](docs/durable-by-default/README.md) lists
 what each setting gives up.
@@ -310,24 +315,24 @@ what each setting gives up.
 ## Encryption at rest
 
 Pass `quicraft.WithBarrier(barrier)` to `NewHost` and the WAL and snapshots are
-encrypted with an AEAD: AES-256-GCM by default, or ChaCha20-Poly1305 on a
-CPU without hardware AES. `BarrierConfig.Algorithm` also takes AES-128-GCM,
-AES-192-GCM and XChaCha20-Poly1305; a `-tags fips` build compiles in only the
-AES-GCM family. The barrier holds a random
+encrypted with an AEAD: AES-256-GCM by default, on every machine.
+`BarrierConfig.Algorithm` also takes AES-128-GCM, AES-192-GCM,
+ChaCha20-Poly1305 and XChaCha20-Poly1305; a `-tags fips` build compiles in only
+the AES-GCM family. The barrier holds a random
 root key, derives a data key per epoch, and supports rotation and purging of
 old epochs. The root key is sealed by a `SealingStrategy`. This module ships
 the passphrase strategy (`seal.NewSoftwareStrategy`, Argon2id, or PBKDF2 under
 FIPS) and `StrategyNone`. Hardware and cloud KMS strategies plug into the same
 interface from outside this module.
 
-Two settings matter in every real deployment:
+One setting matters in every real deployment:
 
 - Set `BarrierConfig.StatePersister`. The barrier stores nothing itself.
   Without a persister it cannot rotate (`ErrNoStatePersister`), and after a
   restart it can decrypt but refuses to encrypt.
-- Pin `BarrierConfig.Algorithm` for any data that may move between machines.
-  The automatic choice depends on the local CPU, and the algorithm is part of
-  the key derivation.
+
+`BarrierConfig.Algorithm` can stay unset: existing data keeps the algorithm its
+sealed root key records, also on another machine.
 
 [docs/seal-barrier/user.md](docs/seal-barrier/user.md) has complete
 initialize, unseal, rotate and purge examples. FIPS 140-3 builds are covered in

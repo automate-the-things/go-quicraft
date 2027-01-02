@@ -69,9 +69,9 @@ func TestShutdownTracker_ShutdownAndWait_NoInFlight(t *testing.T) {
 	}
 }
 
-// TestShutdownTracker_ConcurrentTryAddDuringShutdown verifies that
-// concurrent TryAdd calls during shutdown are properly rejected without
-// any races. This exercises the core race condition that shutdownTracker
+// TestShutdownTracker_ConcurrentTryAddDuringShutdown verifies that with
+// TryAdd calls racing ShutdownAndWait, no operation is in flight once
+// ShutdownAndWait returns. This exercises the core race condition that shutdownTracker
 // is designed to prevent.
 func TestShutdownTracker_ConcurrentTryAddDuringShutdown(t *testing.T) {
 	for iter := 0; iter < 100; iter++ {

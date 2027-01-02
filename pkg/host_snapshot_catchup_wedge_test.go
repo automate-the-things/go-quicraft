@@ -108,8 +108,9 @@ func TestSnapshotCatchUp_LeavesNoHoleInTheEntryIndex(t *testing.T) {
 //
 // A replica whose log floor was never advanced past a snapshot it recorded holds
 // {1..k} U {N+1..M}. EntryRange reports ErrLogGapDetected and, without the
-// repair, StartShard fails forever — nothing compacts it and RequestCompaction cannot run on an unloaded
-// shard. Two ways in: the receive path before it advanced the floor, and a crash
+// repair, StartShard fails forever: a replica that does not start never
+// compacts on its own, and RequestCompaction on an unloaded shard only runs
+// segment GC. Two ways in: the receive path before it advanced the floor, and a crash
 // inside ImportSnapshot between recording the snapshot and advancing the floor,
 // a window that still exists by construction. A write-path fix alone cannot help
 // a replica that is already in this state, so recovery repairs it: the snapshot

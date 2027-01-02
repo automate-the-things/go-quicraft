@@ -31,6 +31,25 @@ Each node's leaf must:
 3. Not cover any other member's host. `StartShard` refuses to start when your
    leaf covers another member's host, and a peer whose leaf covers yours is
    refused at connection setup. Wildcard and shared certificates do not work.
+4. Not contradict itself about revocation. A certificate with the `noRevAvail`
+   extension must not also have the CA flag, a CRL distribution point, a
+   freshest-CRL extension or an OCSP location: RFC 9608 makes that certificate
+   invalid, and the other nodes refuse it. This holds without
+   `RevocationConfig` too, and for intermediate certificates.
+
+Earlier versions accepted a certificate that breaks rule 4. Look at each leaf and
+intermediate certificate before you upgrade:
+
+```sh
+openssl x509 -noout -text -in cert.pem
+```
+
+If the output has `X509v3 No Revocation Available` (an older OpenSSL prints
+`2.5.29.56`), it must not have `CA:TRUE`, `X509v3 CRL Distribution Points`,
+`X509v3 Freshest CRL`, or an `OCSP` entry under `Authority Information Access`.
+If it does, re-issue the certificate without one of the two, on the same key. Do
+that before the first node is upgraded, because an upgraded node refuses the old
+certificate.
 
 ```go
 cfg.TransportConfig.MTLSConfig = &config.MTLSConfig{
@@ -291,12 +310,21 @@ The contract is in the API guide: [Admission check](api.md#admission-check).
 
 ## Task: verify every peer with a hook
 
-**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
-has no `WithPeerVerifier`, so the code below does not compile against it.
+**Not in 1.0.0-rc.2.** Builds of `main` after it have these hooks; 1.0.0-rc.2
+has no `WithPeerVerifier` and no `WithPeerAuthenticator`, so the code below
+does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
-own PKI. Supply one hook when you build the host:
+own PKI. There are two kinds of hook, and a host takes one:
+
+- **`WithPeerVerifier`** when one message from each end is enough: a proof over
+  a value the transport hands you.
+- **`WithPeerAuthenticator`** when each end must first send a request that the
+  other answers, or when the hook derives its own values from the TLS session,
+  as the exported authenticators of RFC 9261 do.
+
+### With a `PeerVerifier`
 
 ```go
 host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
@@ -311,21 +339,49 @@ to the side that made it refuses the peer: its connection is closed and none
 of its Raft messages is processed. The API guide names the error and the
 reasons: [Peer verification](api.md#peer-verification).
 
-Things to plan for:
+### With a `PeerAuthenticator`
 
-- **Every member needs the hook, from the start.** A host with a hook and a
-  host without one refuse each other in both directions, so a running cluster
-  cannot be converted by rolling restart: while the restarted nodes run the
-  hook and the others do not, the two groups cannot reach each other, and a
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerAuthenticator(a))
+```
+
+`a` is a `quicraft.PeerAuthenticator`. On every connection each end calls
+`a.Begin` with its role and the TLS state of that connection, then uses what
+`Begin` returned: `Request` makes the request this end sends, `Authenticate`
+answers the peer's request, and `Verify` checks the peer's answer. A missing
+or refused answer refuses the peer in the same way as a missing or refused
+proof.
+
+The transport hands your bytes over and never reads them, so your hook must
+bind each authenticator to its connection. Make it cover the request it
+answers, an exporter value of the role that sends it, and the certificate that
+end presented; a request must carry a fresh random context and the role of its
+sender. Leave one out, and an authenticator from another connection, or your
+own one sent back to you, can pass.
+
+### What to plan for
+
+- **Every member runs the same version of the hook, from the start.** A host
+  with a hook and a host without one refuse each other in both directions, and
+  so do a host with a `PeerVerifier` and one with a `PeerAuthenticator`. A
+  running cluster therefore cannot be converted by rolling restart, neither to
+  a hook nor from one version to the other: while the restarted nodes run the
+  new hook and the others do not, the two groups cannot reach each other, and a
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
-- **Stay well inside the dial timeout.** The whole exchange shares one
-  5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
-  `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
-  another. A signer that takes more than about 2.5 seconds refuses every peer
-  (`PeerVerificationTimedOut`). A node that restarts makes one proof for each
-  peer in each direction at once, so measure the signer under that load.
+- **Stay well inside the dial timeout.** Each end has a 5-second timeout of its
+  own. The dialer's starts with the dial and covers everything: the handshake,
+  the dialer's `Prove`, the acceptor's `Verify`, the acceptor's `Prove` and the
+  dialer's `Verify`, one after another. The acceptor's starts when it accepts
+  the connection, after the handshake, and covers the same calls except the
+  dialer's `Verify`. A signer that takes more than about 2.5 seconds refuses
+  every peer (`PeerVerificationTimedOut`). With a `PeerAuthenticator` the
+  dialer's timeout covers both ends' `Begin`, `Request`, `Authenticate` and
+  `Verify`, over two round trips, and the acceptor's covers all of them except
+  the dialer's `Verify`. A node that restarts makes one proof, or one request and one
+  authenticator, for each peer in each direction at once, so measure your hook
+  under that load.
 - **Checked once per connection.** A proof is not checked again while the
   connection lives. To cut a peer off later and keep it a member, make the
   hook refuse its identity, then close its connections (next task). To cut
@@ -335,10 +391,14 @@ Things to plan for:
 - **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
   fires; each event carries a `*quicraft.PeerVerificationError` naming the
   peer, the direction, the reason and the hook's own error. The peer is told
-  only that it was refused.
+  only that it was refused. The dialer's `Verify` is the last call, after the
+  acceptor has accepted the dialer: when it refuses, the event fires on the
+  dialer only, and the acceptor sees the connection close.
 
-`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
-without a transport (`ErrPeerVerifierWithoutTransport`).
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`,
+`ErrNilPeerAuthenticator`), both hooks together (`ErrPeerHookConflict`) and a
+hook on a host without a transport (`ErrPeerVerifierWithoutTransport`,
+`ErrPeerAuthenticatorWithoutTransport`).
 
 ## Task: cut one member off
 
@@ -355,7 +415,8 @@ registered when the call looked for connections of its kind (dialed or accepted)
 is not closed, but its `Verify` starts after that look, which can be before the
 call returns, and sees the new answer. In `Verify`,
 `quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
-`Host.NodeIdentity()` reports. The call closes connections with that one
+`Host.NodeIdentity()` reports; a `PeerAuthenticator` reads the same leaf from
+`PeerConnection.TLS.VerifiedChains[0][0]`. The call closes connections with that one
 member only, in both directions, and only on the host it runs on; call it on
 every host to cut the member off from all of them. A string that is not an
 identity returns `ErrInvalidNodeIdentity`.
@@ -540,7 +601,10 @@ per node naming only that node's host.
 **Handshake failures between two nodes that both have valid certificates.** In
 order of likelihood: the SAN does not cover the address being dialed; the
 nodes were issued by different CAs and only one bundle was distributed; or one
-leaf covers the other node's host, which is refused deliberately.
+leaf covers the other node's host, which is refused deliberately. An error that
+names the `noRevAvail` extension means the peer's certificate contradicts itself
+about revocation; the other side of that connection sees only the TLS alert
+`bad certificate`. See the certificate rules under the first task.
 
 **Connections refused right after enabling revocation.** That is the
 fail-closed default. A CRL path that does not exist, or an OCSP responder that

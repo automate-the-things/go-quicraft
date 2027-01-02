@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"reflect"
+	"slices"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -133,7 +135,10 @@ func (c ContextBinding) Resolved() bool {
 // Unseal with the encryptor in hand, at which point the capability is known by
 // construction. Whether the barrier has REACHED that point is state, not
 // encryptor shape, and is decided by Barrier.ContextBinding.
-func contextBindingFor(enc SymmetricEncrypter, plaintext bool, rand io.Reader) ContextBinding {
+//
+// The caller must hold b.mu (write lock): a failed probe is logged through
+// recordLocked.
+func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) ContextBinding {
 	if enc == nil {
 		return ContextBindingBarrier
 	}
@@ -144,16 +149,157 @@ func contextBindingFor(enc SymmetricEncrypter, plaintext bool, rand io.Reader) C
 	if !ok {
 		return ContextBindingUnsupported
 	}
-	if err := verifyAADBinding(aadEnc, rand); err != nil {
-		slog.Error("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
-			"authenticate the AAD; treating it as incapable of positional binding",
-			"error", err,
-			"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
-				"RequireContextAAD will refuse this barrier",
-		)
+	if err := verifyAADBinding(aadEnc, b.randReader); err != nil {
+		b.recordValueLocked(slog.LevelError, loggedProbeError(err), func(log logFunc, logged any) {
+			log("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
+				"authenticate the AAD; treating it as incapable of positional binding",
+				"error", logged,
+				"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
+					"RequireContextAAD will refuse this barrier",
+			)
+		})
 		return ContextBindingUnsupported
 	}
 	return ContextBindingDelegated
+}
+
+// loggedProbeError returns what a log record holds for err, the result of
+// verifyAADBinding: err itself, or, when its cause has a logged form of its own
+// (slog.LogValuer), the same *AADBindingProbeError with the cause in a
+// loggedCause. It calls no method of the cause.
+func loggedProbeError(err error) error {
+	if e, ok := err.(*AADBindingProbeError); ok && e != nil {
+		if _, ok := e.Err.(slog.LogValuer); ok {
+			return &AADBindingProbeError{Stage: e.Stage, Err: &loggedCause{err: e.Err}}
+		}
+	}
+	return err
+}
+
+// loggedCause is a cause inside an error that a log record holds. slog resolves
+// the LogValue method of the outermost value only, so the text of a loggedCause
+// is that form of err, with the members of a group resolved too. It unwraps to
+// err, so errors.As finds err by its type.
+type loggedCause struct{ err error }
+
+// Error returns the logged form of the cause.
+func (e *loggedCause) Error() string {
+	return resolveMembers(slog.AnyValue(e.err)).String()
+}
+
+// maxLogValues is how many LogValue methods resolveMembers calls along one path
+// into a value, as many as slog calls for one value.
+const maxLogValues = 100
+
+// maxLogValuesAfterCut is how many LogValue methods resolveMembers calls in all
+// after the first member it did not resolve further. Without it a form whose
+// groups branch would have too many paths to follow each to its limit.
+const maxLogValuesAfterCut = 1000
+
+// unresolvedText stands for a member that resolveMembers does not resolve
+// further.
+const unresolvedText = "(logged form not resolved further)"
+
+// resolveMembers resolves v and, when that is a group, its members, as the
+// handlers of slog do. Groups may be nested to any depth. unresolvedText stands
+// in place of a member that leads back to a value or group it is part of, that
+// more than maxLogValues LogValue calls lead to, or that is left when
+// maxLogValuesAfterCut is used up. The group the cause returned stays as it is.
+func resolveMembers(v slog.Value) slog.Value {
+	r := memberResolver{path: make(map[any]struct{}), left: maxLogValuesAfterCut}
+	return r.resolve(v, 0)
+}
+
+// memberResolver is the state of one resolveMembers call.
+type memberResolver struct {
+	// path holds the identity of each value and group that is being resolved.
+	path map[any]struct{}
+	// cut is set once a member was not resolved further; left is how many
+	// LogValue calls may follow.
+	cut  bool
+	left int
+}
+
+// groupIdentity identifies a group by the array that holds its members. Two
+// groups of one array with the same length have the same members.
+type groupIdentity struct {
+	first *slog.Attr
+	size  int
+}
+
+// resolve is resolveMembers for a value that calls LogValue calls led to.
+func (r *memberResolver) resolve(v slog.Value, calls int) slog.Value {
+	var identity any
+	switch v.Kind() {
+	case slog.KindLogValuer:
+		identity = v.Any()
+	case slog.KindGroup:
+		group := v.Group()
+		if len(group) == 0 {
+			return v
+		}
+		identity = groupIdentity{first: &group[0], size: len(group)}
+	default:
+		return v
+	}
+
+	// Comparable looks at the value too: an interface inside it may hold one
+	// that cannot be compared. Such a value has the limit on calls only.
+	if reflect.ValueOf(identity).Comparable() {
+		if _, ok := r.path[identity]; ok {
+			return r.unresolved()
+		}
+		r.path[identity] = struct{}{}
+		defer delete(r.path, identity)
+	}
+
+	if v.Kind() == slog.KindLogValuer {
+		if calls == maxLogValues || r.cut && r.left == 0 {
+			return r.unresolved()
+		}
+		if r.cut {
+			r.left--
+		}
+		return r.resolve(callLogValue(v.LogValuer()), calls+1)
+	}
+	members := slices.Clone(v.Group())
+	for i := range members {
+		members[i].Value = r.resolve(members[i].Value, calls)
+	}
+	return slog.GroupValue(members...)
+}
+
+// unresolved returns what stands for a member that is not resolved further.
+func (r *memberResolver) unresolved() slog.Value {
+	r.cut = true
+	return slog.StringValue(unresolvedText)
+}
+
+// callLogValue calls the LogValue method of v once. A panic of the method gives
+// the error that slog makes of it.
+func callLogValue(v slog.LogValuer) slog.Value {
+	result := slog.AnyValue(singleLogValue{v}).Resolve()
+	if single, ok := result.Any().(singleResult); ok {
+		return single.value
+	}
+	return result
+}
+
+// singleLogValue is a slog.LogValuer that hides the result of another one in a
+// singleResult, so that slog does not resolve it further.
+type singleLogValue struct{ of slog.LogValuer }
+
+// LogValue returns the result of the other LogValue method in a singleResult.
+func (s singleLogValue) LogValue() slog.Value {
+	return slog.AnyValue(singleResult{s.of.LogValue()})
+}
+
+// singleResult holds the result of one LogValue call.
+type singleResult struct{ value slog.Value }
+
+// Unwrap returns the cause.
+func (e *loggedCause) Unwrap() error {
+	return e.err
 }
 
 // aadProbeSize is the byte length of the plaintext and of each AAD value used
@@ -304,16 +450,19 @@ func (b *Barrier) IsPlaintextMode() bool {
 // setup. It returns ErrContextAADUnsupported when the deployment demands
 // authenticated positional binding and the encryptor about to be installed
 // cannot provide it — including no-encryption mode, where the demand is
-// unsatisfiable by construction (see BarrierConfig.RequireContextAAD).
+// unsatisfiable by construction (see BarrierConfig.RequireContextAAD). The
+// caller must hold b.mu (write lock): a refusal is logged through recordLocked.
 func (b *Barrier) checkContextAADPolicy(binding ContextBinding) error {
 	if !b.config.RequireContextAAD || binding.Binds() {
 		return nil
 	}
-	slog.Error("quicraft/seal: barrier setup refused; RequireContextAAD is set but the barrier cannot authenticate caller context",
-		"binding", binding.String(),
-		"deployment_id", b.config.DeploymentID,
-		"remedy", "supply an encryptor implementing seal.AADSymmetricEncrypter, select a software sealing strategy, or clear RequireContextAAD",
-	)
+	b.recordLocked(func() {
+		slog.Error("quicraft/seal: barrier setup refused; RequireContextAAD is set but the barrier cannot authenticate caller context",
+			"binding", binding.String(),
+			"deployment_id", b.config.DeploymentID,
+			"remedy", "supply an encryptor implementing seal.AADSymmetricEncrypter, select a software sealing strategy, or clear RequireContextAAD",
+		)
+	})
 	return ErrContextAADUnsupported
 }
 

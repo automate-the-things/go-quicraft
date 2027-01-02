@@ -29,6 +29,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CI = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "ci.yml")
 AUTOMERGE = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "automerge.yml")
 failures = []
+# v1.95.0: the exact text before preflight's hosted runner.
+LIGHT = ("github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
+         "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+         "github.run_attempt == 1 && "
+         "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
+         "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
 QREF = "refs/heads/gh-readonly-queue/main/pr-{n}-{sha}"
 
 
@@ -121,8 +127,11 @@ def main():
     # withdrawn, so no form of it and no CI_PREFLIGHT_RUNS_ON read is left.
     # v1.89.1 (2026-12-26): so again in a merge_group run, after v1.89.0.
     ro = pre and re.findall(r"\n    runs-on: (.*)\n", pre.group(1))
-    check(ro == ["ubuntu-latest   # v1.76"],
-          f"M7 preflight runs on ubuntu-latest on every event, merge_group included: {ro}")
+    # v1.90.0: a light job's self-hosted
+    # unit comes first, under balanced with CI_LIGHT_RUNNER set; else hosted.
+    want = "${{ " + LIGHT + "'ubuntu-latest' }}   # v1.90.0: a light job"
+    check(ro == [want],
+          f"M7 preflight runs on ubuntu-latest on every event unless balanced and CI_LIGHT_RUNNER name a light unit: {ro}")
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     check("vars.CI_PREFLIGHT_RUNS_ON" not in code,
           "M8 CI_PREFLIGHT_RUNS_ON is read nowhere (CI_RUNNER_POOL stays in the selection step for the later jobs)")

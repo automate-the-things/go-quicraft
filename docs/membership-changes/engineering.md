@@ -327,8 +327,8 @@ replica restarted after its promotion committed, from a base that still lists it
 as an observer, folds the committed tail when its election timer fires and then
 campaigns as a voter. A replica seeded as a voter from the `StartShard` members
 map (see Convergent Apply below) is likewise brought back to observer by
-that fold before it can campaign, and every voter independently refuses to grant
-a vote to a candidate it lists as an observer.
+that fold before it can campaign. That is the only guard: a voter does not look
+at the candidate's role when it votes.
 
 **Demotion** (a voter listed as an observer) cannot be asked of a live voter
 (`validateAddNonVoting` refuses an existing member), but a snapshot, or a
@@ -351,9 +351,12 @@ replica, a pending config change in this replica's own log is asked, then
 `Config.MemberIdentities`. A sender none of the three names is refused
 (`unknown_member`). A joining replica therefore learns from
 `Config.MemberIdentities` who may send to it, and a member that recovers at a
-new address is accepted because its identity did not change. The `joining` flag exists for the two decisions an incomplete configuration
-cannot safely support (campaigning and the candidate test in
-`handleVoteRequest`), not to bypass authorization.
+new address is accepted because its identity did not change. The `joining` flag exists for the one decision an incomplete configuration
+cannot safely support, campaigning (`startElection` and `handleTimeoutNow`), not
+to bypass authorization. A joining replica still votes. The checks above decide
+whether a sender is the replica it names; `handleVoteRequest` decides the vote,
+by the same rule for every replica, and does not look the candidate up in the
+configuration.
 
 `removedIdentities` is what makes the deny-list answerable against the
 AUTHENTICATED peer identity rather than the claimed `msg.From`.

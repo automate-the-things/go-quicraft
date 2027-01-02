@@ -209,6 +209,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 // The test exercises:
 // - Automatic snapshots on every node
 // - Manual snapshot request after automatic snapshots
+// - Every entry and every marker on every node once that snapshot is complete
 // - LastApplied of at least the number of entries written on every node
 func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	cluster := newTestCluster(t, 3)
@@ -256,13 +257,33 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	// proves nothing, because the save runs asynchronously.
 	leaderIdx = cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	leaderHost := cluster.hosts[leaderIdx]
-	snapIndex := requestSnapshotIndex(t, leaderHost, shardID)
+	// proposeAndWait returns once any live replica has the entry. The host asked
+	// for the snapshot must have it, or its save has nothing new to cover.
+	waitForMarker := func(key string) {
+		waitForNodeData(t, trackers[leaderIdx], shardID, uint64(leaderIdx+1),
+			map[string]string{key: expected[key]}, defaultTimeout)
+	}
+	waitForMarker("snap-marker")
+	// An automatic snapshot saved late can cover snap-marker too, so every
+	// skipped save is followed by a new entry.
+	retryMarkers := 0
+	snapIndex := requestSnapshotIndex(t, leaderHost, shardID, func() {
+		retryMarkers++
+		key := fmt.Sprintf("snap-marker-%d", retryMarkers)
+		proposeAndWait(t, cluster, trackers, shardID, key, "ok")
+		expected[key] = "ok"
+		waitForMarker(key)
+	})
 	if snapIndex < uint64(totalEntries) {
 		t.Fatalf("explicit snapshot index = %d, want >= %d: the snapshot does not "+
 			"even cover the %d entries this test wrote", snapIndex, totalEntries, totalEntries)
 	}
 	assertSnapshotArtifact(t, cluster.nodeHostDirs[leaderIdx], snapIndex, defaultTimeout)
 	t.Logf("explicit snapshot on leader node[%d] completed at index %d", leaderIdx, snapIndex)
+
+	// The markers were written after the data check above: check every entry
+	// again, with all of them, on every live replica.
+	verifyAllData(t, cluster, trackers, shardID, expected)
 
 	// Verify LastApplied is reasonable on all nodes. After 200 user entries,
 	// LastApplied must be at least 200.
@@ -321,4 +342,41 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	}
 
 	t.Logf("snapshot verification complete: %d entries, snapshots triggered, all data consistent", totalEntries)
+}
+
+// TestHostAPI_ExplicitSnapshot_AdvancesAfterSkippedSave asks twice for a
+// snapshot with no entry in between. The second save has nothing new to cover
+// and is skipped, as it is when a late automatic snapshot already covers the
+// entry a test committed for its explicit one. requestSnapshotIndex must then
+// commit a new entry and complete at a higher index. One node and no automatic
+// snapshots: nothing else advances the applied index or the recorded snapshot.
+func TestHostAPI_ExplicitSnapshot_AdvancesAfterSkippedSave(t *testing.T) {
+	cluster := newTestCluster(t, 1)
+	t.Cleanup(func() { cluster.close() })
+
+	const shardID uint64 = 1
+
+	trackers := cluster.startShardWithConfig(shardID, func(shardID, replicaID uint64) config.Config {
+		return testShardConfigWithSnapshot(shardID, replicaID, config.SnapshotsDisabled, 10)
+	})
+	host := cluster.hosts[cluster.waitForClusterLeader(shardID, leaderElectionTimeout)]
+
+	commits := 0
+	commitEntry := func() {
+		commits++
+		proposeAndWait(t, cluster, trackers, shardID, fmt.Sprintf("snap-advance-%d", commits), "ok")
+	}
+
+	commitEntry()
+	first := requestSnapshotIndex(t, host, shardID, commitEntry)
+	before := commits
+	second := requestSnapshotIndex(t, host, shardID, commitEntry)
+	if commits == before {
+		t.Fatalf("second snapshot completed at index %d without a new entry: the save after the one at index %d was not skipped",
+			second, first)
+	}
+	if second <= first {
+		t.Fatalf("second snapshot index = %d, want > %d", second, first)
+	}
+	assertSnapshotArtifact(t, cluster.nodeHostDirs[0], second, defaultTimeout)
 }

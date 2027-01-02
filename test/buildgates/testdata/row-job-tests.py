@@ -29,6 +29,15 @@ whose base commit holds the rows and whose head commit adds one more:
   R15 (LOCAL) a pull request authored by dependabot[bot] on a non-row
       branch, no label: green.
   R16 (LOCAL) an author login that only resembles dependabot[bot]: red.
+  C1  v1.92.0: a fix/ branch changing only .github/ and test/ci/ paths: green.
+  C2  a fix/ branch changing a path outside ROW_CI_PATHS: red.
+  C3  a "ci:" title on another branch, test/buildgates/ only: green.
+  C4  the files API unreachable: a ::warning, and red.
+  C5  a rename from outside ROW_CI_PATHS into .github/: red.
+  C6  150 CI paths over two pages: green; an empty file list: red.
+  C7  a row/ branch is never read as CI-only: red without its row.
+  (C1 to C7 are R13 to R19 of the template, whose numbers R13 to R16 are
+  LOCAL cases here.)
   F1  git, run in the test repository, reads every gitFixtureSettings value
       of git_fixture_test.go (#1202): no background gc or maintenance.
 
@@ -75,9 +84,9 @@ def script(job):
 
 
 def shape(text, job):
-    # v1.67: and never on a held run.
-    check("if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}" in job,
-          "R0 the job runs on a ready pull request only, never on a held run")
+    # v1.67: and never on a held run. v1.92.0: nor on a docs-only pull request.
+    check("if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' && needs.preflight.outputs.docs_only != 'true' }}" in job,
+          "R0 the job runs on a ready pull request only, never on a held or docs-only run")
     check("fromJSON(needs.preflight.outputs.runner || '\"ubuntu-latest\"')" in job and "needs: [preflight]" in job,
           "R0 the job runs on CI Gate's selected runner (hosted for a fork's head)")
     check("ref: ${{ github.event.pull_request.base.sha }}" in job and "persist-credentials: false" in job,
@@ -85,6 +94,12 @@ def shape(text, job):
     check("ROW_EXEMPT_LABELS: 'ci main-fix std'" in job, "R0 the exempt labels are an env value")
     check("ROW_EXEMPT_AUTHORS: 'dependabot[bot]'" in job and "PR_AUTHOR: ${{ github.event.pull_request.user.login }}" in job,
           "R0 (LOCAL) the exempt authors are an env value, the author read from the event")
+    check("ROW_CI_BRANCHES: 'fix/ ci/'" in job and "ROW_CI_TITLE: 'ci:'" in job
+          and "ROW_CI_PATHS: '^\\.github/ ^test/ci/ ^test/buildgates/'" in job,
+          "R0 v1.92.0 the CI-only branches, title and paths are env values")
+    check("PR_TITLE: ${{ github.event.pull_request.title }}" in job
+          and "/pulls/${{ github.event.pull_request.number }}/files?per_page=100" in job,
+          "R0 v1.92.0 the title and the files URL come in through env")
     check(re.search(r"permissions:\n\s+contents: read\n\s+pull-requests: read\n", job) is not None,
           "R0 the job token is read-only")
     gate = text[text.find("\n  ci-gate:\n"):]
@@ -149,12 +164,14 @@ def repo(tmp):
     return r, base
 
 
-def run(body, cwd, head, base, labels="[]", url="", author=""):
+def run(body, cwd, head, base, labels="[]", url="", author="", title="", files=""):
     env = {**ENV, "HEAD_REF": head, "BASE_SHA": base, "EVENT_LABELS": labels,
-           "LABELS_URL": url, "PR_AUTHOR": author,
+           "LABELS_URL": url, "PR_AUTHOR": author, "PR_TITLE": title, "FILES_URL": files,
            "ROW_EXEMPT_LABELS": "ci main-fix std", "ROW_EXEMPT_BRANCHES": "merge-train/",
-           "ROW_EXEMPT_AUTHORS": "dependabot[bot]"}
-    if url:
+           "ROW_EXEMPT_AUTHORS": "dependabot[bot]",
+           "ROW_CI_BRANCHES": "fix/ ci/", "ROW_CI_TITLE": "ci:",
+           "ROW_CI_PATHS": "^\\.github/ ^test/ci/ ^test/buildgates/"}
+    if url or files:
         env["JOB_" + "TOKEN"] = "placeholder"  # a dummy: only a local test server answers
     r = subprocess.run(["python3", "-I", "-"], input=body, cwd=cwd, env=env,
                        capture_output=True, text=True, timeout=60)
@@ -173,6 +190,29 @@ class Labels(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+# v1.92.0: a local stand-in for the pulls files API. FILES[scenario] is the
+# whole list; the server pages it by 100 as the API does.
+FILES = {}
+
+
+class Files(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        m = re.match(r"/(\w+)/files\?per_page=100&page=(\d+)$", self.path)
+        if not m or m[1] not in FILES:
+            self.send_response(404)
+            self.end_headers()
+            return
+        page = int(m[2])
+        body = json.dumps(FILES[m[1]][(page - 1) * 100:page * 100]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -223,11 +263,11 @@ def main():
         check(rc == 1 and "::error::Row: no base commit" in out, f"R12 no base commit: red (rc {rc})")
         srv, url = live_labels(["bug"])
         try:
-            rc, out = run(body, r, "fix/lint", base, labels='["ci"]', url=url)
+            rc, out = run(body, r, "chore/lint", base, labels='["ci"]', url=url)
         finally:
             srv.shutdown()
             srv.server_close()
-        check(rc == 1 and "::warning::" not in out and "::error::Row: head branch 'fix/lint' is not row/<n>-*" in out,
+        check(rc == 1 and "::warning::" not in out and "::error::Row: head branch 'chore/lint' is not row/<n>-*" in out,
               f"R13 an exempt label removed since the event: red, the live labels replace the event's (rc {rc})")
         srv, url = live_labels([], status=500)
         try:
@@ -243,6 +283,43 @@ def main():
         rc, out = run(body, r, "dependabot/go_modules/x-1.2.3", base, author="dependabot")
         check(rc == 1 and "exempt author" not in out and "::error::Row: head branch" in out,
               f"R16 a look-alike author login: red (rc {rc})")
+        FILES.update({
+            "ci": [{"filename": ".github/workflows/testdata/runner-select-tests.py"},
+                   {"filename": "test/ci/workflows/testdata/x.py"}],
+            "code": [{"filename": ".github/workflows/ci.yml"}, {"filename": "pkg/store/store.go"}],
+            "gates": [{"filename": "test/buildgates/testdata/runner-select-tests.py"}],
+            "rename": [{"filename": ".github/moved.go", "previous_filename": "pkg/moved.go"}],
+            "many": [{"filename": f".github/workflows/testdata/f{i}.py"} for i in range(150)],
+            "empty": [],
+        })
+        srv = http.server.HTTPServer(("localhost", 0), Files)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        u = f"http://localhost:{srv.server_port}"
+        try:
+            rc, out = run(body, r, "fix/w1-wait-age", base, files=f"{u}/ci/files?per_page=100")
+            check(rc == 0 and "CI-only change (branch prefix 'fix/'): all 2 changed paths" in out,
+                  f"C1 fix/ branch, CI paths only: green (rc {rc})")
+            rc, out = run(body, r, "fix/w1-wait-age", base, files=f"{u}/code/files?per_page=100")
+            check(rc == 1 and "1 changed path(s) are outside ROW_CI_PATHS, first pkg/store/store.go" in out
+                  and "::error::Row: head branch 'fix/w1-wait-age'" in out,
+                  f"C2 fix/ branch with a code path: red (rc {rc})")
+            rc, out = run(body, r, "chore/gates", base, title="CI: W1 wait age", files=f"{u}/gates/files?per_page=100")
+            check(rc == 0 and "title prefix 'ci:'" in out, f"C3 ci: title, build gates only: green (rc {rc})")
+            rc, out = run(body, r, "fix/w1-wait-age", base, files="http://localhost:9/x/files?per_page=100")
+            check(rc == 1 and "::warning::Row: branch prefix 'fix/', but the changed files could not be read" in out,
+                  f"C4 files API unreachable: warning, red (rc {rc})")
+            rc, out = run(body, r, "ci/move", base, files=f"{u}/rename/files?per_page=100")
+            check(rc == 1 and "first pkg/moved.go" in out, f"C5 a rename from outside ROW_CI_PATHS: red (rc {rc})")
+            rc, out = run(body, r, "ci/many", base, files=f"{u}/many/files?per_page=100")
+            check(rc == 0 and "all 150 changed paths" in out, f"C6 150 CI paths over two pages: green (rc {rc})")
+            rc, out = run(body, r, "ci/empty", base, files=f"{u}/empty/files?per_page=100")
+            check(rc == 1 and "(no changed files)" in out, f"C6 an empty file list: red (rc {rc})")
+            rc, out = run(body, r, "row/5-missing", base, title="ci: x", files=f"{u}/ci/files?per_page=100")
+            check(rc == 1 and "::error::Row: issue #5" in out and "CI-only" not in out,
+                  f"C7 a row/ branch is never read as CI-only (rc {rc})")
+        finally:
+            srv.shutdown()
+            srv.server_close()
     print(f"{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILED'}")
     sys.exit(1 if FAILS else 0)
 

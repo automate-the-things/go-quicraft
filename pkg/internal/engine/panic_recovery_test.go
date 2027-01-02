@@ -97,9 +97,9 @@ func (c *logCapture) Await(want string) string {
 // ---------------------------------------------------------------------------
 
 // TestApplyWorkerDispatcherPanicRecovery_RestartsAndLogs verifies that when
-// the apply worker dispatcher goroutine panics, the panic is recovered, the
-// error is logged with the correct worker type and panic value, and the
-// worker restarts automatically via runApplyWorkerLoop.
+// the apply worker dispatcher panics, runApplyWorkerOnce recovers the panic,
+// logs it as an apply worker panic, and returns true, which is what makes
+// runApplyWorkerLoop restart the worker.
 func TestApplyWorkerDispatcherPanicRecovery_RestartsAndLogs(t *testing.T) {
 	logBuf, restore := captureLogOutput(t)
 	defer restore()
@@ -112,8 +112,8 @@ func TestApplyWorkerDispatcherPanicRecovery_RestartsAndLogs(t *testing.T) {
 	e := NewEngine(cfg, ldb, sender, nil, nil, nil)
 
 	// Create an apply worker with a nil shardChans map. When dispatch()
-	// attempts to read from the nil map, it triggers a nil map panic in
-	// the dispatcher goroutine (assignment to entry in nil map).
+	// attempts to write to the nil map, it triggers a nil map panic in
+	// the dispatcher (assignment to entry in nil map).
 	stopC := make(chan struct{})
 	var wg sync.WaitGroup
 	applyC := make(chan *applyItem, 1)
@@ -132,7 +132,7 @@ func TestApplyWorkerDispatcherPanicRecovery_RestartsAndLogs(t *testing.T) {
 		t.Fatal("expected runApplyWorkerOnce to report panic from nil map write")
 	}
 
-	// Verify the panic was logged with the correct worker type and ID.
+	// Verify the panic was logged with the correct worker type.
 	logOutput := logBuf.Await("apply worker panic recovered")
 	if !strings.Contains(logOutput, "apply worker panic recovered") {
 		t.Fatalf("expected 'apply worker panic recovered' in log, got: %s", logOutput)
