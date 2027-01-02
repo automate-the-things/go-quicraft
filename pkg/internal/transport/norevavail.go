@@ -182,20 +182,35 @@ func isX400Address(name cryptobyte.String) bool {
 
 // isDirectoryName reports whether name is the content of a directoryName: one
 // Name, a sequence of sets of attributes. A set has at least one attribute, and
-// an attribute is an object identifier and one value of any type.
+// an attribute is an object identifier and one value of any type. The contents
+// of a value that is a string are not checked.
+//
+// DER puts the members of a set in ascending order of their encodings (X.690
+// Section 11.6), and a set in another order is refused. Two equal members are
+// accepted: that section orders the members and does not forbid equal ones.
 func isDirectoryName(name cryptobyte.String) bool {
 	var rdns cryptobyte.String
 	if !name.ReadASN1(&rdns, cryptobyte_asn1.SEQUENCE) || !name.Empty() {
 		return false
 	}
 	for !rdns.Empty() {
-		var rdn cryptobyte.String
+		var rdn, previous cryptobyte.String
 		if !rdns.ReadASN1(&rdn, cryptobyte_asn1.SET) || rdn.Empty() {
 			return false
 		}
 		for !rdn.Empty() {
-			var attribute cryptobyte.String
-			if !rdn.ReadASN1(&attribute, cryptobyte_asn1.SEQUENCE) || !readOID(&attribute) || !isOneElement(attribute) {
+			var member, attribute cryptobyte.String
+			if !rdn.ReadASN1Element(&member, cryptobyte_asn1.SEQUENCE) {
+				return false
+			}
+			// The section pads the shorter encoding with zero octets. That
+			// never decides: two encodings of different lengths already
+			// differ in their length octets.
+			if bytes.Compare(previous, member) > 0 {
+				return false
+			}
+			previous = member
+			if !member.ReadASN1(&attribute, cryptobyte_asn1.SEQUENCE) || !readOID(&attribute) || !isOneElement(attribute) {
 				return false
 			}
 		}
