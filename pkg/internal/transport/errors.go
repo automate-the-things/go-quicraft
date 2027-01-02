@@ -118,6 +118,10 @@ var (
 	// NodeIdentityChangedError, for errors.Is() matching.
 	ErrNodeIdentityChanged = errors.New("transport: reloaded certificate changes the node identity")
 
+	// ErrNoRevAvailContradiction is the sentinel form of
+	// NoRevAvailContradictionError, for errors.Is() matching.
+	ErrNoRevAvailContradiction = errors.New("transport: peer certificate contradicts its noRevAvail extension")
+
 	// ErrInvalidMaxStreamsPerConnection is returned when MaxStreamsPerConnection < 1.
 	ErrInvalidMaxStreamsPerConnection = errors.New("transport: max streams per connection must be >= 1")
 
@@ -1012,6 +1016,31 @@ func (e *NodeIdentityChangedError) Error() string {
 // Is reports whether target matches the sentinel ErrNodeIdentityChanged.
 func (e *NodeIdentityChangedError) Is(target error) bool {
 	return target == ErrNodeIdentityChanged
+}
+
+// NoRevAvailContradictionError reports a certificate in a peer's verified chain
+// that says it has no revocation information (noRevAvail, RFC 9608) and is also
+// a CA certificate or names a place to get that information. RFC 9608 Section 3
+// makes such a certificate invalid, so the handshake is refused. The remedy is
+// to re-issue the certificate without one of the two.
+type NoRevAvailContradictionError struct {
+	// Serial is the serial number of the certificate in hexadecimal. It can
+	// be that of an intermediate certificate.
+	Serial string
+	// Conflict names what contradicts noRevAvail, for example "CA flag" or
+	// "OCSP location".
+	Conflict string
+}
+
+// Error returns a human-readable description of the contradiction.
+func (e *NoRevAvailContradictionError) Error() string {
+	return fmt.Sprintf("transport: peer certificate with serial %s is invalid: "+
+		"it has the noRevAvail extension and also: %s (RFC 9608 Section 3)", e.Serial, e.Conflict)
+}
+
+// Is reports whether target matches the sentinel ErrNoRevAvailContradiction.
+func (e *NoRevAvailContradictionError) Is(target error) bool {
+	return target == ErrNoRevAvailContradiction
 }
 
 // PromiscuousPeerCertificateError reports that an inbound peer's verified leaf
