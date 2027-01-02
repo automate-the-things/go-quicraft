@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -855,6 +856,44 @@ func TestProbeRecordMakesTheTextOnce(t *testing.T) {
 				t.Errorf("LogValue ran %d times, want once", cause.calls)
 			}
 		})
+	}
+}
+
+// changingError is an error without a logged form whose text is another one at
+// each call.
+type changingError struct{ calls int }
+
+func (e *changingError) Error() string {
+	e.calls++
+	return "text " + strconv.Itoa(e.calls)
+}
+
+// TestProbeRecordMakesThePlainTextOnce pins that the text of a cause without a
+// logged form is made once for a probe record that goes to two outputs, that the
+// error of the record still leads to the cause, and that no text is made for a
+// handler that discards the record.
+func TestProbeRecordMakesThePlainTextOnce(t *testing.T) {
+	cause := &changingError{}
+	lines := probeLines(t, cause)
+	for i, line := range lines {
+		if !strings.Contains(line, `failed at encrypt: text 1"`) {
+			t.Errorf("output %d does not hold the first text:\n%s", i, line)
+		}
+	}
+	if cause.calls != 1 {
+		t.Errorf("Error ran %d times for two outputs, want once", cause.calls)
+	}
+
+	err := loggedProbeError(&AADBindingProbeError{Stage: "encrypt", Err: cause})
+	var found *changingError
+	if !errors.Is(err, cause) || !errors.As(err, &found) || found != cause {
+		t.Errorf("the logged error does not lead to its cause: %#v", err)
+	}
+
+	discarded := &changingError{}
+	initializeWithCause(t, MustNewBarrier(DefaultBarrierConfig(1)), discarded, slog.DiscardHandler)
+	if discarded.calls != 0 {
+		t.Errorf("Error ran %d times for a discarded record, want none", discarded.calls)
 	}
 }
 
