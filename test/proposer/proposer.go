@@ -55,7 +55,20 @@
 // TryRead and ReadIndex / TryReadIndex
 // re-resolve before every attempt.
 //
-// What they retry differs from a proposal in exactly one error. A read has a
+// # A leadership transfer is a refusal too
+//
+// A leader refuses proposals and its own reads with ErrTransferInProgress while
+// it hands the shard to another replica, and for a few milliseconds after the
+// transfer is complete on the new leader the old one still reports itself as
+// leader. A resolver can name it in that window. Nothing was submitted, and both
+// things the loop does between attempts clear the refusal: the re-resolve finds
+// the new leader, and if the transfer fails instead, the old leader accepts
+// requests again after an election timeout. So the re-resolving loops of reads
+// and proposals retry it, within the budget of the caller.
+//
+// # What a read retries and a proposal does not
+//
+// What reads retry differs from a proposal in exactly one error. A read has a
 // refusal a proposal never sees: a leader elected a moment ago refuses ReadIndex
 // with ErrReadIndexNotReady until it has committed an entry of its own term
 // (Raft PhD 6.4), as a follower does a read submitted on it until it has seen
@@ -63,10 +76,10 @@
 // that commit. Between attempts the loop waits and re-resolves, and both clear this
 // refusal: the wait lets the new leader commit its no-op within a heartbeat,
 // and if it is superseded instead, the re-resolve finds its successor. So the
-// read loops retry the not-leader rejection AND ErrReadIndexNotReady — the set
-// readRefusal names — and nothing else. A read loop that stopped at the first
-// such refusal reported an ordinary election as a failed read
-// (go-quicraft#275).
+// read loops retry the not-leader rejection, ErrTransferInProgress AND
+// ErrReadIndexNotReady — the set readRefusal names — and nothing else. A read
+// loop that stopped at the first such refusal reported an ordinary election as a
+// failed read (go-quicraft#275).
 //
 // Re-issuing a refused read is safe unconditionally — a read that was refused
 // was never answered, so there is no "applied twice" to reason about — but the
@@ -135,6 +148,15 @@ const retryInterval = 20 * time.Millisecond
 // ErrTimeout, reporting leadership churn as a slow shard.
 const minAttempt = 200 * time.Millisecond
 
+// now is the clock drive measures the budget of each attempt with. It is a
+// variable so that the unit tests can set the time; nothing else assigns it.
+var now = time.Now
+
+// proposeOnce is the single attempt of Try and TryWith. It is a variable so that
+// the unit tests can refuse an attempt of the exported functions without a
+// cluster; nothing else assigns it.
+var proposeOnce = Once
+
 // ToLeader proposes cmd to whichever replica leads shardID at the moment of the
 // call, waits for the entry to commit, and fails the test on any error.
 //
@@ -163,8 +185,9 @@ func ToLeader(
 // Try is ToLeader's error-returning form, for callers that layer their own
 // retry on top and for goroutines, which must not touch a *testing.T.
 //
-// ONLY the not-leader rejection is retried, and it is retried by RE-RESOLVING
-// the leader rather than by re-sending to the same replica. Every other error —
+// ONLY the not-leader rejection and ErrTransferInProgress are retried (see
+// proposalRefusal), and they are retried by RE-RESOLVING the leader rather than
+// by re-sending to the same replica. Every other error —
 // a timeout, a busy pipeline, a rejected entry, a state machine failure — is
 // returned unchanged on its first occurrence. A blanket retry-on-any-error
 // would mask exactly the defects these suites exist to catch.
@@ -183,7 +206,10 @@ func Try(
 	cmd []byte,
 	timeout time.Duration,
 ) (quicraft.RequestResult, error) {
-	return TryWith(resolve, shardID, cmd, timeout, IsNotLeaderRejection)
+	return driveProposal(resolve, shardID, timeout,
+		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
+			return proposeOnce(h, shardID, cmd, budget)
+		})
 }
 
 // TryWith is Try's general form: it re-resolves the target before every
@@ -197,7 +223,8 @@ func Try(
 // loops do different things between attempts, so they retry different sets:
 //
 //   - Try re-resolves the leader. Its remedy is "ask a DIFFERENT replica", and
-//     the only error that remedy fixes is the not-leader rejection. A timeout,
+//     the only errors that remedy fixes are the not-leader rejection and the
+//     refusal of an old leader during a leadership transfer. A timeout,
 //     a busy pipeline or a rejected entry came from the replica that genuinely
 //     leads the shard; asking it again through a fresh resolve changes nothing,
 //     so those are real results and must reach the test.
@@ -208,8 +235,8 @@ func Try(
 //     coming up, a momentarily full pipeline, an election in flight. That is
 //     exactly the set quicraft.Temporary names, and a pinned caller passes it.
 //
-// ErrNotLeader is in quicraft.Temporary, so the pinned set contains the
-// re-resolving one. That is not an inconsistency, it is the reason a pinned
+// ErrNotLeader and ErrTransferInProgress are in quicraft.Temporary, so the
+// pinned set contains the re-resolving one. That is not an inconsistency, it is the reason a pinned
 // caller keeps working: Host.Propose FORWARDS to the leader whenever the local
 // replica knows who that is, and ErrNotLeader is only the window before it
 // learns — a window that closes without any help from the caller.
@@ -229,7 +256,7 @@ func TryWith(
 ) (quicraft.RequestResult, error) {
 	return drive(resolve, shardID, timeout, retryable,
 		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
-			return Once(h, shardID, cmd, budget)
+			return proposeOnce(h, shardID, cmd, budget)
 		})
 }
 
@@ -250,7 +277,7 @@ func drive[T any](
 	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
 ) (T, error) {
 	var zero T
-	deadline := time.Now().Add(timeout)
+	deadline := now().Add(timeout)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	expiry := time.NewTimer(timeout)
@@ -264,7 +291,7 @@ func drive[T any](
 
 	for {
 		if h := resolve(shardID); h != nil {
-			remaining := time.Until(deadline)
+			remaining := deadline.Sub(now())
 			if remaining < minAttempt {
 				return zero, lastErr
 			}
@@ -295,6 +322,17 @@ func driveRead[T any](
 	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
 ) (T, error) {
 	return drive(resolve, shardID, timeout, readRefusal, attempt)
+}
+
+// driveProposal is drive with the retry set of Try, proposalRefusal. It is
+// apart from Try so that the unit tests can script the attempt.
+func driveProposal[T any](
+	resolve Resolver,
+	shardID uint64,
+	timeout time.Duration,
+	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
+) (T, error) {
+	return drive(resolve, shardID, timeout, proposalRefusal, attempt)
 }
 
 // Once submits cmd to h and waits for the entry to commit, returning the first
@@ -349,8 +387,9 @@ func Read(
 // TryRead is Read's error-returning form, for callers that layer their own
 // retry on top and for goroutines, which must not touch a *testing.T.
 //
-// It retries the not-leader rejection and a new leader's ErrReadIndexNotReady,
-// re-resolving the leader before each attempt; see readRefusal. A read that was
+// It retries the not-leader rejection, an old leader's ErrTransferInProgress and
+// a new leader's ErrReadIndexNotReady, re-resolving the leader before each
+// attempt; see readRefusal. A read that was
 // refused was never answered, so re-issuing it cannot violate
 // linearizability; a read that was answered returns on the spot and is never
 // re-issued.
@@ -466,8 +505,8 @@ func readIndexOnce(
 }
 
 // IsNotLeaderRejection reports whether err is the not-leader rejection and
-// nothing else. It is the ONLY error Try retries, and one of the two TryRead
-// and TryReadIndex retry (see readRefusal).
+// nothing else. Try retries it and one error more (see proposalRefusal), TryRead
+// and TryReadIndex two more (see readRefusal).
 //
 // quicraft.NotLeader matches both the bare ErrNotLeader sentinel and a
 // *quicraft.NotLeaderError, wrapped or not — including one wrapped in
@@ -481,15 +520,37 @@ func IsNotLeaderRejection(err error) bool {
 	return ok
 }
 
+// proposalRefusal is the Retryable of Try and ToLeader: the not-leader
+// rejection, or the ErrTransferInProgress of a leader that refused the command.
+// The package doc says why a leadership transfer is a reason to ask again.
+//
+// The two differ when the command may already be applied
+// (quicraft.MaybeApplied). A leader refuses with ErrTransferInProgress before
+// the entry enters its log, so an ErrTransferInProgress in that form is no
+// refusal: it comes from somewhere else, such as the state machine that ran the
+// command, and it reaches the caller. A not-leader rejection in that form is
+// retried on purpose, so that retry can apply the command twice; Try says why
+// the suites accept it.
+//
+// Deliberately NARROW: every other error is a real result and must reach the
+// test.
+func proposalRefusal(err error) bool {
+	return IsNotLeaderRejection(err) ||
+		(errors.Is(err, quicraft.ErrTransferInProgress) && !quicraft.MaybeApplied(err))
+}
+
 // readRefusal is the Retryable of the re-resolving read loops, TryRead and
-// TryReadIndex: the not-leader rejection, or ErrReadIndexNotReady, which a
-// caller gets from a replica that has not yet seen an entry of the current term
-// commit and for a forwarded read the leader refused for any reason, such as a
-// leadership transfer. The package doc says why a read retries the second and a
-// proposal has no use for it.
+// TryReadIndex: the not-leader rejection; ErrTransferInProgress, with which a
+// leader refuses its own reads during a leadership transfer; or
+// ErrReadIndexNotReady, which a caller gets from a replica that has not yet seen
+// an entry of the current term commit and for a forwarded read the leader
+// refused for any reason, a transfer included. The package doc says why a read
+// retries the last one and a proposal has no use for it.
 //
 // Still NARROW, and narrower than quicraft.Temporary: a timeout or a busy
 // pipeline from the leader is a real result here and must fail the test.
 func readRefusal(err error) bool {
-	return IsNotLeaderRejection(err) || errors.Is(err, quicraft.ErrReadIndexNotReady)
+	return IsNotLeaderRejection(err) ||
+		errors.Is(err, quicraft.ErrReadIndexNotReady) ||
+		errors.Is(err, quicraft.ErrTransferInProgress)
 }

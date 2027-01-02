@@ -65,7 +65,8 @@ Source files:
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
 | `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader, the steps both versions share, the exchange of the first version |
 | `peerauth.go`         | Peer verification, second version: the `PeerAuthenticator` hook and its exchange |
-| `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
+| `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, the `VerifyConnection` callback |
+| `norevavail.go`       | Refuses a certificate that contradicts its `noRevAvail` extension (RFC 9608 §3) |
 | `tls_reload.go`       | In-place swap of the certificate, key and CA pool            |
 | `tls_curves_fips.go` / `tls_curves_nofips.go` | The key-exchange groups of a `-tags fips` build and of a standard build |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
@@ -355,12 +356,17 @@ carries the messages and never reads them:
   that one connection, whose methods are called one after another.
 - **The order.** Four frames cross on the connection's first stream. The dialer
   calls `Begin` and `Request` and sends its request. The acceptor waits for the
-  completed handshake, reads that request, and only then calls `Begin` and
-  `Request` and sends its own, so a peer that sends something else costs it no
-  hook call. The dialer calls `Authenticate` with the acceptor's request and
-  sends its authenticator. The acceptor calls `Verify`, and only when that
-  returned nil gives the dialer's request to `Authenticate` and sends the
-  result, so a refused dialer gets no authenticator. The dialer calls `Verify`.
+  completed handshake, reads that frame, and only then calls `Begin` and
+  `Request` and sends its own. Before those calls it checks only the framing of
+  the first frame: the header, the length, the version byte and that a request
+  is there. A peer whose first frame fails that check costs it no hook call; a
+  well-framed request of any content costs it `Begin` and, only when `Begin`
+  returned without an error and the exchange has time left, `Request`. The
+  dialer calls `Authenticate` with the acceptor's request and sends its
+  authenticator.
+  The acceptor calls `Verify`. Its hook gets the dialer's request only after
+  that call returned nil, as the argument of `Authenticate`, and the result is
+  sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.
 - **Limits.** A request is 1 to `MaxPeerRequestSize` (65,535) bytes and an
   authenticator 1 to `MaxPeerAuthenticatorSize` (262,144). A hook that returns
   an empty or longer message refuses the peer (`PeerVerificationProveFailed`),
@@ -368,6 +374,19 @@ carries the messages and never reads them:
 
 Both versions:
 
+- **The end of the stream.** Each end closes its side of the stream right after
+  its last frame and, before the exchange passes, reads the other side to its
+  end (`finish`). The dialer's last frame comes before its last `Verify`, so it
+  closes before that call and reads the end after it; the acceptor closes after
+  all its hook calls. So neither end waits for a hook of the other once it has
+  the other's last frame, and the acceptor's time limit does not cover the
+  dialer's last `Verify`. A byte after the last frame is refused, and so is a
+  frame its sender ended the stream inside (`PeerVerificationNoProof`).
+- **A refusal by the dialer comes last.** The acceptor has accepted the dialer
+  by the time the dialer calls its last `Verify`. When that call refuses, the
+  dialer reports the refusal and closes the connection with `QUICErrPeerProof`.
+  The acceptor reports no refusal: its exchange has passed, or passes when the
+  close reaches it while it still waits for the end of the stream.
 - **Dial side.** `dialAndPool` runs it after the identity check and before the
   connection enters the pool or the heartbeat stream is opened, under the
   dial's own `DialTimeout` context. A refusal returns a `DialError` wrapping the
@@ -408,7 +427,11 @@ Both versions:
   `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
   `conn.Context()`, never by an error's text, and only for a step that was
   waiting for the peer's message or ran out of time; a message that arrived and
-  failed, a malformed frame and this side's own hook failing stay refusals.
+  failed, a malformed frame, a frame cut short by the end of the stream rather
+  than of the connection, and this side's own hook failing stay refusals. A
+  stream that ended before the first byte of a frame is a lost connection when
+  the connection has ended too, and a refusal while it is open: a host without a
+  hook that is stopping ends the stream so.
   A close by the peer with `QUICErrPeerProof` is the peer refusing this host
   and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
   kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
@@ -1538,8 +1561,8 @@ at-rest side.
   handshake, before and after `ReloadMTLS`, has tickets disabled
   (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
   chain the current pool did not verify: every handshake verifies the chain
-  against the current pool. When `RevocationConfig` is set, every handshake also
-  runs `VerifyConnection`, which refuses a leaf that the checker's current
+  against the current pool and runs `VerifyConnection`. When `RevocationConfig`
+  is set, that callback refuses a leaf that the checker's current
   verdict calls revoked. That verdict can lag the CA: a cached OCSP `good` is
   used for up to `OCSPCacheSeconds` (five minutes by default), less if the
   response's `NextUpdate` comes first, and a new CRL file counts from the next
@@ -1595,8 +1618,45 @@ holds a parsable certificate. The error is fatal because OCSP requests would
 otherwise name the wrong CA, which is a permanent silent no-op under soft-fail
 and a total handshake outage when revocation is enforced.
 
-**Certificate revocation.** When `RevocationConfig` is set, a `VerifyConnection`
-callback is installed on both the server and client `tls.Config`.
+**Certificates that contradict `noRevAvail`.** A certificate with the
+`noRevAvail` extension says that no revocation information exists for it. RFC
+9608 §3 makes it invalid when it also has the CA flag, a CRL distribution point,
+a freshest-CRL extension or an OCSP location. crypto/x509 does not check that, so
+`VerifyConnection` does, on the server and the client `tls.Config`, with and
+without `RevocationConfig`. The refusal is a `NoRevAvailContradictionError`; the
+peer sees the TLS alert `bad_certificate`.
+
+- **What is judged:** every certificate of every verified chain except the trust
+  anchor, which is the last one of a chain. Path validation does not judge an
+  anchor (RFC 5280 §6.1): the operator put it in `CACert` and vouches for it. The
+  peer's own certificate is judged always, also when it is itself in `CACert`. An
+  intermediate with `noRevAvail` is refused for its CA flag.
+- **One bad chain is enough.** When a peer has several verified chains, a single
+  one with such a certificate refuses it. The `PeerVerifier` hooks get the first
+  chain, and must not get one with an invalid certificate. So a CA certificate
+  with `noRevAvail` passes as an anchor, but not when the peer also presents it
+  as an intermediate under another anchor.
+- **Presence counts.** The rule looks for the extension or the OCSP access
+  method, not for a usable location, and it does not use the `x509.Certificate`
+  fields that list only URIs. An authority information access extension that
+  does not have the form of RFC 5280 §4.2.2.1 is refused too, because it can hide
+  an OCSP location. It must list at least one entry, and each entry must be one
+  object identifier and one `GeneralName`, with nothing after them. crypto/x509
+  accepts some certificates that break this rule.
+- **It comes before the revocation check.** A certificate it refuses is not
+  looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes
+  nothing: the configured revocation check runs as for any other leaf.
+- A node does not judge its own certificate at start or in `ReloadMTLS`. Its
+  peers refuse it.
+
+Tests: `TestNoRevAvailContradiction_RefusedInHandshake`,
+`TestNoRevAvailContradiction_AccessInformationEntries`,
+`TestNoRevAvailContradiction_ProductionListener`,
+`TestNoRevAvailContradiction_ProductionDial`.
+
+**Certificate revocation.** When `RevocationConfig` is set, the
+`VerifyConnection` callback of both the server and client `tls.Config` also
+checks the leaf for revocation.
 `VerifyConnection` runs on every handshake, and every handshake is a full one
 (no session is resumed between members), so every connection, a reconnect
 included, is revocation-checked.

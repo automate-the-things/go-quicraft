@@ -406,17 +406,24 @@ func killRestartShardConfig(walSync bool, replicaID uint64, ids map[uint64]strin
 
 // TestKillRestart_ElectionTimeoutFitsBothModes pins the cluster case's election
 // timeout to a duration: in either harness mode it outlasts an fdatasync stall
-// and leaves room for several elections in one killChildWait.
+// and leaves room for several elections in one killChildWait. It also pins the
+// heartbeat interval that killRestartTicks derives from each mode's tick.
 func TestKillRestart_ElectionTimeoutFitsBothModes(t *testing.T) {
 	const (
 		wantShortest = 6 * time.Second
 		minElections = 5
 	)
-	for _, walSync := range []bool{false, true} {
-		t.Run(fmt.Sprintf("walSync=%v", walSync), func(t *testing.T) {
-			rtt := harnessRTTMillisecond(walSync)
+	for _, tc := range []struct {
+		walSync       bool
+		wantHeartbeat uint64 // in ticks: 50ms without fsync, 500ms with it
+	}{
+		{walSync: false, wantHeartbeat: 6},
+		{walSync: true, wantHeartbeat: 1},
+	} {
+		t.Run(fmt.Sprintf("walSync=%v", tc.walSync), func(t *testing.T) {
+			rtt := harnessRTTMillisecond(tc.walSync)
 			ids := map[uint64]string{1: "replica-1", 2: "replica-2", 3: "replica-3"}
-			cfg := killRestartShardConfig(walSync, 1, ids)
+			cfg := killRestartShardConfig(tc.walSync, 1, ids)
 			if err := cfg.Validate(); err != nil {
 				t.Fatalf("shard config does not validate: %v", err)
 			}
@@ -431,6 +438,16 @@ func TestKillRestart_ElectionTimeoutFitsBothModes(t *testing.T) {
 			if longest := electionbudget.Round(cfg.ElectionRTT, rtt); minElections*longest > killChildWait {
 				t.Errorf("%d election timeouts of up to %v do not fit into the %v wait",
 					minElections, longest, killChildWait)
+			}
+			// SetDefaults turns a heartbeat of 0 into 1, which is the value
+			// wanted with fsync, so the conversion is checked before it.
+			if _, heartbeat := killRestartTicks(tc.walSync); heartbeat != tc.wantHeartbeat {
+				t.Errorf("killRestartTicks gives a heartbeat of %d ticks of %dms, want %d",
+					heartbeat, rtt, tc.wantHeartbeat)
+			}
+			if cfg.HeartbeatRTT != tc.wantHeartbeat {
+				t.Errorf("heartbeat interval is %d ticks of %dms, want %d",
+					cfg.HeartbeatRTT, rtt, tc.wantHeartbeat)
 			}
 			if cfg.ElectionRTT < 10*cfg.HeartbeatRTT {
 				t.Errorf("election timeout of %d ticks is under 10 heartbeats of %d ticks",

@@ -43,6 +43,15 @@ func postDeliveryNotLeader() error {
 	return &quicraft.MaybeAppliedError{Err: &quicraft.NotLeaderError{ShardID: 1, LeaderID: 2}}
 }
 
+// possiblyAppliedTransfer is what the host returns for a committed command whose
+// state machine failed with ErrTransferInProgress, for example because its
+// Update asked another shard. The leader did not refuse this command.
+func possiblyAppliedTransfer() error {
+	return &quicraft.MaybeAppliedError{
+		Err: &quicraft.ApplyError{ShardID: 1, ReplicaID: 1, Err: quicraft.ErrTransferInProgress},
+	}
+}
+
 // countingResolver returns host every time and counts how often it is asked.
 func countingResolver(calls *int) Resolver {
 	return func(uint64) *quicraft.Host {
@@ -300,8 +309,8 @@ func TestDriveRead_RetriesNothingElse(t *testing.T) {
 }
 
 // TestReadRefusal is the home of the read predicate's edges: the not-leader
-// rejection in every form, bare or wrapped, and ErrReadIndexNotReady in;
-// everything else — including the errors a reader might mistake for a
+// rejection in every form, bare or wrapped, ErrReadIndexNotReady and
+// ErrTransferInProgress in; everything else — including the errors a reader might mistake for a
 // transient refusal — out.
 func TestReadRefusal(t *testing.T) {
 	for _, tc := range []struct {
@@ -318,6 +327,8 @@ func TestReadRefusal(t *testing.T) {
 		{"wrapped post-delivery", fmt.Errorf("read: %w", postDeliveryNotLeader()), true},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, true},
 		{"wrapped read index not ready", fmt.Errorf("read: %w", quicraft.ErrReadIndexNotReady), true},
+		{"transfer in progress", quicraft.ErrTransferInProgress, true},
+		{"wrapped transfer in progress", fmt.Errorf("read: %w", quicraft.ErrTransferInProgress), true},
 		{"busy", quicraft.ErrBusy, false},
 		// The Host surfaces the raft layer's ErrReadIndexOverloaded as
 		// ErrSystemBusy, so this row is the overloaded read index too.
@@ -334,5 +345,199 @@ func TestReadRefusal(t *testing.T) {
 		if got := readRefusal(tc.err); got != tc.want {
 			t.Errorf("readRefusal(%s) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestProposalRefusal is the home of the edges of the rule of Try: the
+// not-leader rejection and ErrTransferInProgress in, everything else out. An
+// ErrTransferInProgress inside an error that reports a possibly applied command
+// is out, while a not-leader rejection in that form (post-delivery) is in.
+// ErrReadIndexNotReady is out because no proposal is refused with it.
+func TestProposalRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"not leader", quicraft.ErrNotLeader, true},
+		{"pre-flight", preflightNotLeader(), true},
+		{"post-delivery", postDeliveryNotLeader(), true},
+		{"transfer in progress", quicraft.ErrTransferInProgress, true},
+		{"wrapped transfer in progress", fmt.Errorf("propose: %w", quicraft.ErrTransferInProgress), true},
+		{"transfer in progress, possibly applied", possiblyAppliedTransfer(), false},
+		{"wrapped transfer in progress, possibly applied", fmt.Errorf("propose: %w", possiblyAppliedTransfer()), false},
+		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
+		{"timeout", quicraft.ErrTimeout, false},
+		{"system busy", quicraft.ErrSystemBusy, false},
+		{"rejected", quicraft.ErrRejected, false},
+		{"dropped", quicraft.ErrDropped, false},
+		{"closed", quicraft.ErrClosed, false},
+		{"barrier sealed", quicraft.ErrBarrierSealed, false},
+	} {
+		if got := proposalRefusal(tc.err); got != tc.want {
+			t.Errorf("proposalRefusal(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// transferLoops are the two re-resolving loops, which share the rule for a
+// leadership transfer.
+var transferLoops = []struct {
+	name string
+	run  func(Resolver, uint64, time.Duration, func(*quicraft.Host, time.Duration) (string, error)) (string, error)
+}{
+	{"read", driveRead[string]},
+	{"proposal", driveProposal[string]},
+}
+
+// TestTransferRefusal_ResolvesTheLeaderAgain: an old leader can report itself
+// as leader for a moment after the transfer is complete on the new one, and it
+// refuses with ErrTransferInProgress. The loop must ask for the leader again,
+// and the attempt that succeeds must go to the new leader.
+func TestTransferRefusal_ResolvesTheLeaderAgain(t *testing.T) {
+	for _, loop := range transferLoops {
+		t.Run(loop.name, func(t *testing.T) {
+			oldLeader, newLeader := &quicraft.Host{}, &quicraft.Host{}
+			var resolves int
+			resolve := func(uint64) *quicraft.Host {
+				resolves++
+				if resolves <= 2 {
+					return oldLeader
+				}
+				return newLeader
+			}
+			var asked []*quicraft.Host
+			got, err := loop.run(resolve, 1, time.Second,
+				func(h *quicraft.Host, _ time.Duration) (string, error) {
+					asked = append(asked, h)
+					if h == oldLeader {
+						return "", quicraft.ErrTransferInProgress
+					}
+					return "value", nil
+				})
+			if err != nil {
+				t.Fatalf("the loop returned %v, want success from the new leader", err)
+			}
+			if got != "value" {
+				t.Fatalf("the loop returned %q, want %q", got, "value")
+			}
+			if len(asked) != 3 || asked[2] != newLeader {
+				t.Fatalf("%d attempt(s), want 3 with the last one to the new leader", len(asked))
+			}
+			if resolves != len(asked) {
+				t.Fatalf("resolver asked %d time(s) for %d attempt(s)", resolves, len(asked))
+			}
+		})
+	}
+}
+
+// TestTransferRefusal_EndsAtTheBudget: a leader that refuses for the whole
+// budget is a real fault, and the loop reports the refusal as the cause. Every
+// attempt gets the budget that is left at its start, the last one may start with
+// exactly minAttempt, and none starts with less.
+//
+// The test sets the time, which moves only while an attempt runs. The budget is
+// an hour so that the real timer of drive cannot end the loop first.
+func TestTransferRefusal_EndsAtTheBudget(t *testing.T) {
+	const budget = time.Hour
+	attempts := []struct{ left, takes time.Duration }{
+		{left: budget, takes: 20 * time.Minute},
+		{left: 40 * time.Minute, takes: 30 * time.Minute},
+		{left: 10 * time.Minute, takes: 10*time.Minute - minAttempt},
+		{left: minAttempt, takes: time.Nanosecond},
+	}
+	for _, loop := range transferLoops {
+		t.Run(loop.name, func(t *testing.T) {
+			clock := time.Now()
+			swap(t, &now, func() time.Time { return clock })
+
+			errTooMany := errors.New("an attempt started after the cutoff")
+			var got []time.Duration
+			_, err := loop.run(Pinned(host), 1, budget,
+				func(_ *quicraft.Host, left time.Duration) (string, error) {
+					i := len(got)
+					got = append(got, left)
+					if i >= len(attempts) {
+						return "", errTooMany
+					}
+					clock = clock.Add(attempts[i].takes)
+					return "", quicraft.ErrTransferInProgress
+				})
+			if !errors.Is(err, quicraft.ErrTransferInProgress) {
+				t.Errorf("the loop returned %v, want ErrTransferInProgress", err)
+			}
+			if len(got) != len(attempts) {
+				t.Fatalf("%d attempt(s) with the budgets %v, want %d", len(got), got, len(attempts))
+			}
+			for i, want := range attempts {
+				if got[i] != want.left {
+					t.Errorf("attempt %d got the budget %v, want the %v that were left",
+						i+1, got[i], want.left)
+				}
+			}
+		})
+	}
+}
+
+// swap sets *target to value until the test ends. The tests of this package do
+// not run in parallel, so no other test sees the value.
+func swap[T any](t *testing.T, target *T, value T) {
+	t.Helper()
+	old := *target
+	*target = value
+	t.Cleanup(func() { *target = old })
+}
+
+// TestExportedProposals_RetryATransferRefusal holds the rule that the exported
+// functions use, where TestProposalRefusal holds the rule itself: Try and
+// ToLeader each propose the command again, to the new leader, after an old
+// leader refused it with ErrTransferInProgress.
+func TestExportedProposals_RetryATransferRefusal(t *testing.T) {
+	const shardID = 7
+	for _, tc := range []struct {
+		name    string
+		propose func(*testing.T, Resolver, []byte) quicraft.RequestResult
+	}{
+		{"Try", func(t *testing.T, resolve Resolver, cmd []byte) quicraft.RequestResult {
+			result, err := Try(resolve, shardID, cmd, time.Minute)
+			if err != nil {
+				t.Fatalf("Try returned %v, want success from the new leader", err)
+			}
+			return result
+		}},
+		{"ToLeader", func(t *testing.T, resolve Resolver, cmd []byte) quicraft.RequestResult {
+			return ToLeader(t, resolve, shardID, cmd, time.Minute)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldLeader, newLeader := &quicraft.Host{}, &quicraft.Host{}
+			var asked []*quicraft.Host
+			swap(t, &proposeOnce, func(
+				h *quicraft.Host, shard uint64, cmd []byte, _ time.Duration,
+			) (quicraft.RequestResult, error) {
+				asked = append(asked, h)
+				if shard != shardID || string(cmd) != "cmd" {
+					t.Errorf("attempt %d proposed %q to shard %d, want %q to shard %d",
+						len(asked), cmd, shard, "cmd", shardID)
+				}
+				if h == oldLeader {
+					return quicraft.RequestResult{}, quicraft.ErrTransferInProgress
+				}
+				return quicraft.RequestResult{Value: 42}, nil
+			})
+			resolve := func(uint64) *quicraft.Host {
+				if len(asked) == 0 {
+					return oldLeader
+				}
+				return newLeader
+			}
+			if got := tc.propose(t, resolve, []byte("cmd")); got.Value != 42 {
+				t.Errorf("the result has the value %d, want the 42 of the new leader", got.Value)
+			}
+			if len(asked) != 2 || asked[0] != oldLeader || asked[1] != newLeader {
+				t.Errorf("%d attempt(s), want one to the old leader and one to the new", len(asked))
+			}
+		})
 	}
 }

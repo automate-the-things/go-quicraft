@@ -278,10 +278,11 @@ the proof it received, with the peer's verified certificate chain (leaf first)
 and the value the peer proved over, to its `Verify`. A nil error accepts the
 peer. A proof is 1 to `quicraft.MaxPeerProofSize` (65,535) bytes the transport
 never reads: go-quicraft names no algorithm. Both calls run under the
-exchange's context, bounded by the transport's 5-second dial timeout, which
-both ends' calls and the handshake share, and may run
-concurrently for different connections; a call that outlives it refuses the
-peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
+exchange's context and may run concurrently for different connections. Each end
+has its own deadline of 5 seconds, the transport's dial timeout: the dialer's
+starts before the handshake, and the acceptor's starts when its side of the
+exchange starts. A call that outlives the deadline of its end refuses the peer.
+The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
 `EXPERIMENTAL quicraft peer proof v1 acceptor`, and the proof frame are fixed
 and versioned; see [Peer verification](engineering.md#peer-verification) and
 [Frame flags](engineering.md#frame-flags).
@@ -331,8 +332,11 @@ any Raft message is accepted:
 
 A nil error from `Verify` accepts the peer. The calls of one connection never
 overlap; calls for different connections may run concurrently. All of them run
-under the exchange's context: the handshake and both ends' calls share one
-5-second dial timeout, and a call that outlives it refuses the peer.
+under the exchange's context. Each end has its own deadline of 5 seconds, the
+transport's dial timeout: the dialer's starts before the handshake, and the
+acceptor's starts when its side of the exchange starts. Each end waits for the
+calls of the other under its own deadline, and a call that outlives the deadline
+of its end refuses the peer.
 
 A request is 1 to `quicraft.MaxPeerRequestSize` (65,535) bytes and an
 authenticator 1 to `quicraft.MaxPeerAuthenticatorSize` (262,144) bytes. The
@@ -376,6 +380,7 @@ snapshot being sent to it is aborted and sent again. See
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound message, refused an inbound frame as a protocol violation, or refused a peer in the peer-verification exchange (both `protocol_violation`, shard and target 0). Frames dropped because the receive memory budget is full are not counted: they show only in sampled WARN lines that end in `receive memory budget exhausted`; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
+| `quicraft.ErrNoRevAvailContradiction` (`*quicraft.NoRevAvailContradictionError`) | an outbound dial reached a peer with a certificate that has the `noRevAvail` extension and also the CA flag, a CRL location or an OCSP location, which RFC 9608 §3 makes invalid. `Serial` names the certificate and `Conflict` the contradiction. It is in the `Err` of `OnConnectionFailed`; match the sentinel with `errors.Is` and the type with `errors.As`. A listener refuses such a peer with the TLS alert `bad_certificate` and gives no event |
 | `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event, nor does a target without a host such as `":5000"`. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
