@@ -65,23 +65,20 @@ func newMemberCheckCluster(t *testing.T, compression config.CompressionType, adm
 	t.Helper()
 	leaves := testpki.NewCA(t).Leaves(t, 4)
 	c := &memberCheckCluster{observerCluster: &observerCluster{t: t, ids: make(map[uint64]string, 4)}}
-	t.Cleanup(func() {
-		for _, n := range c.nodes {
-			n.host.Close()
-		}
-	})
 	for i := range 4 {
 		id := uint64(i + 1)
 		n := &observerNode{walDir: t.TempDir(), nodeHostDir: t.TempDir(), addr: "127.0.0.1:0", leaf: leaves[i]}
 		cfg := observerHostConfig(n)
-		// The cleanup closes the hosts one by one, and the last leader hands
-		// off to a voter that is gone already: without this it waits out the
-		// default of 30 s.
+		// The cleanups close the leader last, when there is no voter left to
+		// hand off to: without this it waits out the default of 30 s.
 		cfg.ShutdownTimeout = 500 * time.Millisecond
 		h, err := NewHost(cfg, WithoutEncryption(), WithMemberAdmission(admission(id)), WithMetrics(&c.refused))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", id, err)
 		}
+		// Registered after the TempDir calls above, so it runs before the
+		// directories are removed.
+		t.Cleanup(func() { h.Close() })
 		n.addr, n.host = h.RaftAddress(), h
 		c.ids[id] = h.NodeIdentity()
 		c.nodes = append(c.nodes, n)
@@ -202,6 +199,25 @@ func (c *memberCheckCluster) fromObserver(to uint64, groups ...[]proto.Entry) {
 	h.transport.Send(msgs)
 }
 
+// requireApplied requires the leader's state machine to hold value under key,
+// or, when applied is false, to hold nothing there.
+func (c *memberCheckCluster) requireApplied(key, value string, applied bool) {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(c.t.Context(), memberCheckWait)
+	defer cancel()
+	got, err := c.host(memberCheckLeader).StaleRead(ctx, observerShard, []byte(key))
+	if !applied {
+		var notFound *kv.KeyNotFoundError
+		if !errors.As(err, &notFound) {
+			c.t.Errorf("the leader has %q = %#v, %v; want no such key", key, got, err)
+		}
+		return
+	}
+	if b, ok := got.([]byte); err != nil || !ok || string(b) != value {
+		c.t.Errorf("the leader has %q = %#v, %v; want %q", key, got, err, value)
+	}
+}
+
 // requireAsked requires check to have been asked about cmd exactly once, for an
 // entry of kind that replica from, with role, sent.
 func requireAsked(t *testing.T, r *admissionRecorder, cmd []byte, from uint64, role ReplicaRole, kind EntryKind) {
@@ -250,7 +266,13 @@ func TestMemberAdmission_OtherEntriesOfTheBatchCommit(t *testing.T) {
 
 	c.fromObserver(memberCheckLeader, commandEntries(all...))
 	c.waitInEveryLog(want[len(want)-1])
+	// This write commits behind the batch, so the leader has committed and
+	// applied the accepted entries when it returns.
+	c.settle("after")
 	c.requireLogs(all, want)
+	for i := range all {
+		c.requireApplied(fmt.Sprintf("batch-%d", i), "1", i%2 == 0)
+	}
 	for _, cmd := range all {
 		requireAsked(t, c.checks[memberCheckLeader], cmd, observerID, ReplicaRoleObserver, EntryKindCommand)
 	}
@@ -335,8 +357,6 @@ func TestMemberAdmission_ForwardedMembershipChangeReachesTheCheck(t *testing.T) 
 	}
 }
 
-// The change of TestMemberAdmission_ForwardedMembershipChangeReachesTheCheck
-// commits when the check admits it, so the refusal is what kept it out.
 // A refused membership change between two commands of one proposal is taken out
 // alone: both commands are appended in their order, and the configuration stays.
 func TestMemberAdmission_RefusedChangeBesideAcceptedCommands(t *testing.T) {
@@ -373,6 +393,8 @@ func TestMemberAdmission_RefusedChangeBesideAcceptedCommands(t *testing.T) {
 	}
 }
 
+// The change of TestMemberAdmission_ForwardedMembershipChangeReachesTheCheck
+// commits when the check admits it, so the refusal is what kept it out.
 func TestMemberAdmission_SameChangeCommitsWhenAdmitted(t *testing.T) {
 	c := newCheckedCluster(t, config.NoCompression, nil)
 
