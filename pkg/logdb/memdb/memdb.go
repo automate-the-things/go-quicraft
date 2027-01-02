@@ -233,7 +233,8 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 			if err := u.Snapshot.CheckBounds(); err != nil {
 				return false, hardstate.RefuseShard(u.ShardID, err)
 			}
-			if !u.Snapshot.Compression.IsValid() {
+			// A stale snapshot is ignored, whatever its compression.
+			if !u.Snapshot.Compression.IsValid() && !staleSnapshot(updates, i, nd) {
 				return false, hardstate.RefuseShard(u.ShardID, hardstate.ErrUnsupportedSnapshotCompression)
 			}
 		}
@@ -878,7 +879,7 @@ func (m *MemDB) SaveSnapshot(shardID uint64, replicaID uint64, snapshot logdb.Sn
 	// A compression no reader exists for is refused as waldb refuses it, so
 	// the two backends of the LogDB interface agree.
 	if !snapshot.Compression.IsValid() {
-		return hardstate.ErrUnsupportedSnapshotCompression
+		return m.refuseCompression(shardID, replicaID, snapshot.Index)
 	}
 
 	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
@@ -899,6 +900,45 @@ func (m *MemDB) SaveSnapshot(shardID uint64, replicaID uint64, snapshot logdb.Sn
 		nd.membership = membership
 		return nil
 	})
+}
+
+// staleSnapshot reports whether applying the batch will ignore updates[i]'s
+// snapshot: it is at or below the one nd stores, or at or below the one of an
+// earlier update for the same replica in the batch. Caller holds nd.mu.
+func staleSnapshot(updates []logdb.Update, i int, nd *nodeData) bool {
+	u := &updates[i]
+	if nd.hasSnap && u.Snapshot.Index <= nd.snapshot.Index {
+		return true
+	}
+	for j := range updates[:i] {
+		p := &updates[j]
+		if p.ShardID == u.ShardID && p.ReplicaID == u.ReplicaID && u.Snapshot.Index <= p.Snapshot.Index {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseCompression returns the refusal of a snapshot at index whose
+// compression has no reader. A retired replica and a stale snapshot come
+// first, as in waldb and as the LogDB contract orders them. It looks the node
+// up without creating it, so a refused snapshot leaves no node behind.
+func (m *MemDB) refuseCompression(shardID, replicaID, index uint64) error {
+	if m.retired(shardID, replicaID) {
+		return logdb.ErrReplicaRetired
+	}
+	nd, err := m.readNode(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if nd != nil {
+		nd.mu.RLock()
+		defer nd.mu.RUnlock()
+		if nd.hasSnap && index <= nd.snapshot.Index {
+			return logdb.ErrSnapshotOutOfDate
+		}
+	}
+	return hardstate.ErrUnsupportedSnapshotCompression
 }
 
 // GetSnapshot returns the most recent snapshot metadata for the given node.
