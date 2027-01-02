@@ -102,6 +102,9 @@ type hostMessageHandler struct {
 	// sealCheckInterval is how often a receive that waits for a sealed barrier
 	// looks again. Zero takes the default; tests change it.
 	sealCheckInterval time.Duration
+	// onSealCheck, when set by a test, is called after each such look of a
+	// receive that waits for its install, with whether it withdrew the install.
+	onSealCheck func(withdrawn bool)
 }
 
 // recoveryDeferrer is the engine's DeferSnapshotRecovery, which
@@ -2456,7 +2459,11 @@ func (h *hostMessageHandler) awaitInstall(node *engine.Node, index uint64, verdi
 		case <-node.StopC():
 			return engine.InstallVerdict{Outcome: engine.InstallAbandoned}, false
 		case <-ticker.C:
-			if node.WithdrawHeldInstall(index) {
+			withdrawn := node.WithdrawHeldInstall(index)
+			if h.onSealCheck != nil {
+				h.onSealCheck(withdrawn)
+			}
+			if withdrawn {
 				return <-verdictC, true
 			}
 		}

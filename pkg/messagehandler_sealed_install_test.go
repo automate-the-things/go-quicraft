@@ -48,6 +48,10 @@ type sealedInstallLogDB struct {
 	stateRefused     chan struct{}
 	stateRefusedOnce sync.Once
 
+	// duringSealedState, when set, runs in every log write that meets the
+	// sealed barrier, before the write is refused.
+	duringSealedState func()
+
 	mu sync.Mutex
 	// onSaveSnapshot runs at the start of every SaveSnapshot; an error it
 	// returns is the call's result.
@@ -66,6 +70,9 @@ func (db *sealedInstallLogDB) refusal() error {
 
 func (db *sealedInstallLogDB) SaveState(updates []logdb.Update) error {
 	if err := db.refusal(); err != nil {
+		if db.duringSealedState != nil {
+			db.duringSealedState()
+		}
 		db.stateRefusedOnce.Do(func() { close(db.stateRefused) })
 		return err
 	}
@@ -156,24 +163,18 @@ type sealedInstallDeliverer struct {
 	engineDeliverer
 	once          sync.Once
 	beforeInstall func()
-	// afterInstall runs once that install is in the node's inbox.
-	afterInstall func()
 }
 
 func (d *sealedInstallDeliverer) DeliverLocalTo(node *engine.Node, msg proto.Message) bool {
 	if msg.Type != proto.InstallSnapshot {
 		return d.engineDeliverer.DeliverLocalTo(node, msg)
 	}
-	first := false
-	d.once.Do(func() { first = true })
-	if first && d.beforeInstall != nil {
-		d.beforeInstall()
-	}
-	ok := d.engineDeliverer.DeliverLocalTo(node, msg)
-	if first && d.afterInstall != nil {
-		d.afterInstall()
-	}
-	return ok
+	d.once.Do(func() {
+		if d.beforeInstall != nil {
+			d.beforeInstall()
+		}
+	})
+	return d.engineDeliverer.DeliverLocalTo(node, msg)
 }
 
 // sealedInstallFixture is a host with a live barrier, a log store that
@@ -375,35 +376,71 @@ func (f *sealedInstallFixture) endWithin(t *testing.T, end func(*sealedInstallFi
 	}
 }
 
-// TestHandleSnapshot_ShardEndsDuringSealedInstallWait: a stop, an unload and a
-// host close end the wait for a held install at once, before any check for the
-// seal, and keep the artifact.
+// TestHandleSnapshot_ShardEndsDuringSealedInstallWait: the barrier is sealed
+// and a log write of the shard is still in progress, so the install can be
+// neither stepped nor withdrawn. The receive looks at the seal again and again
+// and goes on waiting; then a stop, an unload or a host close ends the wait
+// before that write returns, and the artifact is kept.
 func TestHandleSnapshot_ShardEndsDuringSealedInstallWait(t *testing.T) {
 	for _, tt := range sealedWaitEnds {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newSealedInstallFixture(t)
-			f.handler.sealCheckInterval = time.Hour
-			f.deliver.beforeInstall = func() { f.sealWithHeldWrite(t) }
-			delivered := make(chan struct{})
-			f.deliver.afterInstall = func() { close(delivered) }
+			writing, release := make(chan struct{}), make(chan struct{})
+			releaseWrite := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseWrite)
+			announce := sync.OnceFunc(func() { close(writing) })
+			f.db.duringSealedState = func() {
+				announce()
+				<-release
+			}
+			f.deliver.beforeInstall = func() {
+				f.seal(t)
+				f.heartbeat(1000)
+				select {
+				case <-writing:
+				case <-time.After(30 * time.Second):
+					t.Error("no log write met the sealed barrier within 30s")
+				}
+			}
+			looks := make(chan bool, 2)
+			f.handler.sealCheckInterval = time.Millisecond
+			f.handler.onSealCheck = func(withdrawn bool) {
+				select {
+				case looks <- withdrawn:
+				default:
+				}
+			}
 
 			recvC := make(chan error, 1)
 			go func() { recvC <- f.handler.HandleSnapshot(f.chunks(), authorizeAllSenders) }()
-			select {
-			case <-delivered:
-			case <-time.After(30 * time.Second):
-				t.Fatal("the install was not delivered within 30s")
+			// The second look shows that the receive went on after the first.
+			for look := 1; look <= 2; look++ {
+				select {
+				case withdrawn := <-looks:
+					if withdrawn {
+						t.Fatal("the install was withdrawn while the log write was in progress")
+					}
+				case err := <-recvC:
+					t.Fatalf("HandleSnapshot returned %v before look %d at the sealed barrier", err, look)
+				case <-time.After(30 * time.Second):
+					t.Fatalf("the receive did not take look %d at the sealed barrier within 30s", look)
+				}
 			}
-			f.endWithin(t, tt.end)
+
+			endC := make(chan error, 1)
+			go func() { endC <- tt.end(f) }()
 			select {
 			case err := <-recvC:
 				var recvErr *SnapshotReceiveError
-				if !errors.As(err, &recvErr) || recvErr.Op != "install" {
+				if !errors.As(err, &recvErr) || recvErr.Op != "install" || !errors.Is(err, ErrSystemBusy) {
 					t.Errorf("HandleSnapshot = %v, want the abandoned install reported", err)
 				}
 			case <-time.After(30 * time.Second):
 				t.Fatal("the receive did not return within 30s of the end of its shard")
 			}
+			// An unload and a host close wait for the write in progress.
+			releaseWrite()
+			f.endWithin(t, func(*sealedInstallFixture) error { return <-endC })
 			if _, err := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); err != nil {
 				t.Errorf("the artifact of an abandoned install: %v", err)
 			}
