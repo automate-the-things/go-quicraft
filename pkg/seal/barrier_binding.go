@@ -217,8 +217,8 @@ const unresolvedText = "(logged form not resolved further)"
 // when that is a group, its members resolved as the handlers of slog do. Groups
 // may be nested to any depth: the open groups are on a stack of their own, not on
 // that of the goroutine. unresolvedText stands in place of a member that leads
-// back to a value or group it is part of, that more than maxLogValues LogValue
-// calls lead to, or that is left when maxLogValuesAfterCut is used up.
+// back to a value or group it is part of (see enter), that more than maxLogValues
+// LogValue calls lead to, or that is left when maxLogValuesAfterCut is used up.
 func loggedText(v slog.Value) string {
 	w := formWriter{path: make(map[any]struct{}), left: maxLogValuesAfterCut}
 	v, calls := w.resolve(v, 0)
