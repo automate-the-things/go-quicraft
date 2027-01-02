@@ -5,7 +5,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/binary"
 	"net"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/cryptobyte"
 	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
@@ -169,36 +173,44 @@ func isOtherName(name cryptobyte.String) bool {
 		isOneElement(value)
 }
 
-// isX400Address reports whether name is a row of complete DER elements. Nothing
-// more of an x400Address is checked: not which elements there are, and not what
-// is in them.
+// isX400Address reports whether name is a row of complete DER elements (see
+// areElements). Nothing more of an x400Address is checked: not which elements
+// there are, and not what the primitive ones hold.
 func isX400Address(name cryptobyte.String) bool {
-	for !name.Empty() {
-		var element cryptobyte.String
-		var tag cryptobyte_asn1.Tag
-		if !name.ReadAnyASN1(&element, &tag) {
-			return false
-		}
-	}
-	return true
+	return areElements(name, maxNameNesting)
 }
 
 // isDirectoryName reports whether name is the content of a directoryName: one
 // Name, a sequence of sets of attributes. A set has at least one attribute, and
-// an attribute is an object identifier and one value of any type.
+// an attribute is an object identifier and one value of any type. The contents
+// of a value that is a string are not checked.
+//
+// DER puts the members of a set in ascending order of their encodings (X.690
+// Section 11.6), and a set in another order is refused. Two equal members are
+// accepted: that section orders the members and does not forbid equal ones.
 func isDirectoryName(name cryptobyte.String) bool {
 	var rdns cryptobyte.String
 	if !name.ReadASN1(&rdns, cryptobyte_asn1.SEQUENCE) || !name.Empty() {
 		return false
 	}
 	for !rdns.Empty() {
-		var rdn cryptobyte.String
+		var rdn, previous cryptobyte.String
 		if !rdns.ReadASN1(&rdn, cryptobyte_asn1.SET) || rdn.Empty() {
 			return false
 		}
 		for !rdn.Empty() {
-			var attribute cryptobyte.String
-			if !rdn.ReadASN1(&attribute, cryptobyte_asn1.SEQUENCE) || !readOID(&attribute) || !isOneElement(attribute) {
+			var member, attribute cryptobyte.String
+			if !rdn.ReadASN1Element(&member, cryptobyte_asn1.SEQUENCE) {
+				return false
+			}
+			// The section pads the shorter encoding with zero octets. That
+			// never decides: two encodings of different lengths already
+			// differ in their length octets.
+			if bytes.Compare(previous, member) > 0 {
+				return false
+			}
+			previous = member
+			if !member.ReadASN1(&attribute, cryptobyte_asn1.SEQUENCE) || !readOID(&attribute) || !isOneElement(attribute) {
 				return false
 			}
 		}
@@ -219,8 +231,10 @@ func isEDIPartyName(name cryptobyte.String) bool {
 }
 
 // isDirectoryString reports whether der is one DirectoryString (RFC 5280
-// Section 4.1.2.4). Its type asks for at least one character. Which characters
-// there are is not checked.
+// Section 4.1.2.4). Its type asks for at least one character, and its contents
+// must be in the encoding of that type. The contents of a teletexString are not
+// checked: issuers use more than one character set in it, Latin-1 among them, so
+// no check holds for all of them.
 func isDirectoryString(der cryptobyte.String) bool {
 	var text cryptobyte.String
 	var tag cryptobyte_asn1.Tag
@@ -228,14 +242,53 @@ func isDirectoryString(der cryptobyte.String) bool {
 		return false
 	}
 	switch tag {
-	case cryptobyte_asn1.T61String, // teletexString
-		cryptobyte_asn1.PrintableString,
-		cryptobyte_asn1.Tag(28), // universalString
-		cryptobyte_asn1.UTF8String,
-		cryptobyte_asn1.Tag(asn1.TagBMPString):
+	case cryptobyte_asn1.T61String: // teletexString
 		return true
+	case cryptobyte_asn1.PrintableString:
+		return isPrintableString(text)
+	case cryptobyte_asn1.Tag(28): // universalString
+		return isUniversalString(text)
+	case cryptobyte_asn1.UTF8String:
+		return utf8.Valid(text)
+	case cryptobyte_asn1.Tag(asn1.TagBMPString):
+		return isBMPString(text)
 	}
 	return false
+}
+
+// isPrintableString reports whether content has only characters of a
+// PrintableString (X.680 Section 41.4). It also accepts '*' and '&', which are
+// not in that set: certificates in use have them, and crypto/x509 accepts both.
+func isPrintableString(content []byte) bool {
+	for _, b := range content {
+		letterOrDigit := 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9'
+		if !letterOrDigit && strings.IndexByte(" '()+,-./:=?*&", b) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// isUniversalString reports whether content is a row of code points of four
+// bytes each, none of them a surrogate.
+func isUniversalString(content []byte) bool {
+	for ; len(content) >= 4; content = content[4:] {
+		if point := binary.BigEndian.Uint32(content); point > utf8.MaxRune || !utf8.ValidRune(rune(point)) {
+			return false
+		}
+	}
+	return len(content) == 0
+}
+
+// isBMPString reports whether content is a row of code points of two bytes
+// each, none of them a surrogate.
+func isBMPString(content []byte) bool {
+	for ; len(content) >= 2; content = content[2:] {
+		if utf16.IsSurrogate(rune(binary.BigEndian.Uint16(content))) {
+			return false
+		}
+	}
+	return len(content) == 0
 }
 
 // readOID reads one object identifier and reports whether there was one that is
@@ -245,13 +298,36 @@ func readOID(in *cryptobyte.String) bool {
 	return in.ReadASN1(&id, cryptobyte_asn1.OBJECT_IDENTIFIER) && wellFormedOID(id)
 }
 
-// isOneElement reports whether der is one complete element of any type. It does
-// not look into the element. It reads with encoding/asn1, because cryptobyte
-// refuses a tag number above 30, which a value of any type may have.
+// maxNameNesting is how many constructed elements may lie inside one another in
+// a value of any type. No value in use is known to come near it.
+const maxNameNesting = 16
+
+// isOneElement reports whether der is one complete element of any type, with
+// complete elements inside it when it is constructed (see areElements).
 func isOneElement(der []byte) bool {
 	var element asn1.RawValue
 	rest, err := asn1.Unmarshal(der, &element)
-	return err == nil && len(rest) == 0
+	return err == nil && len(rest) == 0 && areElements(der, maxNameNesting)
+}
+
+// areElements reports whether der is a row of zero or more complete DER
+// elements, and whether the content of each constructed one is such a row too,
+// down to nesting constructed elements inside one another. Past that it refuses,
+// so it reads a byte at most nesting+1 times. What a primitive element holds is
+// not checked.
+//
+// It reads with encoding/asn1, because cryptobyte refuses a tag number above 30,
+// which a value of any type may have. Both refuse an indefinite length.
+func areElements(der []byte, nesting int) bool {
+	for len(der) > 0 {
+		var element asn1.RawValue
+		rest, err := asn1.Unmarshal(der, &element)
+		if err != nil || element.IsCompound && (nesting == 0 || !areElements(element.Bytes, nesting-1)) {
+			return false
+		}
+		der = rest
+	}
+	return true
 }
 
 // extension returns the extension of cert with the identifier id, or nil.

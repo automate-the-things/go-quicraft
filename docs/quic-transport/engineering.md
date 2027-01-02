@@ -1643,10 +1643,14 @@ peer sees the TLS alert `bad_certificate`.
   an OCSP location. It must list at least one entry, and each entry must be one
   object identifier and one `GeneralName`, with nothing after them. The contents
   of the name must have the form its tag names (RFC 5280 §4.2.1.6): for example,
-  a URI is an IA5String and an IP address has 4 or 16 bytes. Of an `x400Address`
-  only the encoding of its elements is checked. The syntax of a DNS name, a URI
-  or an email address is not checked, and an empty one is accepted. crypto/x509
-  accepts some certificates that break this rule.
+  a URI is an IA5String and an IP address has 4 or 16 bytes. The attributes of a
+  relative name must be in DER order (X.690 §11.6). A string in an `ediPartyName`
+  must be in the encoding of its type, except a teletexString, whose contents are
+  not checked. A value of any type, in an `otherName` or a directory name, and an
+  `x400Address` are checked for complete DER elements only, also inside
+  constructed elements. More than 16 of those inside one another are refused. The
+  syntax of a DNS name, a URI or an email address is not checked, and an empty
+  one is accepted. crypto/x509 accepts some certificates that break this rule.
 - **It comes before the revocation check.** A certificate it refuses is not
   looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes
   nothing: the configured revocation check runs as for any other leaf.
