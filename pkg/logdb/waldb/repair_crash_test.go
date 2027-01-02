@@ -37,7 +37,10 @@ const (
 // is cut (cut), every later call fails, because the process that was running
 // the repair is gone with the power. It can also fail one file's Truncate,
 // Sync, Close or Remove, to drive the repair's error paths. A failed Close is
-// only that of a handle that cut the file and synced the cut.
+// only that of a handle that cut the file and synced the cut. A failSync of a
+// shard directory spares the sync that publishes the acknowledged mark
+// (acked.go), which Repair issues before it removes anything: it fails the ones
+// after it.
 type repairCrashFS struct {
 	*crashFS
 	dead       atomic.Bool
@@ -46,6 +49,9 @@ type repairCrashFS struct {
 	failClose  map[string]error
 	failRemove map[string]error
 	failStat   map[string]error
+	// markDir is the directory an ACKED file was just renamed into and that
+	// was not opened since.
+	markDir string
 }
 
 func newRepairCrashFS(cfs *crashFS) *repairCrashFS {
@@ -97,6 +103,10 @@ func (r *repairCrashFS) Open(name string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if filepath.Clean(name) == r.markDir {
+		r.markDir = ""
+		return &repairCrashFile{File: f, fs: r}, nil
+	}
 	return r.wrap(name, f), nil
 }
 
@@ -138,7 +148,13 @@ func (r *repairCrashFS) Rename(oldpath, newpath string) error {
 	if r.dead.Load() {
 		return errCrashedFS
 	}
-	return r.crashFS.Rename(oldpath, newpath)
+	if err := r.crashFS.Rename(oldpath, newpath); err != nil {
+		return err
+	}
+	if filepath.Base(newpath) == ackedFilename {
+		r.markDir = filepath.Dir(filepath.Clean(newpath))
+	}
+	return nil
 }
 
 type repairCrashFile struct {
@@ -387,6 +403,9 @@ func TestRepair_CrashPoints(t *testing.T) {
 		// disk before the crash although the directory was never synced.
 		persisted func(c *repairCrashCase) []uint64
 	}
+	// The acknowledged mark's own sync of the shard directory comes before the
+	// removals, so the directory sync point waits for the first removal.
+	var removing bool
 	points := []point{
 		{
 			name: "after the segments above are deleted",
@@ -416,7 +435,8 @@ func TestRepair_CrashPoints(t *testing.T) {
 		{
 			name: "at the shard directory sync after the removals",
 			at: func(c *repairCrashCase, op crashOp, path string) bool {
-				return op == crashOpDirSync && path == c.shardDir
+				removing = removing || (op == crashOpRemove && path == c.orphanPath(c.orphans[len(c.orphans)-1]))
+				return removing && op == crashOpDirSync && path == c.shardDir
 			},
 		},
 	}

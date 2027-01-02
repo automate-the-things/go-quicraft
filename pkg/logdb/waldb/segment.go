@@ -150,6 +150,12 @@ type segment struct {
 	// did, and now provably rather than on the argument that a crash cannot
 	// destroy fsynced pages.
 	acknowledgedDataLost bool
+
+	// dataEnd is set by ReadAll: the end of the last chunk of the clean prefix
+	// that decoded, never the file size. Open compares it with the shard's
+	// acknowledged mark (see acked.go): a log whose readable end lies before
+	// the mark lost records this WAL acknowledged.
+	dataEnd int64
 }
 
 // errSegmentCloseSync marks a Close whose closing fdatasync failed. The
@@ -810,6 +816,7 @@ func (s *segment) ReadAll() ([][]byte, int64, error) {
 				// between them — so partial is left alone.
 			}
 
+			s.dataEnd = offset + int64(pos) + int64(consumed)
 			pos += consumed
 		}
 

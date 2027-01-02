@@ -279,6 +279,11 @@ func postCrashImage(path string, n *crashNode, wb *crashWriteback) []byte {
 			continue
 		}
 		lo := page * ps
+		if lo >= len(n.live) {
+			// The file was cut below its durable image: nothing live is
+			// left on this page to have reached the medium.
+			continue
+		}
 		hi := min(min(lo+ps, size), len(n.live))
 		copy(img[lo:hi], n.live[lo:hi])
 	}
