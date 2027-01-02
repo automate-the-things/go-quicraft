@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
@@ -218,6 +219,32 @@ func forwarderRole(ms proto.Membership, replicaID uint64, identity string) Repli
 		return ReplicaRoleWitness
 	}
 	return ReplicaRoleUnknown
+}
+
+// memberViewMaxAge is how long a view of a shard's membership is used after the
+// replica has applied more than the view shows.
+const memberViewMaxAge = 100 * time.Millisecond
+
+// memberView is a shard's membership as the Leader check last read it.
+type memberView struct {
+	members proto.Membership
+}
+
+// newMemberView reads the membership node has applied.
+func newMemberView(node *engine.Node, _ time.Time) *memberView {
+	return &memberView{members: node.Peer().GetMembership()}
+}
+
+// usable reports whether v can answer for node, which has applied the
+// configuration through index applied, at now.
+func (v *memberView) usable(_ *engine.Node, _ uint64, _ time.Time) bool {
+	return false
+}
+
+// claimantRole returns the role of the member that sent a message the Leader
+// check is asked about.
+func (h *hostMessageHandler) claimantRole(node *engine.Node, _, from uint64, identity string) ReplicaRole {
+	return forwarderRole(newMemberView(node, time.Time{}).members, from, identity)
 }
 
 // admitForwardedEntries asks the host's Entry check about each entry of msg, a
