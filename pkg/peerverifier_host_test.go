@@ -402,6 +402,65 @@ func (v *bindingRecorder) provedConnection(peer *bindingRecorder) (byV, byPeer a
 	return acceptedProof{}, acceptedProof{}, false
 }
 
+// TestReloadMTLS_RecorderRefusesSharedBinding: the two ends of a connection
+// are matched by their bindings, so a binding two connections of one host
+// share proves nothing about either, and the recorder matches no ends then.
+func TestReloadMTLS_RecorderRefusesSharedBinding(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer, acceptor, other := []byte("dialer"), []byte("acceptor"), []byte("other")
+	// exchange runs the hook of one end on a connection of its own; an empty
+	// binding leaves that call out.
+	exchange := func(t *testing.T, v *bindingRecorder, prove, accept []byte) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if len(prove) != 0 {
+			if _, err := v.Prove(ctx, prove); err != nil {
+				t.Fatalf("Prove: %v", err)
+			}
+		}
+		if len(accept) != 0 {
+			chain := []*x509.Certificate{{Raw: []byte("leaf")}}
+			if err := v.Verify(ctx, chain, accept, ed25519.Sign(key, accept)); err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		onPeer        bool // the second connection is one of the peer's
+		prove, accept []byte
+		want          bool
+	}{
+		{name: "own bindings", prove: other, want: true},
+		{name: "the pair on the host", prove: dialer, accept: acceptor},
+		{name: "the pair on the peer", onPeer: true, prove: acceptor, accept: dialer},
+		{name: "the proved binding only", prove: dialer},
+		{name: "the accepted binding only", accept: acceptor},
+		{name: "the accepted binding proved over", prove: acceptor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, peer := newBindingRecorder(key), newBindingRecorder(key)
+			exchange(t, host, dialer, acceptor)
+			exchange(t, peer, acceptor, dialer)
+			if _, _, ok := host.provedConnection(peer); !ok {
+				t.Fatal("the two ends of the only connection were not matched")
+			}
+			second := host
+			if tc.onPeer {
+				second = peer
+			}
+			exchange(t, second, tc.prove, tc.accept)
+			if _, _, ok := host.provedConnection(peer); ok != tc.want {
+				t.Fatalf("matched the ends = %v after a second connection, want %v", ok, tc.want)
+			}
+		})
+	}
+}
+
 // TestReloadMTLS_NextConnectionProvesAgain: a proof belongs to one
 // connection. After a host reloads a new certificate, a peer it never met and
 // a peer it was already connected to each run the exchange with it under that
