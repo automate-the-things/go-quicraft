@@ -578,6 +578,11 @@ type walShard struct {
 	activeSegmentID uint64
 	nextSegmentID   uint64
 
+	// pendingRollback is the checkpoint of a rollback that is due and has not
+	// begun, of a batch that rotated the segment (markRollback). close runs it.
+	// Guarded by mu.
+	pendingRollback shardCheckpoint
+
 	// poison fail-stops the owning DB after an fsync failure on this
 	// shard (see DB.poison). Nil when the shard is used standalone in
 	// tests.
@@ -3872,13 +3877,25 @@ func (s *walShard) takePendingFsync() []time.Duration {
 // a torn block write or a WriteAt onto a recycled fd. The closed flag set
 // here keeps any later writer from recreating a segment (see
 // ensureActiveSegment).
-func (s *walShard) close() error {
+//
+// A rollback that is still due (pendingRollback) runs first. The close of the
+// segment is deferred, so it happens even when that rollback does not return.
+func (s *walShard) close() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
 	s.releaseHeldPins()
-	if s.activeSegment != nil {
-		return s.closeActiveSegment(false)
+	defer func() {
+		if s.activeSegment == nil {
+			return
+		}
+		if closeErr := s.closeActiveSegment(false); err == nil {
+			err = closeErr
+		}
+	}()
+	if s.pendingRollback.valid {
+		cp := s.pendingRollback
+		return rollbackShard(s, &cp)
 	}
 	return nil
 }
@@ -4318,6 +4335,12 @@ type shardCheckpoint struct {
 	valid bool
 }
 
+// inActiveSegment reports whether cp was captured in the segment that is still
+// the active one of s, so that the batch did not rotate it.
+func (cp *shardCheckpoint) inActiveSegment(s *walShard) bool {
+	return s.activeSegment != nil && (cp.seg == nil || s.activeSegment == cp.seg)
+}
+
 // pendingEntryUpdate captures a deferred entry map and index update.
 type pendingEntryUpdate struct {
 	key     nodeKey
@@ -4466,6 +4489,15 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 // re-locking. writeErr is the originating Phase 1 failure; if rollback itself
 // fails, both the write error and the discard errors are surfaced.
 //
+// The cut of every shard is recorded before the first rollback I/O
+// (markRollback). A rollback that ends by a panic or runtime.Goexit keeps the
+// later shards from being rolled back here, and Close then makes their cuts.
+// One case stays open: when the interrupted rollback is that of a shard whose
+// segment the batch rotated, Close only empties the active segment, and the
+// next open may replay the batch's records at the end of the segments below it.
+// Close cannot tell whether a directory flush of that rollback had failed, and
+// a cut of the lower segment after one could leave a hole in the log.
+//
 // The batch's staged epochs are discarded along with the records they belong
 // to — that is the whole point of deferring them to the commit point — EXCEPT
 // when the rollback could not be proven durable. See commitPendingEpochs.
@@ -4474,6 +4506,11 @@ func (db *DB) rollbackBatch(
 	pending *[DefaultShardCount]pendingMemUpdates,
 	writeErr error,
 ) error {
+	for j := range checkpoints {
+		if checkpoints[j].valid {
+			db.shards[j].markRollback(&checkpoints[j])
+		}
+	}
 	var discardErrors []error
 	for j := range checkpoints {
 		if !checkpoints[j].valid {
@@ -4498,6 +4535,23 @@ func (db *DB) rollbackBatch(
 		return &BatchWriteError{WriteErr: writeErr, DiscardErrors: discardErrors}
 	}
 	return writeErr
+}
+
+// markRollback records, without any I/O, that the shard is due to be rolled
+// back to cp, so that close makes the cut when rollbackShard never begins. The
+// active segment is cut to the checkpoint, or to nothing when the batch rotated
+// into it. In the second case the segments below it, closed already, hold
+// records of the batch too, and close runs the whole rollback. The caller must
+// hold s.mu.
+func (s *walShard) markRollback(cp *shardCheckpoint) {
+	if cp.inActiveSegment(s) {
+		s.activeSegment.markDiscard(cp.fileOffset + int64(cp.blockOffset))
+		return
+	}
+	if s.activeSegment != nil {
+		s.activeSegment.markDiscard(0)
+	}
+	s.pendingRollback = *cp
 }
 
 // commitPendingEpochs folds a batch's staged record landings into their shards'
@@ -4549,6 +4603,9 @@ func (db *DB) commitPendingEpochs(pending *[DefaultShardCount]pendingMemUpdates)
 // segment is cut last — that a crash at any point in between leaves a valid
 // prefix rather than a hole. See the ordering note in the body.
 func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
+	// Begun: close must not run it a second time (see rollbackBatch).
+	ds.pendingRollback = shardCheckpoint{}
+
 	// Nothing was written against a known position, so there is nothing to
 	// undo. An absent active segment is NOT such a case: rotateSegment drops
 	// the handle when the post-Sync Close fails, and that Sync already made
@@ -4574,7 +4631,7 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 	}()
 
 	// No rotation: the active segment is the checkpoint segment.
-	if ds.activeSegment != nil && (cp.seg == nil || ds.activeSegment == cp.seg) {
+	if cp.inActiveSegment(ds) {
 		return ds.activeSegment.DiscardPending(cp.fileOffset, cp.blockOffset, cp.recordCount)
 	}
 

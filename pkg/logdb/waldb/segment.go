@@ -97,9 +97,10 @@ type segment struct {
 	// unconditional mark there would land past the reserve and, at
 	// maxDurabilitySeq, wrap the counter CanFit guards.
 	unsynced bool
-	// discarding is set while DiscardPending has begun and not completed, and
-	// discardEnd is the size it cuts the file to. Close reads both: after a
-	// rollback that failed or ended abnormally it finishes the cut.
+	// discarding is set from the moment a rollback is due (markDiscard) until
+	// DiscardPending has completed it, and discardEnd is the size it cuts the
+	// file to. Close reads both: after a rollback that never began, failed or
+	// ended abnormally it makes the cut.
 	discarding bool
 	discardEnd int64
 	closed     bool
@@ -1012,8 +1013,8 @@ func (s *segment) gatherEvidence(block []byte, blockStart int64, from int, prefi
 // nothing is logged on that path, because a log handler of the application
 // would run before the caller has stopped the store.
 //
-// When a rollback has not completed (see DiscardPending), the file is cut to
-// the end of the last acknowledged batch before the fdatasync, so the next
+// When a rollback is due and has not completed (see markDiscard), the file is
+// cut to the end of the last acknowledged batch before the fdatasync, so the next
 // open replays no record of the batch that was rolled back.
 func (s *segment) Close() error {
 	if s.closed {
@@ -1067,6 +1068,15 @@ func (s *segment) Close() error {
 	return s.f.Close()
 }
 
+// markDiscard records that the file must be cut to end, without any I/O: Close
+// makes the cut unless DiscardPending has completed it before. The unflushed
+// part of the block buffer counts as written from here on, so that Close does
+// not flush records of the failed batch back to the file.
+func (s *segment) markDiscard(end int64) {
+	s.flushed = s.blockOffset
+	s.discarding, s.discardEnd = true, end
+}
+
 // DiscardPending truncates the segment back to the given file offset and
 // resets the block buffer. This discards any data written (but not fsynced)
 // since the caller's saved checkpoint. It is used to roll back partial
@@ -1096,16 +1106,12 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 	cleanEnd := cleanFileOffset + int64(cleanBlockOffset)
 	truncate := s.Size() > cleanEnd
 
-	// From here on the block buffer holds nothing that may reach the file, and
-	// that is recorded before the first call that can fail or end abnormally (a
-	// panic or runtime.Goexit). Close still runs after either and flushes the
-	// unflushed part of the buffer: the batch's records would go back to the
-	// file and recovery would replay them. Close finishes the cut too. The rest of the position stays as it
-	// is until the cut is durable and the open block is read back: a position
-	// rewound over bytes that are still on disk would hide a failure, after
-	// which the caller stops the store.
-	s.flushed = s.blockOffset
-	s.discarding, s.discardEnd = true, cleanEnd
+	// The cut is recorded before the first call that can fail or end abnormally
+	// (a panic or runtime.Goexit), because Close still runs after either. The
+	// rest of the position stays as it is until the cut is durable and the open
+	// block is read back: a position rewound over bytes that are still on disk
+	// would hide a failure, after which the caller stops the store.
+	s.markDiscard(cleanEnd)
 
 	if truncate {
 		if err := s.f.Truncate(cleanEnd); err != nil {
