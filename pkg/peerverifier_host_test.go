@@ -309,18 +309,36 @@ type acceptedProof struct {
 	leaf, binding []byte
 }
 
+// hookExchange is what one end's hook did on one connection: the binding it
+// proved over and the peer's proof it accepted. Either is empty until then.
+type hookExchange struct {
+	proved   []byte
+	accepted acceptedProof
+}
+
 // bindingRecorder is the cluster key hook that also keeps every binding it
-// proved over and every proof it accepted.
+// proved over and every proof it accepted, by connection. The two bindings of
+// a connection are exporter values under different labels, so neither tells
+// which the other is. The context does: the transport makes one for each
+// connection and passes it to both calls.
 type bindingRecorder struct {
 	clusterKeyVerifier
-	mu       sync.Mutex
-	bindings [][]byte
-	accepted []acceptedProof
+	mu        sync.Mutex
+	exchanges map[context.Context]hookExchange
+}
+
+func newBindingRecorder(key ed25519.PrivateKey) *bindingRecorder {
+	return &bindingRecorder{
+		clusterKeyVerifier: clusterKeyVerifier{key: key},
+		exchanges:          make(map[context.Context]hookExchange),
+	}
 }
 
 func (v *bindingRecorder) Prove(ctx context.Context, binding []byte) ([]byte, error) {
 	v.mu.Lock()
-	v.bindings = append(v.bindings, bytes.Clone(binding))
+	e := v.exchanges[ctx]
+	e.proved = bytes.Clone(binding)
+	v.exchanges[ctx] = e
 	v.mu.Unlock()
 	return v.clusterKeyVerifier.Prove(ctx, binding)
 }
@@ -330,34 +348,58 @@ func (v *bindingRecorder) Verify(ctx context.Context, chain []*x509.Certificate,
 		return err
 	}
 	v.mu.Lock()
-	v.accepted = append(v.accepted, acceptedProof{leaf: chain[0].Raw, binding: bytes.Clone(binding)})
+	e := v.exchanges[ctx]
+	e.accepted = acceptedProof{leaf: chain[0].Raw, binding: bytes.Clone(binding)}
+	v.exchanges[ctx] = e
 	v.mu.Unlock()
 	return nil
 }
 
-func (v *bindingRecorder) acceptedProofs() []acceptedProof {
+func (v *bindingRecorder) recorded() []hookExchange {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return append([]acceptedProof(nil), v.accepted...)
+	out := make([]hookExchange, 0, len(v.exchanges))
+	for _, e := range v.exchanges {
+		out = append(out, e)
+	}
+	return out
 }
 
-// acceptedFrom returns a proof v accepted that prover made, if there is one.
-func (v *bindingRecorder) acceptedFrom(prover *bindingRecorder) (acceptedProof, bool) {
-	made := prover.proved()
-	for _, p := range v.acceptedProofs() {
-		for _, binding := range made {
-			if bytes.Equal(p.binding, binding) {
-				return p, true
-			}
+func (v *bindingRecorder) acceptedProofs() []acceptedProof {
+	var out []acceptedProof
+	for _, e := range v.recorded() {
+		if len(e.accepted.binding) != 0 {
+			out = append(out, e.accepted)
 		}
 	}
-	return acceptedProof{}, false
+	return out
 }
 
 func (v *bindingRecorder) proved() [][]byte {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return append([][]byte(nil), v.bindings...)
+	var out [][]byte
+	for _, e := range v.recorded() {
+		if len(e.proved) != 0 {
+			out = append(out, e.proved)
+		}
+	}
+	return out
+}
+
+// provedConnection returns the proofs v and peer accepted of each other on one
+// connection, if there is a connection on which both did.
+func (v *bindingRecorder) provedConnection(peer *bindingRecorder) (byV, byPeer acceptedProof, ok bool) {
+	others := peer.recorded()
+	for _, own := range v.recorded() {
+		if len(own.proved) == 0 || len(own.accepted.binding) == 0 {
+			continue
+		}
+		for _, other := range others {
+			if bytes.Equal(own.accepted.binding, other.proved) && bytes.Equal(other.accepted.binding, own.proved) {
+				return own.accepted, other.accepted, true
+			}
+		}
+	}
+	return acceptedProof{}, acceptedProof{}, false
 }
 
 // TestReloadMTLS_NextConnectionProvesAgain: a proof belongs to one
@@ -378,7 +420,7 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 	configs := make([]config.HostConfig, 3)
 	hosts := make([]*Host, 3)
 	for i := range hosts {
-		hooks[i] = &bindingRecorder{clusterKeyVerifier: clusterKeyVerifier{key: key}}
+		hooks[i] = newBindingRecorder(key)
 		events[i] = &pvEvents{}
 		configs[i] = pvHostConfig(t, leaves[i], events[i].listener())
 		h, err := NewHost(configs[i], WithoutEncryption(), WithPeerVerifier(hooks[i]))
@@ -405,25 +447,24 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 	}
 
 	// wantProved fails unless host 0 and the host of hook accepted a proof of
-	// each other made after the reload. peer is that host's certificate.
+	// each other on one connection made after the reload. peer is that host's
+	// certificate.
 	wantProved := func(name string, hook *bindingRecorder, peer []byte) {
 		t.Helper()
 		var byPeer, byHost acceptedProof
-		if !waitUntil(20*time.Second, func() bool {
-			var peerAccepted, hostAccepted bool
-			byPeer, peerAccepted = hook.acceptedFrom(hooks[0])
-			byHost, hostAccepted = hooks[0].acceptedFrom(hook)
-			return peerAccepted && hostAccepted
+		if !waitUntil(20*time.Second, func() (ok bool) {
+			byHost, byPeer, ok = hooks[0].provedConnection(hook)
+			return ok
 		}) {
-			t.Fatalf("host 0 and the %s peer did not accept a proof of each other after the reload", name)
-		}
-		if !bytes.Equal(byHost.leaf, peer) {
-			t.Fatalf("host 0 accepted the proof of the %s peer under another certificate", name)
+			t.Fatalf("host 0 and the %s peer did not accept a proof of each other on one connection after the reload", name)
 		}
 		for _, old := range before {
 			if bytes.Equal(byPeer.binding, old) || bytes.Equal(byHost.binding, old) {
 				t.Fatalf("a proof for the %s peer is over a binding of an earlier connection", name)
 			}
+		}
+		if !bytes.Equal(byHost.leaf, peer) {
+			t.Fatalf("host 0 accepted the proof of the %s peer under another certificate", name)
 		}
 		for _, p := range hook.acceptedProofs() {
 			if !bytes.Equal(p.leaf, second) {
@@ -438,7 +479,7 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 
 	// The hook of the restarted host is a new one, so it holds proofs made
 	// after the reload only.
-	again := &bindingRecorder{clusterKeyVerifier: clusterKeyVerifier{key: key}}
+	again := newBindingRecorder(key)
 	hosts[1] = restartSecondMember(t, 1, configs[1], hosts[0], hosts[1], WithPeerVerifier(again))
 	waitPairLeader(t, 1, hosts[0], hosts[1])
 	wantProved("known", again, leafDER(t, leaves[1]))

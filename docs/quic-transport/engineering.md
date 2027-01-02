@@ -360,8 +360,10 @@ carries the messages and never reads them:
   `Request` and sends its own. Before those calls it checks only the framing of
   the first frame: the header, the length, the version byte and that a request
   is there. A peer whose first frame fails that check costs it no hook call; a
-  well-framed request of any content costs it `Begin` and `Request`. The dialer
-  calls `Authenticate` with the acceptor's request and sends its authenticator.
+  well-framed request of any content costs it `Begin` and, only when `Begin`
+  returned without an error and the exchange has time left, `Request`. The
+  dialer calls `Authenticate` with the acceptor's request and sends its
+  authenticator.
   The acceptor calls `Verify`. Its hook gets the dialer's request only after
   that call returned nil, as the argument of `Authenticate`, and the result is
   sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.
@@ -1639,7 +1641,11 @@ peer sees the TLS alert `bad_certificate`.
   fields that list only URIs. An authority information access extension that
   does not have the form of RFC 5280 §4.2.2.1 is refused too, because it can hide
   an OCSP location. It must list at least one entry, and each entry must be one
-  object identifier and one `GeneralName`, with nothing after them. crypto/x509
+  object identifier and one `GeneralName`, with nothing after them. The contents
+  of the name must have the form its tag names (RFC 5280 §4.2.1.6): for example,
+  a URI is an IA5String and an IP address has 4 or 16 bytes. Of an `x400Address`
+  only the encoding of its elements is checked. The syntax of a DNS name, a URI
+  or an email address is not checked, and an empty one is accepted. crypto/x509
   accepts some certificates that break this rule.
 - **It comes before the revocation check.** A certificate it refuses is not
   looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes
