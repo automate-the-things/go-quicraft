@@ -97,7 +97,7 @@ nothing else, never by its address.
 // Observer: replicates and serves reads, does not vote.
 err := host.SyncRequestAddObserverWithIdentity(ctx, shardID, id, addr, identity, m.ConfigChangeID)
 
-// Witness: votes, stores no log data, cannot propose or serve reads.
+// Witness: votes, stores no application commands, cannot propose or serve reads.
 err = host.SyncRequestAddWitnessWithIdentity(ctx, shardID, id, addr, identity, m.ConfigChangeID)
 ```
 
@@ -110,9 +110,10 @@ Choose by what you want:
 
 - An **observer** is a read replica or a warm standby. It costs a full copy of
   the log.
-- A **witness** is a tiebreaker. It stores no log data, so it is cheap to run, and it
-  lets a two-node cluster elect. Proposing to a witness or reading from one
-  returns `ErrInvalidOperation`. A witness counts toward the commit quorum
+- A **witness** is a tiebreaker. It stores no application commands, only
+  the index and term of those entries (membership entries are stored whole), so
+  it is cheap to run, and it lets a two-node cluster elect. Proposing to a
+  witness or reading from one returns `ErrInvalidOperation`. A witness counts toward the commit quorum
   without storing the payload, so a commit can rest on one full copy of it,
   the leader's, when the other full replicas lag. Losing that one copy for good
   loses the entry.
@@ -285,7 +286,7 @@ hold for the current membership; reshape the membership first, then tighten.
 m, err := host.SyncGetShardMembership(ctx, shardID)
 // m.Nodes              voting members
 // m.Observers          non-voting replicas
-// m.Witnesses          voting, log-less replicas
+// m.Witnesses          voting replicas that store no application commands
 // m.Removed            replica IDs that have been removed
 // m.Identities         committed node identity per replica
 // m.RemovedIdentities  identities banned from the shard
