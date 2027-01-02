@@ -27,6 +27,42 @@ Per-feature design lives in the other folders:
 [memory-enclave](../memory-enclave/architecture.md),
 [observability](../observability/architecture.md).
 
+## The stack
+
+go-quicraft is a library: the application embeds it and supplies the state
+machines. In the product stack, go-qrdb is the one project that embeds it. An
+arrow points from a user to what it builds on.
+
+```
++---------------------------------------------------------------------+
+|  Application                                                        |
+|                                                                     |
+|  its state machines: in-memory, concurrent or on-disk (pkg/sm)      |
++---------------------------------------------------------------------+
+                                   |
+                                   v
++---------------------------------------------------------------------+
+|  go-quicraft: one Host with many Raft shards                        |
+|                                                                     |
+|  Raft | QUIC transport | WAL | snapshots | seal barrier | metrics   |
++---------------------------------------------------------------------+
+                                   |
+                                   v
++---------------------------------------------------------------------+
+|  go-enclave                protected memory for keys and plaintext  |
+|  quic-go                   QUIC                                     |
+|  golang.org/x/crypto       ciphers, key derivation, OCSP            |
+|  prometheus/client_golang  metrics                                  |
+|  golang/snappy             compression                              |
+|  cespare/xxhash            checksums                                |
+|  golang.org/x/sys          file locks, socket options, CPU features |
+|  golang.org/x/sync         one dial for concurrent callers          |
++---------------------------------------------------------------------+
+```
+
+The lowest box lists the direct requirements of `go.mod` that the library
+imports. The other direct requirements are for tests only.
+
 ## System overview
 
 QuicRaft (`github.com/jeremyhahn/go-quicraft`) is a multi-group Raft consensus

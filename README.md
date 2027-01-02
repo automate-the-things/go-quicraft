@@ -348,7 +348,9 @@ has its own folder. Its documents are drawn from `architecture.md`,
 not written. Good places to start:
 
 - [docs/multi-group-host/architecture.md](docs/multi-group-host/architecture.md):
-  the system overview and the `Host`
+  the system overview and the `Host`. Its
+  [stack diagram](docs/multi-group-host/architecture.md#the-stack) shows what
+  go-quicraft builds on
 - [docs/state-machines/user.md](docs/state-machines/user.md): writing a state
   machine
 - [docs/multi-group-host/user.md](docs/multi-group-host/user.md): deploying and
