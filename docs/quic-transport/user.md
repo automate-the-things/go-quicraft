@@ -31,6 +31,25 @@ Each node's leaf must:
 3. Not cover any other member's host. `StartShard` refuses to start when your
    leaf covers another member's host, and a peer whose leaf covers yours is
    refused at connection setup. Wildcard and shared certificates do not work.
+4. Not contradict itself about revocation. A certificate with the `noRevAvail`
+   extension must not also have the CA flag, a CRL distribution point, a
+   freshest-CRL extension or an OCSP location: RFC 9608 makes that certificate
+   invalid, and the other nodes refuse it. This holds without
+   `RevocationConfig` too, and for intermediate certificates.
+
+Earlier versions accepted a certificate that breaks rule 4. Look at each leaf and
+intermediate certificate before you upgrade:
+
+```sh
+openssl x509 -noout -text -in cert.pem
+```
+
+If the output has `X509v3 No Revocation Available` (an older OpenSSL prints
+`2.5.29.56`), it must not have `CA:TRUE`, `X509v3 CRL Distribution Points`,
+`X509v3 Freshest CRL`, or an `OCSP` entry under `Authority Information Access`.
+If it does, re-issue the certificate without one of the two, on the same key. Do
+that before the first node is upgraded, because an upgraded node refuses the old
+certificate.
 
 ```go
 cfg.TransportConfig.MTLSConfig = &config.MTLSConfig{
@@ -577,7 +596,10 @@ per node naming only that node's host.
 **Handshake failures between two nodes that both have valid certificates.** In
 order of likelihood: the SAN does not cover the address being dialed; the
 nodes were issued by different CAs and only one bundle was distributed; or one
-leaf covers the other node's host, which is refused deliberately.
+leaf covers the other node's host, which is refused deliberately. An error that
+names the `noRevAvail` extension means the peer's certificate contradicts itself
+about revocation; the other side of that connection sees only the TLS alert
+`bad certificate`. See the certificate rules under the first task.
 
 **Connections refused right after enabling revocation.** That is the
 fail-closed default. A CRL path that does not exist, or an OCSP responder that
