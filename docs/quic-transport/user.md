@@ -31,6 +31,25 @@ Each node's leaf must:
 3. Not cover any other member's host. `StartShard` refuses to start when your
    leaf covers another member's host, and a peer whose leaf covers yours is
    refused at connection setup. Wildcard and shared certificates do not work.
+4. Not contradict itself about revocation. A certificate with the `noRevAvail`
+   extension must not also have the CA flag, a CRL distribution point, a
+   freshest-CRL extension or an OCSP location: RFC 9608 makes that certificate
+   invalid, and the other nodes refuse it. This holds without
+   `RevocationConfig` too, and for intermediate certificates.
+
+Earlier versions accepted a certificate that breaks rule 4. Look at each leaf and
+intermediate certificate before you upgrade:
+
+```sh
+openssl x509 -noout -text -in cert.pem
+```
+
+If the output has `X509v3 No Revocation Available` (an older OpenSSL prints
+`2.5.29.56`), it must not have `CA:TRUE`, `X509v3 CRL Distribution Points`,
+`X509v3 Freshest CRL`, or an `OCSP` entry under `Authority Information Access`.
+If it does, re-issue the certificate without one of the two, on the same key. Do
+that before the first node is upgraded, because an upgraded node refuses the old
+certificate.
 
 ```go
 cfg.TransportConfig.MTLSConfig = &config.MTLSConfig{
@@ -351,13 +370,16 @@ own one sent back to you, can pass.
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
-- **Stay well inside the dial timeout.** The whole exchange shares one
-  5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
-  `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
-  another. A signer that takes more than about 2.5 seconds refuses every peer
-  (`PeerVerificationTimedOut`). With a `PeerAuthenticator` both ends' `Begin`,
-  `Request`, `Authenticate` and `Verify` share that same timeout, over two
-  round trips. A node that restarts makes one proof, or one request and one
+- **Stay well inside the dial timeout.** Each end has a 5-second timeout of its
+  own. The dialer's starts with the dial and covers everything: the handshake,
+  the dialer's `Prove`, the acceptor's `Verify`, the acceptor's `Prove` and the
+  dialer's `Verify`, one after another. The acceptor's starts when it accepts
+  the connection, after the handshake, and covers the same calls except the
+  dialer's `Verify`. A signer that takes more than about 2.5 seconds refuses
+  every peer (`PeerVerificationTimedOut`). With a `PeerAuthenticator` the
+  dialer's timeout covers both ends' `Begin`, `Request`, `Authenticate` and
+  `Verify`, over two round trips, and the acceptor's covers all of them except
+  the dialer's `Verify`. A node that restarts makes one proof, or one request and one
   authenticator, for each peer in each direction at once, so measure your hook
   under that load.
 - **Checked once per connection.** A proof is not checked again while the
@@ -369,7 +391,9 @@ own one sent back to you, can pass.
 - **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
   fires; each event carries a `*quicraft.PeerVerificationError` naming the
   peer, the direction, the reason and the hook's own error. The peer is told
-  only that it was refused.
+  only that it was refused. The dialer's `Verify` is the last call, after the
+  acceptor has accepted the dialer: when it refuses, the event fires on the
+  dialer only, and the acceptor sees the connection close.
 
 `NewHost` refuses a nil hook (`ErrNilPeerVerifier`,
 `ErrNilPeerAuthenticator`), both hooks together (`ErrPeerHookConflict`) and a
@@ -577,7 +601,10 @@ per node naming only that node's host.
 **Handshake failures between two nodes that both have valid certificates.** In
 order of likelihood: the SAN does not cover the address being dialed; the
 nodes were issued by different CAs and only one bundle was distributed; or one
-leaf covers the other node's host, which is refused deliberately.
+leaf covers the other node's host, which is refused deliberately. An error that
+names the `noRevAvail` extension means the peer's certificate contradicts itself
+about revocation; the other side of that connection sees only the TLS alert
+`bad certificate`. See the certificate rules under the first task.
 
 **Connections refused right after enabling revocation.** That is the
 fail-closed default. A CRL path that does not exist, or an OCSP responder that
