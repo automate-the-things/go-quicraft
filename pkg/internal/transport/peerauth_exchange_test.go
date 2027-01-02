@@ -1464,6 +1464,134 @@ func TestPeerExchange_RefusedAfterTheLastFrame(t *testing.T) {
 	})
 }
 
+// lastCheckCtx is the context of an acceptor's exchange that lets a test act
+// between the end of the dialer's stream and the acceptor's last check. Once
+// armed, the next Err call runs atCheck first, whose error, if any, is what Err
+// returns from then on. A dialer arms it after it has read the acceptor's last
+// frame and before it ends its stream: every check of a hook call is over then,
+// so that Err call is the last check.
+type lastCheckCtx struct {
+	context.Context
+	armed   atomic.Bool
+	once    sync.Once
+	atCheck func() error
+	err     error
+}
+
+func (c *lastCheckCtx) Err() error {
+	if c.armed.Load() {
+		c.once.Do(func() { c.err = c.atCheck() })
+		if c.err != nil {
+			return c.err
+		}
+	}
+	return c.Context.Err()
+}
+
+// TestPeerExchange_EndedAtTheLastCheck: the acceptor has read a clean end of the
+// dialer's stream, and only then the dialer closes the connection or the
+// deadline passes, before the acceptor makes its last check. As in the
+// transport, the acceptor's context ends with the connection. A refusal by the
+// dialer is the dialer's to report, as it is before the end of the stream; the
+// connection it closed gives the acceptor no stream, not even one opened before
+// the close. Every other end is reported as what it is.
+func TestPeerExchange_EndedAtTheLastCheck(t *testing.T) {
+	cases := []struct {
+		name     string
+		closes   bool // the dialer closes with code at the check, else the deadline passes
+		code     quic.ApplicationErrorCode
+		trailing bool // a byte follows the dialer's last frame
+		check    func(t *testing.T, err error)
+	}{
+		{name: "the dialer refuses", closes: true, code: QUICErrPeerProof, check: func(t *testing.T, err error) {
+			if err != nil {
+				t.Fatalf("acceptor: %v, want no failure of its own", err)
+			}
+		}},
+		{name: "the dialer stops", closes: true, code: QUICErrShutdown, check: func(t *testing.T, err error) {
+			if !errors.Is(err, errPeerProofConnLost) {
+				t.Fatalf("acceptor: %v, want errPeerProofConnLost", err)
+			}
+		}},
+		{name: "the deadline passes", check: func(t *testing.T, err error) {
+			wantReason(t, "acceptor", err, PeerVerificationTimedOut)
+		}},
+		{name: "the deadline passes after a malformed end", trailing: true, check: func(t *testing.T, err error) {
+			wantReason(t, "acceptor", err, PeerVerificationNoProof)
+			if !errors.Is(err, errPeerProofTrailing) {
+				t.Fatalf("acceptor: %v, want errPeerProofTrailing", err)
+			}
+		}},
+	}
+	for _, v := range exchangeVersions() {
+		for _, tc := range cases {
+			t.Run(v.name+"/"+tc.name, func(t *testing.T) {
+				last := &lastCheckCtx{}
+				atCheck := make(chan struct{})
+				dial := func(ctx context.Context, conn *quic.Conn) error {
+					return scripted(true, func(s *quic.Stream) error {
+						if err := v.frames(s, true); err != nil {
+							return err
+						}
+						if tc.closes {
+							// A stream the acceptor must not be handed.
+							early, err := conn.OpenStreamSync(ctx)
+							if err != nil {
+								return err
+							}
+							if err := WriteFrame(early, []byte("raft"), FlagNone); err != nil {
+								return err
+							}
+						}
+						last.armed.Store(true)
+						if tc.trailing {
+							if _, err := s.Write([]byte{0}); err != nil {
+								return err
+							}
+						}
+						if err := s.Close(); err != nil || !tc.closes {
+							return err
+						}
+						select {
+						case <-atCheck:
+							return conn.CloseWithError(tc.code, closeReasonRedacted)
+						case <-ctx.Done():
+							return fmt.Errorf("the acceptor made no last check: %w", ctx.Err())
+						}
+					})(ctx, conn)
+				}
+				accept := func(_ context.Context, conn *quic.Conn) error {
+					ctx, cancel := context.WithTimeout(conn.Context(), 10*time.Second)
+					defer cancel()
+					last.Context = ctx
+					last.atCheck = func() error {
+						close(atCheck)
+						if !tc.closes {
+							return context.DeadlineExceeded
+						}
+						<-ctx.Done() // ends with the connection
+						return nil
+					}
+					err := v.real(false)(last, conn)
+					if tc.closes {
+						streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						if _, serr := conn.AcceptStream(streamCtx); !isConnectionClosed(serr) {
+							t.Errorf("a stream of the closed connection: err = %v, want its close", serr)
+						}
+					}
+					return err
+				}
+				dErr, aErr := runExchange(t, 10*time.Second, dial, accept)
+				if dErr != nil {
+					t.Fatalf("dialer: %v (acceptor: %v)", dErr, aErr)
+				}
+				tc.check(t, aErr)
+			})
+		}
+	}
+}
+
 // strangers returns two nodes whose hooks refuse each other, the hook of the
 // first, and the error of its dial to the second.
 func strangers(t *testing.T) (hook *testAuthenticator, d, a *peerNode, err error) {
