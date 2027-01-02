@@ -309,7 +309,9 @@ func (dm *DiskMonitor) drain() {
 // clears the draining mark on the way out: drain's loop is gone then, and with
 // the mark left set the monitor's later callbacks would be queued and never
 // run. The callbacks still queued stay queued for the next drain. A panic is
-// not recovered, so it reaches the caller that took the sample.
+// not recovered, so it reaches the caller that runs the drain. That need not be
+// the caller whose sample queued fn: a sample that finds a drain at work queues
+// its callbacks and returns.
 func (dm *DiskMonitor) runCallback(fn func()) {
 	returned := false
 	defer func() {
