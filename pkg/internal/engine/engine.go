@@ -1049,10 +1049,9 @@ func (e *Engine) FailShard(node *Node, err error) bool {
 }
 
 // SetSender replaces the message sender on the engine, all step
-// workers, and all commit workers. This is used during Host
-// initialization when the transport is created after the engine (to
-// break a circular dependency). Must be called before Start; it panics
-// once Start has been called, even after Stop.
+// workers, and all commit workers. The Host does not use it: it creates
+// the transport first and passes the sender to NewEngine. Must be called
+// before Start; it panics once Start has been called, even after Stop.
 func (e *Engine) SetSender(sender MessageSender) {
 	if e.started.Load() {
 		panic("engine: SetSender called after Start")
