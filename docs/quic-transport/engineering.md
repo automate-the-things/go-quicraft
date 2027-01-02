@@ -360,8 +360,10 @@ carries the messages and never reads them:
   `Request` and sends its own. Before those calls it checks only the framing of
   the first frame: the header, the length, the version byte and that a request
   is there. A peer whose first frame fails that check costs it no hook call; a
-  well-framed request of any content costs it `Begin` and `Request`. The dialer
-  calls `Authenticate` with the acceptor's request and sends its authenticator.
+  well-framed request of any content costs it `Begin` and, only when `Begin`
+  returned without an error and the exchange has time left, `Request`. The
+  dialer calls `Authenticate` with the acceptor's request and sends its
+  authenticator.
   The acceptor calls `Verify`. Its hook gets the dialer's request only after
   that call returned nil, as the argument of `Authenticate`, and the result is
   sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.

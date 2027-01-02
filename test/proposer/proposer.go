@@ -148,6 +148,15 @@ const retryInterval = 20 * time.Millisecond
 // ErrTimeout, reporting leadership churn as a slow shard.
 const minAttempt = 200 * time.Millisecond
 
+// now is the clock drive measures the budget of each attempt with. It is a
+// variable so that the unit tests can set the time; nothing else assigns it.
+var now = time.Now
+
+// proposeOnce is the single attempt of Try and TryWith. It is a variable so that
+// the unit tests can refuse an attempt of the exported functions without a
+// cluster; nothing else assigns it.
+var proposeOnce = Once
+
 // ToLeader proposes cmd to whichever replica leads shardID at the moment of the
 // call, waits for the entry to commit, and fails the test on any error.
 //
@@ -199,7 +208,7 @@ func Try(
 ) (quicraft.RequestResult, error) {
 	return driveProposal(resolve, shardID, timeout,
 		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
-			return Once(h, shardID, cmd, budget)
+			return proposeOnce(h, shardID, cmd, budget)
 		})
 }
 
@@ -247,7 +256,7 @@ func TryWith(
 ) (quicraft.RequestResult, error) {
 	return drive(resolve, shardID, timeout, retryable,
 		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
-			return Once(h, shardID, cmd, budget)
+			return proposeOnce(h, shardID, cmd, budget)
 		})
 }
 
@@ -268,7 +277,7 @@ func drive[T any](
 	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
 ) (T, error) {
 	var zero T
-	deadline := time.Now().Add(timeout)
+	deadline := now().Add(timeout)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	expiry := time.NewTimer(timeout)
@@ -282,7 +291,7 @@ func drive[T any](
 
 	for {
 		if h := resolve(shardID); h != nil {
-			remaining := time.Until(deadline)
+			remaining := deadline.Sub(now())
 			if remaining < minAttempt {
 				return zero, lastErr
 			}
@@ -512,14 +521,22 @@ func IsNotLeaderRejection(err error) bool {
 }
 
 // proposalRefusal is the Retryable of Try and ToLeader: the not-leader
-// rejection, or ErrTransferInProgress. The package doc says why a leadership
-// transfer is a reason to ask again. The leader gives the second one before the
-// entry enters its log, so the retry cannot apply the command twice.
+// rejection, or the ErrTransferInProgress of a leader that refused the command.
+// The package doc says why a leadership transfer is a reason to ask again.
+//
+// The two differ when the command may already be applied
+// (quicraft.MaybeApplied). A leader refuses with ErrTransferInProgress before
+// the entry enters its log, so an ErrTransferInProgress in that form is no
+// refusal: it comes from somewhere else, such as the state machine that ran the
+// command, and it reaches the caller. A not-leader rejection in that form is
+// retried on purpose, so that retry can apply the command twice; Try says why
+// the suites accept it.
 //
 // Deliberately NARROW: every other error is a real result and must reach the
 // test.
 func proposalRefusal(err error) bool {
-	return IsNotLeaderRejection(err) || errors.Is(err, quicraft.ErrTransferInProgress)
+	return IsNotLeaderRejection(err) ||
+		(errors.Is(err, quicraft.ErrTransferInProgress) && !quicraft.MaybeApplied(err))
 }
 
 // readRefusal is the Retryable of the re-resolving read loops, TryRead and
