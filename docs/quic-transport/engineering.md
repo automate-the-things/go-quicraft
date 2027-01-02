@@ -359,11 +359,14 @@ carries the messages and never reads them:
   completed handshake, reads that frame, and only then calls `Begin` and
   `Request` and sends its own. Before those calls it checks only the framing of
   the first frame: the header, the length, the version byte and that a request
-  is there. A peer whose first frame fails that check costs it no hook call; a
-  well-framed request of any content costs it `Begin` and, only when `Begin`
-  returned without an error and the exchange has time left, `Request`. The
-  dialer calls `Authenticate` with the acceptor's request and sends its
-  authenticator.
+  is there. A peer whose first frame fails that check costs it no hook call. A
+  well-framed request, whatever its content, is needed for `Begin` but is not
+  enough: the exchange must still be running, and one of the hook slots (see
+  Bounds below) must come free before its deadline. Otherwise the peer costs no
+  hook call either. `Request` follows only when `Begin` returned an
+  authentication without an error and in time, and it needs a free slot and
+  time left again. The dialer calls `Authenticate` with the acceptor's request
+  and sends its authenticator.
   The acceptor calls `Verify`. Its hook gets the dialer's request only after
   that call returned nil, as the argument of `Authenticate`, and the result is
   sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.
