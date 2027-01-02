@@ -84,37 +84,62 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		}
 	})
 
-	// Release waits for wg, where each bridge is registered, before it releases
-	// the inner request. The test holds one more count, and synctest.Wait
-	// returns when Release can go no further: it is blocked on wg, and whatever
-	// it does before that wait is done. The inner ResultC is nil once the inner
-	// request is released.
-	synctest.Test(t, func(t *testing.T) {
-		pool := quicraft.NewRequestStatePool()
-		inner := pool.Get().(*quicraft.RequestState)
-		rs := WrapRequestState(inner, false)
-		rs.wg.Add(1)
-		var returned atomic.Bool
-		go func() {
-			rs.Release()
-			returned.Store(true)
-		}()
-		synctest.Wait()
-		if returned.Load() {
-			t.Error("Release returned while a goroutine was still registered on wg")
-		}
-		if inner.ResultC() == nil {
-			t.Error("Release released the inner request while a goroutine was still registered on wg")
-		}
-		rs.wg.Done()
-		synctest.Wait()
-		if !returned.Load() {
-			t.Error("Release did not return after the last goroutine was done")
-		}
-		if inner.ResultC() != nil {
-			t.Error("Release returned without releasing the inner request")
-		}
-	})
+	// Release waits for each bridge before it releases the inner request. Each
+	// case holds one bridge open: a bridge ends on the doneC it was started
+	// with, so Release closes another one and the test closes that of the
+	// bridge. synctest.Wait returns when Release and the bridges can go no
+	// further. The inner ResultC is nil once the inner request is released.
+	for _, tc := range []struct {
+		name string
+		// start returns a wrapper with one bridge that Release does not end,
+		// and the channel that ends it.
+		start func(inner *quicraft.RequestState) (*RequestState, chan struct{})
+	}{
+		{"apply bridge", func(inner *quicraft.RequestState) (*RequestState, chan struct{}) {
+			rs := WrapRequestState(inner, false)
+			synctest.Wait() // the bridge has read doneC
+			held := rs.doneC
+			rs.doneC = make(chan struct{})
+			return rs, held
+		}},
+		{"ResultC bridge", func(inner *quicraft.RequestState) (*RequestState, chan struct{}) {
+			rs := WrapRequestState(inner, true)
+			synctest.Wait() // the apply bridge has read doneC, and Release ends it
+			applyDone, held := rs.doneC, make(chan struct{})
+			rs.doneC = held
+			rs.ResultC()
+			synctest.Wait()
+			rs.doneC = applyDone
+			return rs, held
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inner := quicraft.NewRequestStatePool().Get().(*quicraft.RequestState)
+				rs, held := tc.start(inner)
+				var returned atomic.Bool
+				go func() {
+					rs.Release()
+					returned.Store(true)
+				}()
+				synctest.Wait()
+				if returned.Load() {
+					t.Error("Release returned while the bridge was still running")
+				}
+				if inner.ResultC() == nil {
+					t.Error("Release released the inner request while the bridge was still running")
+				}
+				close(held)
+				synctest.Wait()
+				if !returned.Load() {
+					t.Error("Release did not return after the bridge had ended")
+				}
+				if inner.ResultC() != nil {
+					t.Error("Release returned without releasing the inner request")
+				}
+			})
+		})
+	}
 }
 
 func TestRequestState_ReleaseWithoutRead_DoesNotStealSuccessorResult(t *testing.T) {
