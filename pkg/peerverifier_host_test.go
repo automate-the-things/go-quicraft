@@ -513,8 +513,18 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 		hosts[i] = h
 	}
 
+	// ownBindings fails when two connections of the host of hook share a binding.
+	ownBindings := func(name string, hook *bindingRecorder) {
+		t.Helper()
+		if sharesBinding(hook.recorded()) {
+			t.Fatalf("two connections of %s share a binding", name)
+		}
+	}
+
 	startAuthenticatedPair(t, 1, hosts[0], hosts[1])
 	waitPairLeader(t, 1, hosts[0], hosts[1])
+	ownBindings("host 0", hooks[0])
+	ownBindings("the original peer", hooks[1])
 	before := append(hooks[0].proved(), hooks[1].proved()...)
 	if len(hooks[0].proved()) == 0 {
 		t.Fatal("host 0 made no proof for its first peer")
@@ -571,6 +581,9 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 	// after the reload only.
 	again := newBindingRecorder(key)
 	hosts[1] = restartSecondMember(t, 1, configs[1], hosts[0], hosts[1], WithPeerVerifier(again))
+	// The first host of the original peer has stopped and starts no more
+	// exchanges, so this covers those between the election and the stop.
+	ownBindings("the original peer", hooks[1])
 	waitPairLeader(t, 1, hosts[0], hosts[1])
 	wantProved("known", again, leafDER(t, leaves[1]))
 
