@@ -196,6 +196,85 @@ func TestSaveState_FirstFailedSyncStopsStore(t *testing.T) {
 	}
 }
 
+// TestSaveState_FailedSyncStopsStoreBeforeResultReceived fails the sync of one
+// shard of a batch, by an error or by an end of its goroutine, while the sync
+// of another one and the goroutine of SaveState are held. The store is stopped
+// although nobody has received the result: a write to a third shard is refused.
+// The stop is logged once, with the cause of the sync that failed first.
+func TestSaveState_FailedSyncStopsStoreBeforeResultReceived(t *testing.T) {
+	errLaterSync := errors.New("simulated failure of a later sync")
+	goexit := &tripOnce{exit: exitGoexit}
+	for _, tc := range []struct {
+		name  string
+		fail  func() error
+		cause error
+	}{
+		{"error", func() error { return errAbnormalFault }, errAbnormalFault},
+		{"Goexit", func() error { goexit.trip(); return nil }, errWriteDidNotReturn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openReplacedDB(t, t.TempDir())
+			defer func() { _ = db.Close() }()
+			var updates []logdb.Update
+			for shardID := uint64(1); shardID <= 3; shardID++ {
+				if err := db.SaveEntries(shardID, 1, abnormalEntries(1, 5, 16)); err != nil {
+					t.Fatalf("SaveEntries: %v", err)
+				}
+				if shardID < 3 {
+					updates = append(updates, logdb.Update{ShardID: shardID, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)})
+				}
+			}
+			release, sent := make(chan struct{}), make(chan struct{})
+			var sentOnce sync.Once
+			db.syncHook = func(stage syncStage) {
+				if stage == syncReceive {
+					<-release
+					return
+				}
+				sentOnce.Do(func() { close(sent) })
+			}
+			hookSegment(db, 1).sync = tc.fail
+			hookSegment(db, 2).sync = func() error {
+				<-release
+				return errLaterSync
+			}
+			var stops atomic.Int64
+			setLogHook(t, func(msg string) {
+				if strings.HasPrefix(msg, msgStoreStopped) {
+					stops.Add(1)
+				}
+			})
+
+			var saveErr error
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				saveErr = db.SaveState(updates)
+			}()
+			letGo := sync.OnceFunc(func() { close(release) })
+			defer func() {
+				letGo()
+				<-ended
+			}()
+			runAbnormal(t, "the failed sync", func() { <-sent })
+			if err := db.SaveEntries(3, 1, abnormalEntries(6, 6, 16)); !errors.Is(err, ErrDBPoisoned) {
+				t.Errorf("SaveEntries on a third shard = %v, want ErrDBPoisoned", err)
+			}
+			if n := stops.Load(); n != 0 {
+				t.Errorf("the stop was logged %d times with SaveState held, want 0", n)
+			}
+			letGo()
+			runAbnormal(t, "SaveState", func() { <-ended })
+			if n := stops.Load(); n != 1 {
+				t.Errorf("the stop was logged %d times, want 1", n)
+			}
+			if !errors.Is(saveErr, ErrDBPoisoned) || !errors.Is(saveErr, tc.cause) {
+				t.Errorf("SaveState = %v, want ErrDBPoisoned and %v", saveErr, tc.cause)
+			}
+		})
+	}
+}
+
 // syncMetricsEntry returns entry index of term 1 with a cmdLen-byte command.
 func syncMetricsEntry(index uint64, cmdLen int) logdb.Entry {
 	cmd := make([]byte, cmdLen)
