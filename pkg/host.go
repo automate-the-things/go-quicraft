@@ -4768,7 +4768,10 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		// Both are wired after creation below. The transport is started
 		// last (after all wiring) so no messages arrive before the
 		// handler's engine and host fields are fully initialized.
-		msgHandler = &hostMessageHandler{admitEntry: options.memberAdmission.Entry}
+		msgHandler = &hostMessageHandler{
+			admitEntry:  options.memberAdmission.Entry,
+			admitLeader: options.memberAdmission.Leader,
+		}
 		// Outbound traffic is held to the identity membership binds to the
 		// replica it is for, as inbound senders are (see replicaIdentity).
 		trCfg.ReplicaIdentity = msgHandler.replicaIdentity

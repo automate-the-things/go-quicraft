@@ -38,6 +38,30 @@ type MemberAdmission struct {
 	// on another goroutine, so the error must not refer to the Command it was
 	// asked about.
 	Entry func(ForwardedEntry) error
+
+	// Leader is asked about each message of another member that only a candidate
+	// or a leader sends, and about any message whose term is above the one this
+	// replica is in. A non-nil error, a panic or a runtime.Goexit drops that
+	// message: it raises no term, gets no vote, and the member is not followed.
+	// A snapshot is refused before anything of it is stored. The member is not
+	// told.
+	//
+	// It is never asked about this host's own messages, nor about a follower's
+	// answer at or below this replica's term. It can be asked more than once
+	// about one snapshot.
+	//
+	// It must admit every member that is a voter or is about to be one. A shard
+	// whose only electable member is refused has no leader until the answer
+	// changes. The messages it guards are also the only ones that can tell a
+	// replica that lags who the sender is, so it answers from the certificate or
+	// from fixed configuration, and not from Role alone or from other state the
+	// shard replicates.
+	//
+	// Heartbeats pass through it, and the receive path waits for it: it must
+	// answer from memory, must not wait, and must not call this Host. The Error
+	// method of the error it returns is called for the log, later and on another
+	// goroutine.
+	Leader func(LeadershipClaim) error
 }
 
 // ForwardedEntry is an entry another member sent this host to have it appended
@@ -72,6 +96,27 @@ type ForwardedEntry struct {
 	Command []byte
 }
 
+// LeadershipClaim is a message or a snapshot by which another member acts as a
+// candidate or as the leader of a shard, or could raise the shard's term here.
+type LeadershipClaim struct {
+	// ShardID is the shard the message is for.
+	ShardID uint64
+
+	// ReplicaID is the member that sent the message. The host has checked it
+	// against the node identity of the connection.
+	ReplicaID uint64
+
+	// Role is the sender's role in a configuration this replica has applied, or
+	// ReplicaRoleUnknown, as for ForwardedEntry.Role. It is information only and
+	// can lag: this replica may not have the change that promoted the sender,
+	// and a change it has just applied shows after a tenth of a second at most.
+	Role ReplicaRole
+
+	// Peer is the leaf certificate the transport verified on the connection the
+	// message came on. It is shared with the transport: read it only.
+	Peer *x509.Certificate
+}
+
 // EntryKind says what a forwarded entry does. A later release may add a kind,
 // so a check refuses one it does not know.
 type EntryKind string
@@ -101,6 +146,33 @@ type checkPanicError struct{ value any }
 
 func (e checkPanicError) Error() string {
 	return fmt.Sprintf("the check panicked: %v", e.value)
+}
+
+// leadershipClass says which messages of a type the Leader check is asked about.
+// The zero value is no class: such a message is asked about, and
+// TestMemberAdmission_EveryMessageTypeHasAClass fails.
+type leadershipClass uint8
+
+const (
+	// claimByTerm is for what a follower sends, and for what only this host
+	// itself may send: asked about when its term is above this replica's.
+	claimByTerm leadershipClass = iota + 1
+	// claimAlways is for what only a candidate or a leader sends.
+	claimAlways
+	// claimWhenMemoryFull is for RateLimit, which is a leader's message in one
+	// form and a follower's in the other.
+	claimWhenMemoryFull
+)
+
+// leadershipClasses holds the class of each message type.
+var leadershipClasses = [...]leadershipClass{}
+
+// leadershipClassOf returns the class of a message type, and 0 for none.
+func leadershipClassOf(msgType uint64) leadershipClass {
+	if msgType >= uint64(len(leadershipClasses)) {
+		return 0
+	}
+	return leadershipClasses[msgType]
 }
 
 // forwardedEntryKind returns the kind of a forwarded entry, and false for an

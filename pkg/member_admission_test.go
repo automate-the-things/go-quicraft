@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,7 +50,21 @@ func refuseCommands(cmds ...[]byte) func(ForwardedEntry) error {
 type memberCheckCluster struct {
 	*observerCluster
 	checks  map[uint64]*admissionRecorder // by replica ID
-	refused refusalCounter                // of all hosts
+	claims  map[uint64]*claimRecorder     // by replica ID
+	refused checkRefusals                 // of all hosts
+}
+
+// checkRefusals counts what the checks refused: entries, and claims.
+type checkRefusals struct {
+	refusalCounter
+	claims atomic.Int64
+}
+
+func (c *checkRefusals) IncUnauthorizedMessageDropped(shardID, from uint64, reason string) {
+	if reason == dropRefusedLeader {
+		c.claims.Add(1)
+	}
+	c.refusalCounter.IncUnauthorizedMessageDropped(shardID, from, reason)
 }
 
 // newCheckedCluster starts a memberCheckCluster whose checks all answer with
@@ -689,4 +706,447 @@ func TestMemberAdmission_EmptyAdmissionChangesNothing(t *testing.T) {
 		t.Fatalf("SyncPropose on the observer: %v", err)
 	}
 	c.waitInEveryLog(cmd)
+}
+
+// claimRecorder is a Leader check that keeps what it was asked.
+type claimRecorder struct {
+	// decide answers the check; nil admits every claim.
+	decide func(LeadershipClaim) error
+
+	mu    sync.Mutex
+	asked []LeadershipClaim
+}
+
+func (r *claimRecorder) check(c LeadershipClaim) error {
+	r.mu.Lock()
+	r.asked = append(r.asked, c)
+	r.mu.Unlock()
+	if r.decide == nil {
+		return nil
+	}
+	return r.decide(c)
+}
+
+// of returns the claims of replica from.
+func (r *claimRecorder) of(from uint64) []LeadershipClaim {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []LeadershipClaim
+	for _, c := range r.asked {
+		if c.ReplicaID == from {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// refuseObserver refuses every claim of the observer.
+func refuseObserver(c LeadershipClaim) error {
+	if c.ReplicaID == observerID {
+		return errAdmissionRefused
+	}
+	return nil
+}
+
+// newClaimCheckedCluster starts a memberCheckCluster whose hosts all answer
+// claims with decide.
+func newClaimCheckedCluster(t *testing.T, decide func(LeadershipClaim) error) *memberCheckCluster {
+	t.Helper()
+	claims := make(map[uint64]*claimRecorder, 4)
+	for id := uint64(1); id <= 4; id++ {
+		claims[id] = &claimRecorder{decide: decide}
+	}
+	c := newMemberCheckCluster(t, config.NoCompression, func(id uint64) MemberAdmission {
+		return MemberAdmission{Leader: claims[id].check}
+	})
+	c.claims = claims
+	return c
+}
+
+// leadership returns the leader and the term replica id knows.
+func (c *memberCheckCluster) leadership(id uint64) (leader, term uint64) {
+	c.t.Helper()
+	leader, term, _, err := c.host(id).LeaderIDAndTerm(observerShard)
+	if err != nil {
+		c.t.Fatalf("LeaderIDAndTerm[%d]: %v", id, err)
+	}
+	return leader, term
+}
+
+// requireRefused sends to each replica of to, over the observer's own
+// connection, the messages build returns for the shard's term. It requires every
+// one to be refused by the Leader check, every replica to follow the same leader
+// in the same term as before, and the shard to commit.
+func (c *memberCheckCluster) requireRefused(to []uint64, build func(term uint64) []proto.Message) {
+	c.t.Helper()
+	_, term := c.leadership(memberCheckLeader)
+	var msgs []proto.Message
+	for _, id := range to {
+		for _, msg := range build(term) {
+			msg.ShardID, msg.ReplicaID, msg.From, msg.To = observerShard, observerID, observerID, id
+			msgs = append(msgs, msg)
+		}
+	}
+	before := c.refused.claims.Load()
+	c.host(observerID).transport.Send(msgs)
+
+	moved := func() bool {
+		for id := uint64(1); id <= 4; id++ {
+			if leader, now := c.leadership(id); leader != memberCheckLeader || now != term {
+				return true
+			}
+		}
+		return false
+	}
+	refused := func() int64 { return c.refused.claims.Load() - before }
+	want := int64(len(msgs))
+	waitUntil(memberCheckWait, func() bool { return refused() >= want || moved() })
+	if moved() {
+		c.t.Fatalf("a refused member moved the shard from leader %d at term %d, with %d of %d messages refused",
+			memberCheckLeader, term, refused(), want)
+	}
+	c.settle(fmt.Sprintf("after-claims-%d", before))
+	if moved() {
+		c.t.Errorf("a refused member moved the shard from leader %d at term %d", memberCheckLeader, term)
+	}
+	if got := refused(); got != want {
+		c.t.Errorf("%d messages refused, want %d", got, want)
+	}
+}
+
+// voters are the replicas that vote in a memberCheckCluster.
+var voters = []uint64{1, 2, 3}
+
+// candidateMessages are what a candidate sends for an election above term. The
+// hint is that of a leadership transfer, which a replica answers although it
+// hears from its leader, and the log is newer than every other one.
+func candidateMessages(term uint64) []proto.Message {
+	const newer = 1 << 40
+	return []proto.Message{
+		{Type: proto.RequestPreVote, Term: term + 1, LogIndex: newer, LogTerm: term},
+		{Type: proto.RequestVote, Term: term + 1, LogIndex: newer, LogTerm: term, Hint: observerID},
+	}
+}
+
+// A refused candidate gets the vote of no replica, on disk or in memory.
+func TestMemberAdmission_RefusedCandidateGetsNoVote(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	c.requireRefused(voters, candidateMessages)
+	for _, id := range voters {
+		state, _, err := c.host(id).logdb.ReadState(observerShard, id)
+		if err != nil {
+			t.Fatalf("ReadState[%d]: %v", id, err)
+		}
+		if state.Vote == observerID {
+			t.Errorf("replica %d voted for the refused member in term %d", id, state.Term)
+		}
+	}
+}
+
+// A refused candidate raises no term, however far above it asks.
+func TestMemberAdmission_RefusedCandidateChangesNoTerm(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	for _, above := range []uint64{0, 1, 1000} {
+		c.requireRefused(voters, func(term uint64) []proto.Message { return candidateMessages(term + above) })
+	}
+}
+
+// A refused member is followed by no replica, and what it replicates is in no
+// log.
+func TestMemberAdmission_RefusedLeaderIsNotFollowed(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	log := c.log(memberCheckLeader)
+	last := log[len(log)-1]
+	forged := admissionPut(t, "forged", "1")
+	c.requireRefused(voters, func(term uint64) []proto.Message {
+		var msgs []proto.Message
+		for _, claimed := range []uint64{term, term + 1} {
+			msgs = append(msgs,
+				proto.Message{Type: proto.Heartbeat, Term: claimed},
+				proto.Message{
+					Type: proto.Replicate, Term: claimed, LogIndex: last.Index, LogTerm: last.Term,
+					Entries: []proto.Entry{{Type: proto.EntryNormal, Term: claimed, Index: last.Index + 1, Cmd: forged}},
+				},
+				proto.Message{Type: proto.TimeoutNow, Term: claimed},
+				proto.Message{Type: proto.InstallSnapshot, Term: claimed},
+			)
+		}
+		return msgs
+	})
+	c.requireLogs([][]byte{forged}, nil)
+}
+
+// A refused member's snapshot is refused by its header and by its chunks, and
+// neither the disk nor Raft has anything of it.
+func TestMemberAdmission_RefusedSnapshotStoresNothing(t *testing.T) {
+	eng, host, handler := newRoutingHandlerFixture(t)
+	const shardID, localID, senderID, index = uint64(43), uint64(1), uint64(2), uint64(900)
+	authorizeSnapshotPath(t, eng, host, shardID, localID, senderID)
+	dropped := &snapshotDropRecorder{}
+	host.metrics = dropped
+	node := eng.GetNode(shardID)
+	check := &claimRecorder{decide: func(LeadershipClaim) error { return errAdmissionRefused }}
+	handler.admitLeader = check.check
+
+	results := map[string]error{
+		"header": handler.AuthorizeSnapshot(shardID, localID, senderID, index, authorizeAllSenders),
+		"chunks": handler.HandleSnapshot(verdictTestChunks(shardID, localID, senderID, index), authorizeAllSenders),
+	}
+	for name, err := range results {
+		var unauthorized *UnauthorizedMessageError
+		if !errors.As(err, &unauthorized) {
+			t.Errorf("%s: %v, want an UnauthorizedMessageError", name, err)
+		}
+	}
+	asked := check.of(senderID)
+	if len(asked) != 2 {
+		t.Fatalf("the check was asked %d times, want once for the header and once for the chunks", len(asked))
+	}
+	for _, got := range asked {
+		if got.ShardID != shardID || got.Role != ReplicaRoleVoter {
+			t.Errorf("asked about shard %d, role %q; want shard %d, role %q", got.ShardID, got.Role, shardID, ReplicaRoleVoter)
+		}
+	}
+	if len(dropped.shards) != 2 {
+		t.Errorf("%d snapshot drops counted, want 2", len(dropped.shards))
+	}
+	if _, err := os.Stat(node.SnapshotSaveDir(index)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Stat of the snapshot's directory: %v, want none", err)
+	}
+	if _, err := host.logdb.GetSnapshot(shardID, localID); !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Errorf("GetSnapshot: %v, want none", err)
+	}
+	if term, committed := node.Peer().Term(), node.CommittedIndex(); term != 0 || committed != 0 {
+		t.Errorf("the replica is at term %d, commit index %d; want 0 and 0", term, committed)
+	}
+}
+
+// A member that was promoted leads once the check admits it, and not before: a
+// transfer to it while it is refused leaves the leader in place.
+func TestMemberAdmission_PromotedAndAdmittedMemberLeads(t *testing.T) {
+	var admitted atomic.Bool
+	c := newClaimCheckedCluster(t, func(claim LeadershipClaim) error {
+		if admitted.Load() {
+			return nil
+		}
+		return refuseObserver(claim)
+	})
+	leader := c.host(memberCheckLeader)
+	ctx, cancel := context.WithTimeout(t.Context(), memberCheckWait)
+	defer cancel()
+	if err := leader.SyncRequestAddNodeWithIdentity(ctx, observerShard, observerID,
+		c.host(observerID).RaftAddress(), c.ids[observerID], 0); err != nil {
+		t.Fatalf("promoting the observer: %v", err)
+	}
+	c.settle("promoted")
+
+	_, term := c.leadership(memberCheckLeader)
+	transferCtx, transferCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer transferCancel()
+	// Its result is not what this test is about: the member may campaign and
+	// gets no vote.
+	_ = leader.RequestLeaderTransfer(transferCtx, observerShard, observerID)
+	if !waitUntil(memberCheckWait, func() bool { return c.refused.claims.Load() > 0 }) {
+		t.Fatal("no claim of the promoted member was refused")
+	}
+	c.put("while-refused", "1")
+	for _, id := range voters {
+		if gotLeader, gotTerm := c.leadership(id); gotLeader != memberCheckLeader || gotTerm != term {
+			t.Errorf("replica %d follows %d at term %d while the member is refused, want %d at term %d",
+				id, gotLeader, gotTerm, memberCheckLeader, term)
+		}
+	}
+
+	admitted.Store(true)
+	if !campaignUntilLeader(c.host(observerID), observerShard, memberCheckWait) {
+		t.Fatal("the admitted member never became the leader")
+	}
+	for _, id := range voters {
+		if !waitUntil(memberCheckWait, func() bool { got, _ := c.leadership(id); return got == observerID }) {
+			t.Errorf("replica %d never followed the admitted member", id)
+		}
+		asked := c.claims[id].of(observerID)
+		if len(asked) == 0 {
+			t.Errorf("replica %d did not ask about the promoted member", id)
+			continue
+		}
+		got := asked[len(asked)-1]
+		if got.ShardID != observerShard || got.Role != ReplicaRoleVoter || got.Peer == nil {
+			t.Errorf("replica %d asked about shard %d, role %q, certificate %v; want shard %d, role %q and a certificate",
+				id, got.ShardID, got.Role, got.Peer != nil, observerShard, ReplicaRoleVoter)
+		}
+	}
+}
+
+// A refused member's Quiesce raises no term and takes no leader away.
+func TestMemberAdmission_RefusedQuiesceChangesNoTermAndNoLeader(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	c.requireRefused(voters, func(term uint64) []proto.Message {
+		return []proto.Message{{Type: proto.Quiesce, Term: term}, {Type: proto.Quiesce, Term: term + 1}}
+	})
+}
+
+// A refused member's answer to a read raises no term and takes no leader away.
+func TestMemberAdmission_RefusedReadIndexAnswerChangesNothing(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	c.requireRefused(voters, func(term uint64) []proto.Message {
+		return []proto.Message{
+			{Type: proto.ReadIndexResp, Term: term, LogIndex: 1, Hint: 1},
+			{Type: proto.ReadIndexResp, Term: term + 1, LogIndex: 1, Hint: 1},
+			{Type: proto.ReadIndexResp, Term: term + 1, Hint: 1, Reject: true},
+		}
+	})
+}
+
+// answerTypes are what a follower sends to a leader.
+var answerTypes = []uint64{
+	proto.Propose, proto.ReplicateResp, proto.RequestVoteResp, proto.HeartbeatResp, proto.ReadIndex,
+	proto.RequestPreVoteResp, proto.RateLimit, proto.LeaderExec,
+}
+
+// Raft takes a higher term from a message of any type. A refused member's answer
+// with one leaves the leader leading, whatever the type.
+func TestMemberAdmission_HigherTermInAnAnswerDoesNotDeposeTheLeader(t *testing.T) {
+	c := newClaimCheckedCluster(t, refuseObserver)
+	c.requireRefused([]uint64{memberCheckLeader}, func(term uint64) []proto.Message {
+		msgs := make([]proto.Message, 0, len(answerTypes))
+		for _, msgType := range answerTypes {
+			msgs = append(msgs, proto.Message{Type: msgType, Term: term + 1, Reject: true})
+		}
+		return msgs
+	})
+}
+
+// claimRig is a handler for replica 1 of shard 1, at claimRigTerm, whose Leader
+// check is check. The returned function gives it msg as the observer sends it
+// and returns how many messages the replica got.
+func claimRig(t *testing.T, check func(LeadershipClaim) error) (*recordingDeliverer, *hostMessageHandler, *dropReasonMetrics, func(msg proto.Message) int) {
+	t.Helper()
+	const addr = "10.0.0.4:5000"
+	eng, h, metrics := identityRig(t, proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000", 2: "10.0.0.2:5000"},
+		Observers:  map[uint64]string{observerID: addr},
+		Identities: map[uint64]string{1: "spki:one", 2: "spki:two", observerID: "spki:four"},
+	})
+	if err := eng.node.Peer().Handle(proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1, Term: claimRigTerm}); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if term := eng.node.Peer().Term(); term != claimRigTerm {
+		t.Fatalf("the replica is at term %d, want %d", term, claimRigTerm)
+	}
+	h.admitLeader = check
+	return eng, h, metrics, func(msg proto.Message) int {
+		t.Helper()
+		msg.ShardID, msg.From, msg.To = 1, observerID, 1
+		before := len(eng.delivered)
+		if err := h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{msg}}, certCoveringAs("spki:four", addr)); err != nil {
+			t.Fatalf("HandleMessage: %v", err)
+		}
+		return len(eng.delivered) - before
+	}
+}
+
+const claimRigTerm uint64 = 5
+
+// What a follower sends is asked about when its term is above the replica's and
+// at no other time. What only a candidate or a leader sends is always asked
+// about.
+func TestMemberAdmission_AnswersAtTheCurrentTermAreNotAsked(t *testing.T) {
+	check := &claimRecorder{}
+	_, _, _, send := claimRig(t, check.check)
+	requireAskedFor := func(msg proto.Message, want bool) {
+		t.Helper()
+		before := len(check.of(observerID))
+		send(msg)
+		if got := len(check.of(observerID)) - before; (got == 1) != want || got > 1 {
+			t.Errorf("%s at term %d, hint %d: asked %d times, want asked %v",
+				proto.MessageTypeName(msg.Type), msg.Term, msg.Hint, got, want)
+		}
+	}
+	for _, msgType := range answerTypes {
+		requireAskedFor(proto.Message{Type: msgType, Term: claimRigTerm - 1}, false)
+		requireAskedFor(proto.Message{Type: msgType, Term: claimRigTerm}, false)
+		requireAskedFor(proto.Message{Type: msgType, Term: claimRigTerm + 1}, true)
+	}
+	for _, msgType := range []uint64{
+		proto.RequestPreVote, proto.RequestVote, proto.Replicate, proto.Heartbeat, proto.InstallSnapshot,
+		proto.TimeoutNow, proto.Quiesce, proto.ReadIndexResp, proto.LeaderExecResp,
+	} {
+		for _, term := range []uint64{claimRigTerm - 1, claimRigTerm, claimRigTerm + 1} {
+			requireAskedFor(proto.Message{Type: msgType, Term: term}, true)
+		}
+	}
+	// The report a leader alone sends: its log memory is full.
+	requireAskedFor(proto.Message{Type: proto.RateLimit, Term: claimRigTerm, Hint: math.MaxUint64}, true)
+}
+
+// Every message type is in the table of classes. A type that is not would be
+// asked about at any term.
+func TestMemberAdmission_EveryMessageTypeHasAClass(t *testing.T) {
+	known := uint64(0)
+	for msgType := uint64(0); msgType < 1024; msgType++ {
+		if strings.HasPrefix(proto.MessageTypeName(msgType), "Unknown(") {
+			if leadershipClassOf(msgType) != 0 {
+				t.Errorf("message type %d has a class and no name", msgType)
+			}
+			continue
+		}
+		known++
+		if leadershipClassOf(msgType) == 0 {
+			t.Errorf("%s has no class in leadershipClasses", proto.MessageTypeName(msgType))
+		}
+	}
+	if known < 30 {
+		t.Errorf("only %d message types have a name", known)
+	}
+}
+
+// A Leader check that does not end normally refuses the message and no other.
+func TestMemberAdmission_AbnormalEndRefusesOneClaim(t *testing.T) {
+	for name, end := range abnormalEndings {
+		t.Run(name, func(t *testing.T) {
+			ending := true
+			_, _, metrics, send := claimRig(t, func(LeadershipClaim) error {
+				if ending {
+					return end()
+				}
+				return nil
+			})
+			heartbeat := proto.Message{Type: proto.Heartbeat, Term: claimRigTerm + 1}
+			if got := send(heartbeat); got != 0 {
+				t.Errorf("%d messages delivered, want none", got)
+			}
+			if reason := metrics.lastReason(); reason != "refused_leader" {
+				t.Errorf("drop reason %q, want refused_leader", reason)
+			}
+			ending = false
+			if got := send(heartbeat); got != 1 {
+				t.Errorf("%d messages delivered after the check admitted one, want 1", got)
+			}
+		})
+	}
+}
+
+// The Leader check is not asked about a sender the configuration does not bind
+// to the connection, and a refused message teaches the host no address.
+func TestMemberAdmission_ClaimIsAskedAfterTheSenderBinding(t *testing.T) {
+	check := &claimRecorder{decide: func(LeadershipClaim) error { return errAdmissionRefused }}
+	eng, h, metrics, send := claimRig(t, check.check)
+	forged := proto.Message{Type: proto.RequestVote, ShardID: 1, From: 2, To: 1, Term: claimRigTerm + 1}
+	if err := h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{forged}},
+		certCoveringAs("spki:four", "10.0.0.4:5000")); err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if reason := metrics.lastReason(); reason != dropIdentityMismatch {
+		t.Errorf("drop reason %q, want %s", reason, dropIdentityMismatch)
+	}
+	if asked := check.of(2); len(asked) != 0 {
+		t.Errorf("the check was asked %d times about a forged sender", len(asked))
+	}
+	if send(proto.Message{Type: proto.Heartbeat, Term: claimRigTerm}) != 0 || len(eng.delivered) != 0 {
+		t.Errorf("delivered %+v, want nothing", eng.delivered)
+	}
+	if addr := h.registeredAddress(1, observerID); addr != "" {
+		t.Errorf("a refused message registered the address %q", addr)
+	}
 }
