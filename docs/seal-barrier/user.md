@@ -387,11 +387,28 @@ log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
 `ReadIndex`.
 
-A sealed replica refuses a snapshot transfer that would write a new snapshot: it
-stores nothing of it, and the leader sends the snapshot again later. It accepts
-a transfer whose index is not above the snapshot it already recorded, because it
-uses the recorded snapshot and writes no new one. Neither case needs any action
-from you. A replica that had already received and
+For a snapshot transfer, the seal itself blocks only the write of a new
+snapshot. A sealed replica refuses such a transfer, stores nothing of it, and
+the leader sends the snapshot again later. A transfer whose index is not above
+the snapshot the replica already recorded writes no new one: the replica uses
+the recorded snapshot. The transfer must still pass the normal admission checks
+(an authorized sender, a shard that is running and not paused), and the
+replica must be able to read the recorded snapshot's file.
+
+A barrier can also seal while a transfer is running:
+
+- If the shard has not taken the snapshot over yet and a log write of it waits
+  for the unseal, the transfer fails within about a second with
+  `ErrSnapshotBarrierSealed`. Its files are removed, and the leader sends the
+  snapshot again.
+- If the shard has taken it over but not recorded it yet, the transfer succeeds
+  and the host logs `snapshot record refused: barrier sealed`. The replica
+  writes the record and restores the snapshot after the unseal. The shard does
+  not fail, and you can stop it, pause it or close the host while the barrier
+  is sealed. Any other failure of that record, such as a disk fault, still
+  fails the shard.
+
+None of these cases needs any action from you. A replica that had already received and
 recorded an encrypted snapshot when its barrier was sealed, but had not yet
 restored it, applies nothing above it until the unseal, then restores it by
 itself. That wait uses up none of the five recovery attempts, which still limit
