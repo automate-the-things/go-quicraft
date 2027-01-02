@@ -522,7 +522,7 @@ func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
 			t.Fatalf("engineView: %v", err)
 		}
 		if v.LeaderID != leaderID || v.Term != term || !v.IsLeader {
-			t.Errorf("host's view with leader %d: engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
+			t.Fatalf("host's view with leader %d: engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
 				oldLeader, v.LeaderID, v.Term, v.IsLeader, leaderID, term)
 		}
 	}
