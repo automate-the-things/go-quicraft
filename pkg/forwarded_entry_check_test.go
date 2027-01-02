@@ -6,6 +6,7 @@ package quicraft
 import (
 	"bytes"
 	"crypto/x509"
+	"fmt"
 	"os"
 	"runtime"
 	"slices"
@@ -252,6 +253,32 @@ func TestMemberAdmission_AbnormalEndRefusesOneEntry(t *testing.T) {
 			if n := counter.refused.Load(); n != 2 {
 				t.Errorf("%d refusals counted, want 2", n)
 			}
+		})
+	}
+}
+
+// BenchmarkAskEntries measures what a check that answers at once costs, for a
+// message of one entry and one of 64, beside the same calls without the helper
+// goroutine.
+func BenchmarkAskEntries(b *testing.B) {
+	h := &hostMessageHandler{admitEntry: func(ForwardedEntry) error { return nil }}
+	for _, n := range []int{1, 64} {
+		entries := commandEntries(make([][]byte, n)...)
+		b.Run(fmt.Sprintf("entries=%d/contained", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				h.askEntries(ForwardedEntry{}, entries)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/entry")
+		})
+		b.Run(fmt.Sprintf("entries=%d/direct", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range entries {
+					_ = h.askEntry(ForwardedEntry{}, &entries[i])
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/entry")
 		})
 	}
 }
