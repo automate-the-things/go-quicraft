@@ -524,11 +524,16 @@ func TestShardLimit_LogsBelowTwoFrames(t *testing.T) {
 		83: 0,
 		84: config.NoLimit,
 	}
+	// StartShard hands the warning to the process-wide queue of contained
+	// diagnostics. Two waits are needed. This one empties the queue: an
+	// earlier test may have left it full, a full queue drops the warning,
+	// and no later wait brings a dropped record back.
+	awaitContainedDiagnostics(t)
 	for shardID, limit := range limits {
 		startLimitedShard(t, h, shardID, limit)
 	}
-	// The warning is written by the contained-diagnostics worker, which may
-	// not have run yet when the last shard has its leader.
+	// This one lets the queue's worker write the warning, which it may not
+	// have done yet when the last shard has its leader.
 	awaitContainedDiagnostics(t)
 	counts := make(map[uint64]int)
 	for _, line := range out.lines() {
