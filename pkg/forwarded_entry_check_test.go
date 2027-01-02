@@ -331,15 +331,83 @@ func TestForwardedEntryKind(t *testing.T) {
 
 func TestForwarderRole(t *testing.T) {
 	ms := proto.Membership{
-		Addresses: map[uint64]string{1: "a"},
-		Observers: map[uint64]string{2: "b"},
-		Witnesses: map[uint64]string{3: "c"},
+		Addresses:  map[uint64]string{1: "a", 5: "e"},
+		Observers:  map[uint64]string{2: "b", 6: "f"},
+		Witnesses:  map[uint64]string{3: "c", 7: "g"},
+		Identities: map[uint64]string{1: "spki:one", 2: "spki:two", 3: "spki:three"},
 	}
-	for id, want := range map[uint64]ReplicaRole{
-		1: ReplicaRoleVoter, 2: ReplicaRoleObserver, 3: ReplicaRoleWitness, 4: ReplicaRoleUnknown,
+	for _, tc := range []struct {
+		name     string
+		id       uint64
+		identity string
+		want     ReplicaRole
+	}{
+		{"voter", 1, "spki:one", ReplicaRoleVoter},
+		{"observer", 2, "spki:two", ReplicaRoleObserver},
+		{"witness", 3, "spki:three", ReplicaRoleWitness},
+		{"voter with another identity", 1, "spki:old", ReplicaRoleUnknown},
+		{"observer with another identity", 2, "spki:old", ReplicaRoleUnknown},
+		{"witness with another identity", 3, "spki:old", ReplicaRoleUnknown},
+		{"identity of another member", 2, "spki:one", ReplicaRoleUnknown},
+		{"voter without a recorded identity", 5, "spki:five", ReplicaRoleUnknown},
+		{"observer without a recorded identity", 6, "spki:six", ReplicaRoleUnknown},
+		{"witness without a recorded identity", 7, "spki:seven", ReplicaRoleUnknown},
+		{"no identity on either side", 5, "", ReplicaRoleUnknown},
+		{"absent member", 4, "spki:four", ReplicaRoleUnknown},
+		{"absent member without an identity", 4, "", ReplicaRoleUnknown},
 	} {
-		if got := forwarderRole(ms, id); got != want {
-			t.Errorf("replica %d has role %q, want %q", id, got, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := forwarderRole(ms, tc.id, tc.identity); got != tc.want {
+				t.Errorf("replica %d with identity %q has role %q, want %q", tc.id, tc.identity, got, tc.want)
+			}
+		})
+	}
+}
+
+// A sender bound as an observer is not given the role of the voter that took
+// its replica ID, with another identity, before the role is looked up. The
+// check still sees the certificate the sender was bound with.
+func TestMemberAdmission_RoleBelongsToTheCertificate(t *testing.T) {
+	const addr = "10.0.0.4:5000"
+	before := proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+		Observers:  map[uint64]string{observerID: addr},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+	}
+	after := proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000", observerID: addr},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:new"},
+	}
+	eng, h, _ := identityRig(t, before)
+	r := &admissionRecorder{}
+	h.admitEntry = r.check
+	peer := certCoveringAs("spki:four", addr)
+	peer.Certificate = &x509.Certificate{}
+	if _, reason := h.senderBinding(eng.node, 1, observerID, peer); reason != "" {
+		t.Fatalf("the observer is not bound: %s", reason)
+	}
+
+	for name, tc := range map[string]struct {
+		ms   proto.Membership
+		want ReplicaRole
+	}{
+		"unchanged": {before, ReplicaRoleObserver},
+		"replaced":  {after, ReplicaRoleUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg := proto.Message{
+				Type: proto.Propose, ShardID: 1, From: observerID, To: 1,
+				Entries: commandEntries([]byte(name)),
+			}
+			h.admitForwardedEntries(newEngineNodeWithFullMembership(t, 1, 1, tc.ms), &msg, peer)
+			asked := r.about([]byte(name))
+			if len(asked) != 1 {
+				t.Fatalf("the check was asked %d times, want once", len(asked))
+			}
+			if asked[0].Role != tc.want || asked[0].Peer != peer.Certificate {
+				t.Errorf("asked with role %q and certificate %p, want %q and %p",
+					asked[0].Role, asked[0].Peer, tc.want, peer.Certificate)
+			}
+		})
 	}
 }
