@@ -608,6 +608,14 @@ ifneq ($(filter bench,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 
+# The log memory limits at their planned sizes, on running hosts: 1,000 shards
+# on one host, and three hosts with one stopped and snapshots failing. Not part
+# of `bench`: it writes several GiB under TMPDIR and holds as much memory. See
+# docs/testing/benchmarking.md.
+.PHONY: bench-log-memory
+bench-log-memory:
+	$(GO) test -run='^$$' -bench='^BenchmarkLogMemory_' -benchtime=1x -count=1 -timeout=60m ./test/logmemory
+
 # ----------------------------------------------------------------------------
 # Regression-grade benchmarking (release gate)
 #
@@ -2327,6 +2335,7 @@ help:
 	@echo "  bench-<pkg>            Run benchmarks for a specific package"
 	@echo "    packages: proto, raft, waldb, seal, registry, engine, transport, quicraft,"
 	@echo "              server, writemode"
+	@echo "  bench-log-memory       Run the log memory limits with 1,000 shards (needs several GiB of disk)"
 	@echo ""
 	@echo "Benchmark Regression Gate (see docs/testing/benchmarking.md):"
 	@echo "  bench-compare          Interleaved baseline-vs-current comparison (benchstat)"

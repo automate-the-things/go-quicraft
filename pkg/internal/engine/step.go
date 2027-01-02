@@ -307,10 +307,9 @@ func (w *stepWorker) drainTick(ticker *time.Ticker) {
 // per update.
 func (w *stepWorker) tick() {
 	w.tickNodes()
-	// Host pressure: one worker asks, once per tick, the shard whose store
-	// holds the most log bytes for a snapshot when the host's total has passed
-	// half its limit. Outside nodesMu: the pool enumerates every worker's
-	// nodes.
+	// Host pressure: when the host's log bytes have passed half its limit, one
+	// worker asks, once per tick, the shards whose stores hold the most for a
+	// snapshot. Outside nodesMu: the pool enumerates every worker's nodes.
 	if w.snapshots != nil && w.workerID == 0 {
 		w.snapshots.maybeSnapshotForHost()
 	}

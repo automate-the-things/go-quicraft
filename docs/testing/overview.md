@@ -46,7 +46,7 @@ clusters; on a loaded machine they time out, so run them on an idle one.
 | Linearizability under faults | `integration quicraft_netfault` | `make ci-fault-linearizability` |
 | I/O fault injection | `quicraft_errfs` | `make errfs-waldb`, `make ci-errfs` |
 | Fuzz | `quicraft_fuzz` | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
-| Benchmarks | none | `make bench`, `make bench-<pkg>` (smoke), `make bench-compare` (regression) |
+| Benchmarks | none | `make bench`, `make bench-<pkg>` (smoke), `make bench-compare` (regression), `make bench-log-memory` (log memory limits) |
 | Cross-system performance | none | `make perf-*` |
 
 `GOTEST := go test -race -count=1 -v`, so every unit and coverage run has the

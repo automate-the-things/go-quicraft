@@ -168,9 +168,12 @@ type snapshotRequest struct {
 	// hostTriggered marks a byte-triggered save asked for because the host's
 	// stored bytes passed half its limit (maybeSnapshotForHost). Its
 	// compaction keeps no more than the host needs freed
-	// (byteRetentionBudget), and it succeeds only when the host is below
-	// that trigger again (byteGoalMet).
+	// (byteRetentionBudget), and byteGoalMet judges it by what the host or
+	// the shard holds afterwards.
 	hostTriggered bool
+	// askedLogBytes is what the shard's store held when a host-triggered
+	// save was asked for.
+	askedLogBytes uint64
 }
 
 // snapshotResult is the outcome of a snapshot operation, sent on a test's
@@ -256,7 +259,7 @@ type snapshotPool struct {
 
 	// hostLogBytesLimit is the host's log memory limit
 	// (HostConfig.MaxTotalInMemLogSize). When the bytes every shard's store
-	// holds pass half of it, a tick asks the shard holding the most for a
+	// holds pass half of it, a tick asks the shards holding the most for a
 	// snapshot (maybeSnapshotForHost). 0 or config.NoLimit is off.
 	hostLogBytesLimit uint64
 
@@ -4373,11 +4376,27 @@ func (p *snapshotPool) maybeSnapshotByBytes(node *Node) bool {
 	return p.requestByteSnapshot(node, false)
 }
 
-// maybeSnapshotForHost asks the shard whose store holds the most bytes for a
-// snapshot when the bytes every shard's store holds have passed half the
-// host's log limit (hostLogBytesLimit), whether or not any shard is at its
-// own trigger. A shard with its byte trigger turned off (NoLimit), or that
-// byteSnapshotMayRun refuses, is passed over. One shard is asked per call.
+// hostSnapshotCandidate is a shard the host trigger may ask, and the bytes its
+// store holds.
+type hostSnapshotCandidate struct {
+	node  *Node
+	bytes uint64
+}
+
+// maybeSnapshotForHost asks shards for a snapshot when the bytes every shard's
+// store holds have passed half the host's log limit (hostLogBytesLimit),
+// whether or not any shard is at its own trigger. One call asks the shards
+// holding the most, the largest first, until the bytes of the shards asked
+// bring the host below half its limit, and no more than hostSnapshotRoom
+// allows. A shard with its byte trigger turned off (NoLimit), or that
+// byteSnapshotMayRun refuses, is passed over.
+//
+// The bytes of a shard whose snapshot is in flight count as asked, but only
+// below three quarters of the limit: from there on the running saves are too
+// slow, or one hangs, and waiting for them would end in refused proposals.
+//
+// It runs on a step worker's tick. Below the trigger it reads counters only
+// and allocates nothing; it takes no lock that a write or an fsync holds.
 // Reports whether a request was submitted.
 func (p *snapshotPool) maybeSnapshotForHost() bool {
 	limit := p.hostLogLimit()
@@ -4385,23 +4404,66 @@ func (p *snapshotPool) maybeSnapshotForHost() bool {
 		return false
 	}
 	r := p.logMemory()
-	if r == nil || r.TotalLogMemory() < limit/2 {
+	if r == nil {
 		return false
 	}
-	var best *Node
-	var bestBytes uint64
+	total := r.TotalLogMemory()
+	if total < limit/2 {
+		return false
+	}
+	room := p.hostSnapshotRoom()
+	if room <= 0 {
+		return false
+	}
+	// largest holds the room largest candidates, in descending order.
+	largest := make([]hostSnapshotCandidate, 0, room)
+	var inFlight uint64
 	for _, n := range p.nodes() {
-		if n.cfg.SnapshotLogBytes == config.NoLimit {
+		b := r.LogMemory(n.shardID, n.replicaID)
+		if n.snapshotting.Load() {
+			inFlight += b
 			continue
 		}
-		if b := r.LogMemory(n.shardID, n.replicaID); b > bestBytes && p.byteSnapshotMayRun(n) {
-			best, bestBytes = n, b
+		if b == 0 || n.cfg.SnapshotLogBytes == config.NoLimit {
+			continue
+		}
+		full := len(largest) == room
+		if full && b <= largest[room-1].bytes {
+			continue
+		}
+		if !p.byteSnapshotMayRun(n) {
+			continue
+		}
+		if full {
+			largest = largest[:room-1]
+		}
+		i := sort.Search(len(largest), func(i int) bool { return largest[i].bytes < b })
+		largest = slices.Insert(largest, i, hostSnapshotCandidate{node: n, bytes: b})
+	}
+	left := total
+	if total < limit-limit/4 {
+		left -= min(inFlight, left)
+	}
+	asked := false
+	for _, c := range largest {
+		if left < limit/2 {
+			break
+		}
+		if p.requestByteSnapshot(c.node, true) {
+			asked = true
+			left -= min(c.bytes, left)
 		}
 	}
-	if best == nil {
-		return false
-	}
-	return p.requestByteSnapshot(best, true)
+	return asked
+}
+
+// hostSnapshotRoom returns how many more requests the host trigger may queue.
+// It leaves a quarter of the queue, and at least one slot, to the callers that
+// are refused when the queue is full: recoveries, requested snapshots and the
+// shards' own triggers. A queue of one slot has nothing to leave.
+func (p *snapshotPool) hostSnapshotRoom() int {
+	size := cap(p.requestC)
+	return max(size-(size+3)/4, 1) - len(p.requestC)
 }
 
 // hostLogLimit returns the host's log limit, or 0 when it has none.
@@ -4445,6 +4507,10 @@ func (p *snapshotPool) requestByteSnapshot(node *Node, host bool) bool {
 	if peer := node.Peer(); peer != nil {
 		term = peer.AppliedToTerm()
 	}
+	var held uint64
+	if r := p.logMemory(); host && r != nil {
+		held = r.LogMemory(node.shardID, node.replicaID)
+	}
 	if err := p.requestSnapshot(snapshotRequest{
 		shardID:       node.shardID,
 		replicaID:     node.replicaID,
@@ -4453,6 +4519,7 @@ func (p *snapshotPool) requestByteSnapshot(node *Node, host bool) bool {
 		save:          true,
 		byteTriggered: true,
 		hostTriggered: host,
+		askedLogBytes: held,
 	}); err != nil {
 		// Rejected (pool full or a duplicate): a later call asks again.
 		node.snapshotting.Store(false)
@@ -4546,18 +4613,24 @@ func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
 
 // byteGoalMet reports whether a byte-triggered save freed what it was asked
 // for: the shard's stored bytes are below its own trigger, if it has one,
-// and, for a host-triggered save, the host's are below half its limit. A
-// store that does not report its bytes has nothing to judge, and is met.
+// and, for a host-triggered save, the host's are below half its limit or the
+// shard holds at most half of what it held when it was asked. The second is
+// what one save can do for a host with many small shards, where the others
+// keep the host above its trigger; and every such save can do it when the
+// shard's log is applied, since compaction for a host above its trigger keeps
+// at most half of a shard's bytes (byteRetentionBudget). A store that does not
+// report its bytes has nothing to judge, and is met.
 func (p *snapshotPool) byteGoalMet(req snapshotRequest) bool {
 	r := p.logMemory()
 	if r == nil {
 		return true
 	}
-	if t := byteSnapshotTrigger(&req.node.cfg); t != 0 && r.LogMemory(req.shardID, req.replicaID) >= t {
+	held := r.LogMemory(req.shardID, req.replicaID)
+	if t := byteSnapshotTrigger(&req.node.cfg); t != 0 && held >= t {
 		return false
 	}
 	if limit := p.hostLogLimit(); req.hostTriggered && limit != 0 && r.TotalLogMemory() >= limit/2 {
-		return false
+		return held <= req.askedLogBytes/2
 	}
 	return true
 }

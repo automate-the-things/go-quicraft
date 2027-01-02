@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"sync"
@@ -158,9 +159,8 @@ func TestCompactionOverhead_LargeSuffixBoundedByRealBytes(t *testing.T) {
 
 // With a host limit and no shard limit, a host-triggered snapshot frees
 // enough of the largest shard's log to bring the host below its trigger,
-// whatever CompactionOverhead keeps; and a host-triggered save that leaves the
-// host above it backs the shard off, though the shard has no trigger of its
-// own.
+// whatever CompactionOverhead keeps; and a host-triggered save that frees
+// nothing backs the shard off, though the shard has no trigger of its own.
 func TestHostPressure_NoShardLimit(t *testing.T) {
 	t.Run("compaction frees the host", func(t *testing.T) {
 		ldb := newByteLogDB()
@@ -207,6 +207,67 @@ func TestHostPressure_NoShardLimit(t *testing.T) {
 		p.noteByteSnapshotOutcome(req, nil)
 		if !p.byteRetryPending(node) {
 			t.Fatal("no backoff after a host-triggered save that left the host above its trigger")
+		}
+	})
+}
+
+// A host-triggered save that freed its shard's log met its goal, though the
+// host is still above its trigger: with many small shards no single save brings
+// the host below it. A save that fails, or leaves the shard more than half of
+// what it held when it was asked, backs the shard off.
+func TestHostPressure_SaveJudgedByItsOwnShard(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		after   uint64
+		err     error
+		backoff bool
+	}{
+		{"freed all", 0, nil, false},
+		{"freed half", 400, nil, false},
+		{"freed less than half", 401, nil, true},
+		{"freed nothing", 800, nil, true},
+		{"failed", 0, errors.New("save failed"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ldb, nodes := newHostPressurePool(t, 1, map[uint64]uint64{7: 800, 8: 700})
+			p.hostLogBytesLimit = 1000 // shard 8 alone keeps the host above half
+			if !p.maybeSnapshotForHost() {
+				t.Fatal("no snapshot requested at half the host limit")
+			}
+			req, ok := takeRequest(p)
+			if !ok || req.shardID != 7 {
+				t.Fatalf("request for shard %d (queued %v), want shard 7", req.shardID, ok)
+			}
+			ldb.setBytes(7, tc.after)
+			p.noteByteSnapshotOutcome(req, tc.err)
+			if got := p.byteRetryPending(nodes[7]); got != tc.backoff {
+				t.Fatalf("backoff %v, want %v", got, tc.backoff)
+			}
+		})
+	}
+
+	t.Run("save on a running pool", func(t *testing.T) {
+		ldb := newByteLogDB()
+		ldb.setEntries(7, 1, uniformLens(40, 1000))
+		held := ldb.storedBytes(7)
+		ldb.setBytes(8, held-1)
+		p, _ := newByteRetryPool(t, ldb)
+		cfg := config.Config{ShardID: 7, ReplicaID: 1, CompactionOverhead: 5000}
+		node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(40), t.TempDir(), nil)
+		node.lastApplied.Store(40)
+		p.nodes = func() []*Node { return []*Node{node} }
+		p.hostLogBytesLimit = held
+		if !p.maybeSnapshotForHost() {
+			t.Fatal("no snapshot requested above half the host limit")
+		}
+		if res := awaitSnapshotResult(t, p, "save"); res.err != nil || res.index != 40 {
+			t.Fatalf("save = (%d, %v), want (40, nil)", res.index, res.err)
+		}
+		if got := ldb.TotalLogMemory(); got < held/2 {
+			t.Fatalf("host holds %d bytes, want it still above its trigger %d", got, held/2)
+		}
+		if p.byteRetryPending(node) {
+			t.Fatal("backoff after a save that freed its shard's log")
 		}
 	})
 }

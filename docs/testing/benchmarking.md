@@ -217,6 +217,79 @@ The script exits non-zero instead of emitting plausible-looking numbers on:
 Cleanup always runs: the baseline worktree (unless `BENCH_KEEP_WORKTREE=1`),
 local binaries, and the remote temporary directory.
 
+## The log memory limits (`make bench-log-memory`)
+
+Three settings bound the memory a host uses for its log: `MaxTotalInMemLogSize`
+for the host, `MaxInMemLogSize` for a shard and `MaxSendQueueSize` for the queue
+to one peer. They are off by default. This target measures the sizes planned as
+their defaults: 1 GiB, 256 MiB and 64 MiB. It runs the benchmarks of
+`test/logmemory` once each, without the race detector:
+
+```sh
+make bench-log-memory
+
+# With the data on a chosen disk.
+TMPDIR=/path/on/a/real/disk make bench-log-memory
+```
+
+It is not part of `make bench`, and no pull request gate runs it: each benchmark
+fills 1 GiB of log on every host. The run with no limit keeps at least 3 GiB of
+log in memory. The data takes up to about 4 GiB of disk under `TMPDIR`, so leave
+8 GiB free there. The WAL is synced as in production, so a `tmpfs` gives write
+rates that mean nothing. The data of each run is deleted when it ends. The
+target stops after 60 minutes.
+
+**`BenchmarkLogMemory_ThousandShards`** writes 3 GiB in 64 KiB commands to 1,000
+shards on one host, with 128 proposals in flight and the default
+`RTTMillisecond`. `NoLimit` runs with `config.NoLimit` for the three settings,
+`Limits` with the three sizes. A refused proposal is tried again until it is
+accepted, so a run that fails still gives all its numbers, on the line it logs.
+
+| Number | Meaning |
+|---|---|
+| `MiB/s` | Command bytes acknowledged per second, with the time lost to refusals |
+| `snapshots` | Snapshots written during the run |
+| `peak-log-MiB` | The largest total of log bytes the host reported, read after every proposal |
+| `refused-writes` | Writes refused at least once. Any refusal fails the benchmark |
+| `%-below-NoLimit` | How far the write rate of `Limits` is below that of `NoLimit`. Reported, not judged; the target is at most 5% |
+
+`Limits` also fails when the peak passes 1 GiB by more than the proposals in
+flight and 4 KiB for each shard, the room for the entries Raft adds itself. When
+writes are refused, the log line gives the time, the bytes written and the log
+bytes held at the first refusal. Once half its limit is used, the host asks shards for
+a snapshot on every tick, the largest first, until those asked bring it below
+half. It asks no more than the snapshot pool has room for. The pool has one
+worker for every two of `NumWorkers` (by default the number of CPUs), so with
+many small shards the rate at which the log is freed depends on the tick and on
+the number of CPUs.
+
+**`BenchmarkLogMemory_FollowerDownSnapshotsFailing`** starts three hosts with the
+three sizes and 16 shards, stops one host, makes every snapshot save fail and
+writes until the log is full. Then the saves work again. It fails unless the
+leader refuses with `ErrSystemBusy` at the limit, goes on refusing through three
+more failed saves, and accepts a write before any one shard has begun more than
+two saves after the end of the failure. The limit is for each shard because each
+shard waits for its own next retry; the host asks several shards at once, so the
+saves of the whole host are reported and not limited. The peak has the same bound
+as above.
+
+| Number | Meaning |
+|---|---|
+| `MiB/s` | Command bytes acknowledged per second until the first refusal at the limit |
+| `peak-log-MiB` | The largest total of log bytes either live host reported |
+| `s-to-resume` | Seconds from the end of the failure to the first accepted write. Most of it is the wait before the next retry, which doubles from 1 second to 1 minute |
+| `shard-saves-to-resume` | The most saves one shard of the leader's host began in that time. More than two fail the benchmark |
+| `host-saves-to-resume` | Saves all shards of that host began in that time |
+
+### Results
+
+The measurement is open: no run on a quiet machine is recorded yet. A row is
+added only from such a run, with the default `RTTMillisecond`.
+
+| Machine | Commit | Sizes (host / shard / queue) | `NoLimit` MiB/s | `Limits` MiB/s | Snapshots | Peak MiB | Refused writes | Follower down: s, shard saves and host saves to resume |
+|---|---|---|---|---|---|---|---|---|
+| open | open | 1 GiB / 256 MiB / 64 MiB | open | open | open | open | open | open |
+
 ## The cross-system harness (`make perf-*`)
 
 `bench-compare` asks whether a change regressed QuicRaft against itself. The
