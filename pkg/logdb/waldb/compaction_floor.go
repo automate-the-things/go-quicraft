@@ -137,7 +137,7 @@ func (s *walShard) publishCompactionFloorsLocked() error {
 	// A failed flush of the directory is fail-stop: a later flush that succeeds
 	// proves neither this rename nor an earlier unlink durable. Any other failure
 	// leaves durableFloors as it was, and the next pass publishes again.
-	_, flushFailed, err := publishFileFailStop(s.fs, s.dir, floorsFilename, floorsTempFilename, marshalCompactionFloors(next), s.opts.noSync, s.poison)
+	_, flushFailed, err := publishFile(s.fs, s.dir, floorsFilename, floorsTempFilename, marshalCompactionFloors(next), s.opts.noSync, s.poison)
 	if flushFailed {
 		return errors.Join(ErrDBPoisoned, err)
 	}
@@ -146,28 +146,6 @@ func (s *walShard) publishCompactionFloorsLocked() error {
 	}
 	s.durableFloors = next
 	return nil
-}
-
-// publishFileFailStop is publishFile for a file of a live store, whose failed
-// directory flush is fail-stop. poison, when not nil, is called with the error
-// of that flush before the directory is closed (syncDirAfterUnlink), and
-// flushFailed is then true. Every other failure is only returned: published
-// tells whether the rename happened before it.
-func publishFileFailStop(filesystem FS, dir, name, tmpName string, data []byte, noSync bool, poison func(error)) (published, flushFailed bool, err error) {
-	tmp := filepath.Join(dir, tmpName)
-	if err := writeMarkerTemp(filesystem, tmp, data, noSync); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return false, false, err
-	}
-	if err := filesystem.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return false, false, err
-	}
-	if noSync {
-		return true, false, nil
-	}
-	flushFailed, err = syncDirAfterUnlink(filesystem, dir, poison)
-	return true, flushFailed, err
 }
 
 // applyDurableFloors raises every replayed floor the COMPACTED file holds

@@ -961,9 +961,17 @@ highest-numbered segment anywhere. Tests only.
    registry or the compaction floors. The same holds for a write, a rollback,
    such a flush or the publish of the registry that ends by a panic or
    `runtime.Goexit`: its records may be on disk although nothing acknowledged
-   them. `Close` completes the cut of a rollback that did not finish, so its
-   batch does not return at the next open. After `poison`, every write
-   returns `ErrDBPoisoned` until the process restarts into recovery.
+   them. In a `SaveState` batch over several shards, the sync that fails first
+   sets the poison flag itself, before `SaveState` receives its result;
+   `SaveState` logs the cause. After `poison`, every write returns
+   `ErrDBPoisoned` until the process restarts into recovery.
+
+   A batch whose write fails records the cut of every shard it touched before
+   the first rollback I/O. `Close` makes each cut that a rollback did not
+   begin or finish, so the batch does not return at the next open. One case is
+   left: when the rollback of a shard whose segment the batch rotated is
+   interrupted, `Close` empties the active segment only, and the next open may
+   replay the batch's records at the end of the segments below it.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
    absence would skip recovery, start segment IDs at 0, and let the first write

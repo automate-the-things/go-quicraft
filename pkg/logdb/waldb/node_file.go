@@ -73,19 +73,25 @@ func nodeFileEntries(buf []byte, magic string, entrySize int) ([]byte, bool) {
 // A failure up to the rename unlinks the temporary file. published reports
 // whether the rename happened, so it is true with an error when only the
 // directory fsync failed. noSync skips the fsyncs, not the rename.
-func publishFile(filesystem FS, dir, name, tmpName string, data []byte, noSync bool) (published bool, err error) {
+//
+// The failed directory flush of a live store is fail-stop. poison, when not
+// nil, is called with the error of that flush before the directory is closed
+// (syncDirAfterUnlink), and flushFailed is then true. Every other failure is
+// only returned. A caller that runs before there is a store to stop passes nil.
+func publishFile(filesystem FS, dir, name, tmpName string, data []byte, noSync bool, poison func(error)) (published, flushFailed bool, err error) {
 	tmp := filepath.Join(dir, tmpName)
 	if err := writeMarkerTemp(filesystem, tmp, data, noSync); err != nil {
 		removeMarkerTemp(filesystem, tmp)
-		return false, err
+		return false, false, err
 	}
 	if err := filesystem.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		removeMarkerTemp(filesystem, tmp)
-		return false, err
+		return false, false, err
 	}
 	if noSync {
-		return true, nil
+		return true, false, nil
 	}
 	// The rename is durable only once the directory it published into is.
-	return true, syncDirFS(filesystem, dir)
+	flushFailed, err = syncDirAfterUnlink(filesystem, dir, poison)
+	return true, flushFailed, err
 }
