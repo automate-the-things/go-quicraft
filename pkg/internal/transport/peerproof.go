@@ -432,8 +432,11 @@ func (x *peerExchange) sent(err error) error {
 //
 // The dialer judges the acceptor's last frame after the acceptor has sent it. A
 // dialer that refuses it closes the connection, which can overtake the end of
-// its stream while the acceptor waits here. That refusal is the dialer's to
-// report: this end accepted the dialer, and the connection is closed already.
+// its stream while the acceptor waits here, or follow that end before the
+// acceptor's last check, whose ctx ends with the connection. Either way the
+// refusal is the dialer's to report: this end accepted the dialer, and the
+// connection is closed already, so it gives the caller no stream. x.fail tells
+// the refusal from a deadline by what ended the connection.
 func (x *peerExchange) finish(rest func() error) error {
 	if err := x.stream.Close(); err != nil {
 		return x.fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
@@ -443,18 +446,19 @@ func (x *peerExchange) finish(rest func() error) error {
 			return err
 		}
 	}
-	if err := readPeerStreamEnd(x.stream); err != nil {
-		err = x.fail(PeerVerificationNoProof, err)
-		refusal, ok := errors.AsType[*PeerVerificationError](err)
-		if x.inbound && ok && refusal.Reason == PeerVerificationRefusedByPeer {
-			return nil
-		}
-		return err
+	reason, err := PeerVerificationNoProof, readPeerStreamEnd(x.stream)
+	if err == nil {
+		reason, err = PeerVerificationTimedOut, peerProofLate(x.ctx, "the exchange")
 	}
-	if err := peerProofLate(x.ctx, "the exchange"); err != nil {
-		return x.fail(PeerVerificationTimedOut, err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	err = x.fail(reason, err)
+	refusal, ok := errors.AsType[*PeerVerificationError](err)
+	if x.inbound && ok && refusal.Reason == PeerVerificationRefusedByPeer {
+		return nil
+	}
+	return err
 }
 
 // verifyPeerOutbound runs the dialer's side of the peer-verification
