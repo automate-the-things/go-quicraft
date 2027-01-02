@@ -10,6 +10,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -104,7 +105,7 @@ func forwardedEntryKind(e *proto.Entry) (EntryKind, bool) {
 }
 
 // forwarderRole returns the role ms gives replicaID.
-func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
+func forwarderRole(ms proto.Membership, replicaID uint64, _ string) ReplicaRole {
 	if _, ok := ms.Addresses[replicaID]; ok {
 		return ReplicaRoleVoter
 	}
@@ -124,15 +125,15 @@ func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
 //
 // A message left without an entry goes on: a leader that a proposal does not
 // wake from quiesce would leave the member that forwarded it to campaign.
-func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto.Message, peer *x509.Certificate) {
+func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto.Message, peer transport.PeerAuth) {
 	if len(msg.Entries) == 0 {
 		return
 	}
 	asked := ForwardedEntry{
 		ShardID:   msg.ShardID,
 		ReplicaID: msg.From,
-		Role:      forwarderRole(node.Peer().GetMembership(), msg.From),
-		Peer:      peer,
+		Role:      forwarderRole(node.Peer().GetMembership(), msg.From, peer.Identity),
+		Peer:      peer.Certificate,
 	}
 	var kept []proto.Entry // set once an entry is refused
 	refused := false
