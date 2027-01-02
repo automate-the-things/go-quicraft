@@ -56,6 +56,25 @@ func possiblyAppliedTransfer() error {
 	}
 }
 
+// possiblyAppliedTransferNotLeader is the same error when it holds a not-leader
+// rejection as well, which alone in that form is retried. A loop that looks for
+// the rejection first submits the command again.
+func possiblyAppliedTransferNotLeader() error {
+	return &quicraft.MaybeAppliedError{
+		Err: errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader),
+	}
+}
+
+// possiblyAppliedTransfers are the possibly applied errors that Try and ToLeader
+// must not retry.
+var possiblyAppliedTransfers = []struct {
+	name string
+	err  func() error
+}{
+	{"transfer", possiblyAppliedTransfer},
+	{"transfer and not leader", possiblyAppliedTransferNotLeader},
+}
+
 // countingResolver returns host every time and counts how often it is asked.
 func countingResolver(calls *int) Resolver {
 	return func(uint64) *quicraft.Host {
@@ -373,9 +392,7 @@ func TestProposalRefusal(t *testing.T) {
 		{"transfer in progress, possibly applied", possiblyAppliedTransfer(), false},
 		{"wrapped transfer in progress, possibly applied", fmt.Errorf("propose: %w", possiblyAppliedTransfer()), false},
 		{"transfer in progress and not leader", errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader), true},
-		{"transfer in progress and not leader, possibly applied", &quicraft.MaybeAppliedError{
-			Err: errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader),
-		}, false},
+		{"transfer in progress and not leader, possibly applied", possiblyAppliedTransferNotLeader(), false},
 		{"transfer in progress, possibly applied, and not leader", errors.Join(possiblyAppliedTransfer(), preflightNotLeader()), false},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
 		{"timeout", quicraft.ErrTimeout, false},
@@ -603,8 +620,13 @@ func TestExportedProposals_RetryATransferRefusal(t *testing.T) {
 	}
 }
 
-// refusePossiblyApplied makes every attempt of the exported functions fail with
-// err until the test ends, and returns the number of attempts.
+// possiblyAppliedBudget leaves enough for a second attempt after the first one,
+// however slow the machine is, so that a wrong second submission is counted.
+const possiblyAppliedBudget = time.Minute
+
+// refusePossiblyApplied makes the first attempt of the exported functions fail
+// with err, and accepts every later one, until the test ends. It returns the
+// number of attempts. A wrong second submission thus ends the loop at once.
 func refusePossiblyApplied(t *testing.T, err error) *int {
 	t.Helper()
 	attempts := new(int)
@@ -612,6 +634,9 @@ func refusePossiblyApplied(t *testing.T, err error) *int {
 		*quicraft.Host, uint64, []byte, time.Duration,
 	) (quicraft.RequestResult, error) {
 		*attempts++
+		if *attempts > 1 {
+			return quicraft.RequestResult{}, nil
+		}
 		return quicraft.RequestResult{}, err
 	})
 	return attempts
@@ -620,51 +645,68 @@ func refusePossiblyApplied(t *testing.T, err error) *int {
 // TestTry_ReturnsAPossiblyAppliedTransferError: a second submission could apply
 // the command twice, so Try submits it once and returns the error it got.
 func TestTry_ReturnsAPossiblyAppliedTransferError(t *testing.T) {
-	want := possiblyAppliedTransfer()
-	attempts := refusePossiblyApplied(t, want)
-	_, err := Try(Pinned(host), 7, []byte("cmd"), 2*minAttempt)
-	// want is a pointer, so errors.Is finds that very error; equal texts show
-	// that nothing was wrapped around it.
-	if !errors.Is(err, want) || err.Error() != want.Error() {
-		t.Errorf("Try returned %v, want the error of the attempt itself, %v", err, want)
-	}
-	if *attempts != 1 {
-		t.Errorf("Try submitted the command %d time(s), want 1", *attempts)
+	for _, tc := range possiblyAppliedTransfers {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.err()
+			attempts := refusePossiblyApplied(t, want)
+			_, err := Try(Pinned(host), 7, []byte("cmd"), possiblyAppliedBudget)
+			// want is a pointer, so errors.Is finds that very error; equal texts
+			// show that nothing was wrapped around it.
+			if !errors.Is(err, want) || err.Error() != want.Error() {
+				t.Errorf("Try returned %v, want the error of the attempt itself, %v", err, want)
+			}
+			if *attempts != 1 {
+				t.Errorf("Try submitted the command %d time(s), want 1", *attempts)
+			}
+		})
 	}
 }
 
-// toLeaderChildEnv is set in the process in which ToLeader fails its test.
+// toLeaderChildEnv is set in the process in which ToLeader fails its test, to
+// the name of the entry of possiblyAppliedTransfers that it gets.
 const toLeaderChildEnv = "PROPOSER_TO_LEADER_CHILD"
 
 // TestToLeader_FailsOnAPossiblyAppliedTransferError is the same rule for
 // ToLeader, which ends the test instead of returning the error. That test runs
 // in a process of its own, so that its failure can be the expected result.
 func TestToLeader_FailsOnAPossiblyAppliedTransferError(t *testing.T) {
-	if os.Getenv(toLeaderChildEnv) != "" {
-		attempts := refusePossiblyApplied(t, possiblyAppliedTransfer())
-		t.Cleanup(func() { t.Logf("submissions: %d.", *attempts) })
-		ToLeader(t, Pinned(host), 7, []byte("cmd"), 2*minAttempt)
-		t.Log("ToLeader returned")
+	if child := os.Getenv(toLeaderChildEnv); child != "" {
+		for _, tc := range possiblyAppliedTransfers {
+			if tc.name != child {
+				continue
+			}
+			attempts := refusePossiblyApplied(t, tc.err())
+			t.Cleanup(func() { t.Logf("submissions: %d.", *attempts) })
+			ToLeader(t, Pinned(host), 7, []byte("cmd"), possiblyAppliedBudget)
+			t.Log("ToLeader returned")
+		}
 		return
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0],
-		"-test.run=^TestToLeader_FailsOnAPossiblyAppliedTransferError$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), toLeaderChildEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) {
-		t.Fatalf("the child ended with %v, want a failed test; output:\n%s", err, out)
-	}
-	for _, want := range []string{
-		"propose to the leader of shard 7 failed within " + (2 * minAttempt).String() +
-			": " + possiblyAppliedTransfer().Error(),
-		"submissions: 1.",
-	} {
-		if !strings.Contains(string(out), want) {
-			t.Errorf("the output of the child does not hold %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(string(out), "ToLeader returned") {
-		t.Errorf("ToLeader returned after the failure:\n%s", out)
+	// The test log indents the later lines of a message, and a joined error has
+	// more than one.
+	oneLine := func(text string) string { return strings.Join(strings.Fields(text), " ") }
+	for _, tc := range possiblyAppliedTransfers {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0],
+				"-test.run=^TestToLeader_FailsOnAPossiblyAppliedTransferError$", "-test.v", "-test.count=1")
+			cmd.Env = append(os.Environ(), toLeaderChildEnv+"="+tc.name)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("the child ended with %v, want a failed test; output:\n%s", err, out)
+			}
+			for _, want := range []string{
+				"propose to the leader of shard 7 failed within " + possiblyAppliedBudget.String() +
+					": " + tc.err().Error(),
+				"submissions: 1.",
+			} {
+				if !strings.Contains(oneLine(string(out)), oneLine(want)) {
+					t.Errorf("the output of the child does not hold %q:\n%s", want, out)
+				}
+			}
+			if strings.Contains(string(out), "ToLeader returned") {
+				t.Errorf("ToLeader returned after the failure:\n%s", out)
+			}
+		})
 	}
 }
