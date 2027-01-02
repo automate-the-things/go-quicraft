@@ -72,7 +72,7 @@ the custodian.
 ## Epochs: rotation without re-encryption
 
 1. One root key, generated at `Initialize`, never changing.
-2. An epoch counter starting at 1, incremented by `Rotate`.
+2. An epoch counter starting at 1, incremented by `Rotate` and `RotateTo`.
 3. `DEK(epoch) = HKDF-SHA256(rootKey, salt, "quicraft/barrier/v1/" ‖
    deploymentID ‖ epoch ‖ algID ‖ keyLen)`.
 4. Writes always use the current epoch's DEK.

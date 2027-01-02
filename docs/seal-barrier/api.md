@@ -174,6 +174,7 @@ binding exists to prevent.
 
 ```go
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error)
+func (b *Barrier) RotateTo(ctx context.Context, name string) (uint64, error)
 func (b *Barrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, error)
 func (b *Barrier) CurrentEpoch() uint64
 func (b *Barrier) ShouldRotateKey() bool
@@ -185,11 +186,25 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 |---|---|
 | `Rotate` response | the new epoch, also when `VerifiedEpochHook` returned an error; 0 with every other error |
 | `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), the error of a state MAC computation that failed and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped. When a tracker panics after the commit, `Rotate` does not return: the hook is told the epoch and the panic continues |
+| `RotateTo` input | `name`: the AEAD of the next epoch, as `SymmetricAlgorithm.String` returns it, e.g. `AES-128-GCM`. With the name of the current AEAD it is `Rotate` |
+| `RotateTo` response | that of `Rotate` |
+| `RotateTo` errors | first `ErrUnsupportedAlgorithm` (the build has no such AEAD) or `ErrAlgorithmNotFIPSApproved` (FIPS mode does not allow it), on a sealed barrier too; then those of `Rotate`, and right before its root-key open error `ErrInvalidSealedParameters` (the sealed root key records no algorithm and `name` is not the current AEAD; nothing is derived or persisted) |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, the error of a state MAC computation that failed and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
 
-Both persist before committing. `PurgeEpochsBefore` never drops the current
+All three persist before committing. After `RotateTo` every earlier epoch stays
+readable under its own AEAD, `Algorithm()` returns the new one, and
+`Config().Algorithm` returns it too if it was set. `quicraft.Barrier` and `Host`
+have no `RotateTo`: call it on the `*seal.Barrier`. See
+[Move to another AEAD](user.md#move-to-another-aead).
+
+A sealed root key that records no algorithm, an `HKDFV2` one with an `Algorithm`
+of 0, has no place for a second AEAD. `RotateTo` another one is refused until the
+algorithm is recorded ([how](user.md#record-the-algorithm-first)). `Rotate`, every
+automatic rotation and `RotateTo` with the current name go on.
+
+`PurgeEpochsBefore` never drops the current
 epoch or an epoch with a non-zero in-flight refcount, and returns `(0, nil)`
 when there is nothing to purge.
 
@@ -233,8 +248,8 @@ func (b *Barrier) SupportsContextAAD() bool
 func (b *Barrier) ContextBinding() ContextBinding
 func (b *Barrier) ContextBindingResolved() bool
 func (b *Barrier) LoadGeneration() uint64
-func (b *Barrier) Config() BarrierConfig         // as given; an unset Algorithm reads as unset
-func (b *Barrier) Algorithm() SymmetricAlgorithm // the software barrier's AEAD, in every mode
+func (b *Barrier) Config() BarrierConfig         // as given; RotateTo updates an Algorithm that is set
+func (b *Barrier) Algorithm() SymmetricAlgorithm // the software barrier's AEAD for the current epoch, in every mode
 func (b *Barrier) InvocationCounter() InvocationCounter
 func (b *Barrier) NonceTracker() NonceTrackerProvider
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -285,15 +300,25 @@ Both check `sealed.Parameters` before they use the key. An unknown name is an
 `SetSealedRootKey` does, so a blob with the strategy `none`, or with an `Algorithm` its record does
 not name last, is `ErrInvalidSealedParameters` too. For an `HKDFV3` blob without `Parameters`,
 `StampSealedStateMAC` fills in the barrier's own, for the epochs in
-`sealed.KnownEpochs`, and refuses `Parameters` that differ from them with
-`ErrInvalidSealedParameters`. An `HKDFV2` blob means its `Algorithm` for every
-epoch in `KnownEpochs`; `StampSealedStateMAC` writes the barrier's current one
-into a blob whose `Algorithm` is 0, and refuses the blob with the same error when
-the barrier has other algorithms for one of its epochs.
+`sealed.KnownEpochs`. `Parameters` that are set are compared by what they say for
+each of those epochs and are stamped as given: an entry may start at an epoch the
+blob does not name. Those that name another algorithm for one of the epochs, or
+start at epoch 0 where the barrier's do not, are refused with
+`ErrInvalidSealedParameters`.
+
+An `HKDFV2` blob means its `Algorithm` for every epoch in `KnownEpochs`, and is
+refused with the same error when the barrier has other algorithms for one of
+them. `StampSealedStateMAC` writes the barrier's current algorithm into a blob
+whose `Algorithm` is 0 when the barrier's own sealed root key records one. When
+that records none either, the blob keeps the 0: nothing has proven that the
+configured algorithm is the one the data was written with.
+
+Both functions refuse a blob of either version that names an epoch 0 in
+`KnownEpochs` with `ErrInvalidSealedParameters`.
 
 The barrier's algorithms for an epoch are those of the cipher it keeps for it,
 also when a live reload left the epoch out of its record. An epoch above the
-current one has those of the record's last entry, as a rotation gives it. For any
+current one has those of the record's last entry, as `Rotate` gives it. For any
 other epoch the barrier has neither a record nor a cipher, and
 `StampSealedStateMAC` refuses a blob that names one with
 `ErrInvalidSealedParameters`.
@@ -536,8 +561,12 @@ XChaCha20-Poly1305 with `ErrAlgorithmNotFIPSApproved`, and a FIPS build with
 - **`HKDFVersion`**: `HKDFV3` is the current form and has `Parameters`.
   `HKDFV2`, the form of builds up to v1.0.0-rc.2, has none; it is read, and the
   first unseal with a `StatePersister` writes the blob as `HKDFV3` when the
-  strategy gives the barrier a software epoch key. A delegated unseal leaves the
-  form as it is, and the marker of the strategy `none` is always `HKDFV2`. Every other
+  strategy gives the barrier a software epoch key and the blob records an
+  `Algorithm`. A blob with an `Algorithm` of 0 keeps its form and its 0, also
+  through a rotation and a purge, and refuses `RotateTo` another AEAD. A delegated barrier leaves the form as it is,
+  and the marker of the strategy `none` is always `HKDFV2`. Once a barrier has
+  written `HKDFV3`, a live reload of the same load generation in the earlier form
+  does not take it back. Every other
   value is refused with `ErrUnsupportedHKDFVersion`, and so is `HKDFV3` by a
   build up to v1.0.0-rc.2.
 - **`StateMAC` covered-field encoding**: version byte `3` for an `HKDFV3` blob and

@@ -274,10 +274,17 @@ type Barrier struct {
 	// via BarrierConfig.AEADProvider.
 	aeadProvider AEADProvider
 
-	// algorithm is the AEAD in force: BarrierConfig.Algorithm, or when that is
-	// unset AES-256-GCM until a sealed root key is loaded and then the one it
-	// records. Guarded by mu.
+	// algorithm is the AEAD of the current epoch: BarrierConfig.Algorithm, or when
+	// that is unset AES-256-GCM until a sealed root key is loaded and then the one
+	// it records. RotateTo changes it with the epoch. Guarded by mu.
 	algorithm SymmetricAlgorithm
+
+	// configuredAlgorithm is the SymmetricAlgorithm Config returns and a load must
+	// match: BarrierConfig.Algorithm, 0 when unset, until RotateTo gives a set one
+	// a new value. Nothing else reads config.Algorithm after NewBarrier. It is
+	// atomic and not guarded by mu because the embedder's code may call Config
+	// while the lock is held.
+	configuredAlgorithm atomic.Uint32
 
 	// params holds the algorithms of every epoch of the initialized or loaded
 	// sealed root key: its record, or what the earlier form means. nil before
@@ -286,7 +293,8 @@ type Barrier struct {
 
 	// cipherParams holds the algorithms the ciphers were derived with. It differs
 	// from params after a live reload that names fewer epochs, which keeps the
-	// ciphers. An epoch a rotation opens continues its last entry. Guarded by mu.
+	// ciphers. An epoch Rotate opens continues its last entry, and RotateTo with
+	// another AEAD adds one. The value is replaced and never changed. Guarded by mu.
 	cipherParams *sealAlgorithms
 
 	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
@@ -614,7 +622,7 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		alg = SelectOptimalAlgorithm(false)
 	}
 
-	return &Barrier{
+	b := &Barrier{
 		config:         config,
 		state:          barrierUninitialized,
 		hkdfVersion:    currentHKDFVersion,
@@ -631,7 +639,9 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		timeNow:        time.Now,
 		randReader:     rand.Reader,
 		lockRootKey:    enclave.NewMemorySized,
-	}, nil
+	}
+	b.configuredAlgorithm.Store(uint32(config.Algorithm))
+	return b, nil
 }
 
 // MustNewBarrier is NewBarrier for a configuration known to be valid at
@@ -684,13 +694,19 @@ func (b *Barrier) ShouldRotateKey() bool {
 	return b.invocations.ShouldRotate()
 }
 
-// Config returns the barrier's configuration as it was given: an unset
-// Algorithm reads as unset. The method Algorithm returns the software barrier's.
-func (b *Barrier) Config() BarrierConfig { return b.config }
+// Config returns the barrier's configuration as it was given, except that a
+// successful RotateTo gives an Algorithm that is set the new value. An unset
+// Algorithm always reads as unset; the method Algorithm returns the AEAD of the
+// software barrier for the current epoch.
+func (b *Barrier) Config() BarrierConfig {
+	config := b.config
+	config.Algorithm = SymmetricAlgorithm(b.configuredAlgorithm.Load())
+	return config
+}
 
 // Algorithm returns the AEAD of the software barrier: that of the current epoch
 // after Initialize or SetSealedRootKey, and before both the one a new barrier
-// takes.
+// takes. An earlier epoch may have another one: see RotateTo.
 //
 // It returns a value in every mode, also where the barrier does not encrypt with
 // it: with StrategyNone the barrier writes plaintext, and a delegated encryptor
@@ -1625,7 +1641,7 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.LoadGeneration = claim
 	// The earlier form takes the current one in the same write as the claim.
-	writeParameters(candidate, b.params)
+	b.writeFormLocked(candidate, b.params)
 	// The backoff state in force, a clock re-anchored by this Unseal included.
 	candidate.FailedAttempts, candidate.LastFailedUnixNano = b.backoffStateLocked()
 	if macErr := b.restampStateMACLocked(rootKey, candidate); macErr != nil {
@@ -1648,6 +1664,42 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 	b.loadGeneration = claim
 	b.claimedState = cloneSealedRootKey(candidate)
 	return nil
+}
+
+// writesCurrentFormLocked is the one rule for the form of a sealed root key this
+// barrier is about to stamp. An HKDFV3 one keeps its form. An HKDFV2 one takes the
+// current form only when the write is persisted and the algorithms are known:
+//
+//   - without a StatePersister there is no write;
+//   - a strategy that encrypts for the barrier leaves nothing to describe;
+//   - when neither s nor the sealed root key in force records an algorithm, the
+//     cipher is only what the configuration says. The StateMAC covers the 0, so
+//     nothing has checked that choice, and writing it down would refuse the
+//     right setting afterwards.
+//
+// The caller must hold b.mu.
+func (b *Barrier) writesCurrentFormLocked(s *SealedRootKey) bool {
+	if s.HKDFVersion == sealedRootKeyVersion {
+		return true
+	}
+	return b.config.StatePersister != nil && b.hwEncryptor == nil &&
+		(s.Algorithm != 0 || b.recordsAlgorithmLocked())
+}
+
+// recordsAlgorithmLocked reports whether the sealed root key in force names its
+// algorithm, so that b.algorithm is more than the configured choice. The caller
+// must hold b.mu.
+func (b *Barrier) recordsAlgorithmLocked() bool {
+	return b.sealed != nil && b.sealed.Algorithm != 0
+}
+
+// writeFormLocked gives s, a private copy the caller stamps afterwards, the
+// current form with the record a, or leaves its form as writesCurrentFormLocked
+// decides. The caller must hold b.mu.
+func (b *Barrier) writeFormLocked(s *SealedRootKey, a *sealAlgorithms) {
+	if b.writesCurrentFormLocked(s) {
+		writeParameters(s, a)
+	}
 }
 
 // resolveInvocationBudget rotates to a fresh epoch when it can persist, else fails encryption closed, since a loaded epoch's spent budget is unknowable. The caller must hold b.mu.
@@ -1675,7 +1727,7 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 	}
 
 	if b.config.StatePersister != nil {
-		newEpoch, err := b.rotateLocked(context.WithoutCancel(ctx))
+		newEpoch, err := b.rotateLocked(context.WithoutCancel(ctx), 0)
 		if err == nil {
 			// "known-zero for this process" is the accurate claim, and the
 			// qualifier is not pedantry: the rotated-to epoch is a pure function
@@ -2682,8 +2734,53 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // even if ctx ends meanwhile, and Rotate returns the new epoch. Stopping
 // between a successful persist and the commit would leave the durable blob
 // describing an epoch this barrier never adopted.
+//
+// The new epoch keeps the AEAD of the current one. RotateTo changes it.
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
-	newEpoch, hookErr, err := b.rotateAndReport(ctx)
+	return b.rotate(ctx, 0)
+}
+
+// RotateTo is Rotate with the AEAD of the next epoch: it opens that epoch under
+// the AEAD called name, a name SymmetricAlgorithm.String returns. Everything
+// said of Rotate holds for it too, and with the name of the current AEAD it is
+// Rotate.
+//
+// Every earlier epoch keeps its AEAD and stays readable. Its data leaves the old
+// AEAD when it is written again and PurgeEpochsBefore drops the epoch; the
+// sealed root key then no longer names that AEAD.
+//
+// A name this build does not have is ErrUnsupportedAlgorithm, and one FIPS mode
+// does not allow is ErrAlgorithmNotFIPSApproved. Both are returned before
+// anything else is checked, and no epoch is opened. After any error that comes
+// with epoch 0 the current epoch, its AEAD and the configuration are as before.
+//
+// A sealed root key that records no algorithm, an HKDFV2 one whose Algorithm is
+// 0, has no place for a second AEAD. Another name than the current one is then
+// ErrInvalidSealedParameters, before a key is derived or a state persisted. To
+// record the algorithm, first prove the configured one by reading data written
+// before, then set Algorithm to it in a copy from SealedRootKeyData, call
+// StampSealedStateMAC and load the copy with SetSealedRootKey.
+//
+// After a successful call a BarrierConfig.Algorithm that was set has the new
+// value in this barrier, so Seal, SetSealedRootKey and Unseal go on working; an
+// unset one stays unset. The caller's stored setting is the caller's to change:
+// a barrier configured for the old AEAD refuses the new sealed root key with an
+// *AlgorithmMismatchError.
+func (b *Barrier) RotateTo(ctx context.Context, name string) (uint64, error) {
+	alg, err := SymmetricAlgorithmByName(name)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkFIPSApproved(alg); err != nil {
+		return 0, err
+	}
+	return b.rotate(ctx, alg)
+}
+
+// rotate is Rotate and RotateTo: next is the AEAD of the new epoch, 0 the
+// current one.
+func (b *Barrier) rotate(ctx context.Context, next SymmetricAlgorithm) (uint64, error) {
+	newEpoch, hookErr, err := b.rotateAndReport(ctx, next)
 	if hookErr != nil {
 		// Built here, where b.mu is released: the hook's error may read the barrier.
 		return newEpoch, &verifiedEpochHookError{
@@ -2747,10 +2844,10 @@ func (b *Barrier) finishPersistError(err error) error {
 	return err
 }
 
-// rotateAndReport is the part of Rotate that holds the barrier's lock. It
+// rotateAndReport is the part of rotate that holds the barrier's lock. It
 // rotates and hands the new epoch to BarrierConfig.VerifiedEpochHook. hookErr is
 // the hook's own error, which it does not format; err is the rotation's.
-func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr, err error) {
+func (b *Barrier) rotateAndReport(ctx context.Context, next SymmetricAlgorithm) (newEpoch uint64, hookErr, err error) {
 	b.mu.Lock()
 	// Deferred, so a panic in a tracker or the hook cannot leave the lock held.
 	defer b.mu.Unlock()
@@ -2764,7 +2861,7 @@ func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr
 			b.reportEpochDuringPanicLocked(b.epoch)
 		}
 	}()
-	newEpoch, err = b.rotateLocked(ctx)
+	newEpoch, err = b.rotateLocked(ctx, next)
 	returned = true
 	if err != nil {
 		return newEpoch, nil, err
@@ -2853,7 +2950,40 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 	}
 }
 
-// rotateLocked is Rotate's body. It is factored out because Unseal must also be
+// nextParameters returns the algorithms of a barrier that opens epoch under the
+// AEAD next: params with one more entry, or params itself when next is 0 or the
+// AEAD of its last entry, which then holds for epoch too.
+func nextParameters(params *sealAlgorithms, next SymmetricAlgorithm, epoch uint64) *sealAlgorithms {
+	if next == 0 {
+		return params
+	}
+	entry := params.epochs[len(params.epochs)-1]
+	if entry.alg == next {
+		return params
+	}
+	entry.From, entry.AEAD, entry.alg = epoch, next.String(), next
+	return &sealAlgorithms{epochs: append(slices.Clone(params.epochs), entry), stateMAC: params.stateMAC}
+}
+
+// adoptParametersLocked installs what nextParameters returned for epoch, with
+// what follows from the AEAD of that epoch. It cannot fail. The caller must hold
+// b.mu (write lock) and install the epoch and its cipher under the same hold.
+func (b *Barrier) adoptParametersLocked(params *sealAlgorithms, epoch uint64) {
+	if params == b.params {
+		return
+	}
+	b.params = params
+	b.algorithm = params.epochs[len(params.epochs)-1].alg
+	// Extended on its own: it may hold epochs params no longer names.
+	b.cipherParams = nextParameters(b.cipherParams, b.algorithm, epoch)
+	b.maxPlaintext = b.algorithm.MaxPlaintextSize()
+	if b.configuredAlgorithm.Load() != 0 {
+		b.configuredAlgorithm.Store(uint32(b.algorithm))
+	}
+}
+
+// rotateLocked is the body of Rotate and RotateTo; next is the AEAD of the new
+// epoch, 0 the current one. It is factored out because Unseal must also be
 // able to rotate — see resolveInvocationBudget — while already holding b.mu.
 // Its records go through recordLocked: the log handler is the embedder's code,
 // and under the lock its panic or its use of the barrier must not reach the
@@ -2861,7 +2991,7 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 // none, and its records name an error by its type. The embedder may use the same
 // value elsewhere, and two goroutines must not format it at once. The caller
 // must hold the exclusive write lock.
-func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
+func (b *Barrier) rotateLocked(ctx context.Context, next SymmetricAlgorithm) (uint64, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
 	}
@@ -2903,6 +3033,14 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 
 	oldEpoch := b.epoch
 	newEpoch := b.epoch + 1
+	params := nextParameters(b.params, next, newEpoch)
+	// Only a second AEAD needs a record: a rotation that keeps the current one
+	// goes on in the earlier form.
+	if params != b.params && !b.writesCurrentFormLocked(b.sealed) {
+		return 0, fmt.Errorf("%w: it records no algorithm, so it cannot name a second one; read existing data to prove "+
+			"the configured algorithm, set SealedRootKey.Algorithm to it, call StampSealedStateMAC and SetSealedRootKey, "+
+			"then call RotateTo again", ErrInvalidSealedParameters)
+	}
 
 	// Step 1: derive the new DEK and cipher. Open the root key enclave
 	// temporarily for HKDF derivation.
@@ -2928,7 +3066,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	)
 	err = rootBuf.WithBytes(func(root []byte) error {
 		var derr error
-		dek, aead, derr = b.deriveEpochCipher(b.params, root, b.salt, newEpoch)
+		dek, aead, derr = b.deriveEpochCipher(params, root, b.salt, newEpoch)
 		return derr
 	})
 	if err != nil {
@@ -2964,8 +3102,8 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.Epoch = newEpoch
 	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
-	// The last entry of the record holds for the new epoch too.
-	writeParameters(candidate, b.params)
+	// The last entry of params holds for the new epoch.
+	b.writeFormLocked(candidate, params)
 	// Re-authenticate the metadata: Epoch and KnownEpochs both changed, and a
 	// blob whose MAC still covered the OLD values would be rejected by the next
 	// Unseal (correctly — it would be indistinguishable from an edited one).
@@ -2989,6 +3127,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// under the held write lock. After this point the NEW key is active and the
 	// rotation has succeeded; the trackers below are reset against the new epoch.
 	b.epoch = newEpoch
+	b.adoptParametersLocked(params, newEpoch)
 	// The persister reported the new state durable and the root key stamped its
 	// StateMAC: the new epoch is verified. The floor rises with the epoch,
 	// before the caller's trackers run below.
@@ -3137,7 +3276,7 @@ func (b *Barrier) purgeEpochsBeforeLocked(ctx context.Context, minEpoch uint64) 
 	candidate.KnownEpochs = sortedEpochsWithout(b.knownEpochs, retire)
 	// Nothing in the record names an algorithm only the purged epochs used.
 	params := b.params.forEpochs(candidate.KnownEpochs)
-	writeParameters(candidate, params)
+	b.writeFormLocked(candidate, params)
 	// KnownEpochs is covered by the metadata MAC, so a purge must re-stamp it
 	// for the same reason Rotate does: otherwise the reduced blob fails its own
 	// authentication on the next Unseal.
@@ -3882,19 +4021,25 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 //
 // An HKDFV3 blob without Parameters gets the barrier's own, for the epochs in
 // its KnownEpochs, so an embedder that copies the fields it knows loses nothing.
-// An HKDFV2 blob with an Algorithm of 0 gets the barrier's current one. An
-// epoch's algorithms are those of the cipher the barrier keeps for it, also when
-// a live reload left the epoch out of its record. An epoch above the current one
-// has those of the record's last entry, as a rotation gives it.
+// An HKDFV2 blob with an Algorithm of 0 gets the barrier's current one, unless the
+// barrier's own sealed root key records none either: then nothing has proven the
+// configured cipher, and the blob keeps the 0. An epoch's algorithms are those of
+// the cipher the barrier keeps for it, also when a live reload left the epoch out
+// of its record. An epoch above the current one has those of the record's last
+// entry, as Rotate gives it.
 //
-// Parameters that differ from the barrier's, and Parameters in a blob of another
-// version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
+// Parameters are compared by what they say for each epoch in KnownEpochs, so an
+// entry may start at an epoch the blob does not name, and are stamped as given.
+// Parameters that name other algorithms than the barrier has, or start at epoch 0
+// where the barrier's do not, and Parameters in a blob of another version, are
+// refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
 // whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
 // barrier's for one of them, and a blob of either version that names an epoch up
 // to the current one for which the barrier has neither a record nor a cipher.
 // An HKDFV3 blob whose Strategy is StrategyNone, or whose Algorithm is not the one
 // its record names for the current epoch, is refused as a load refuses it.
-// A refused blob is unchanged.
+// A blob of either version that names an epoch 0 is refused too. A refused blob is
+// unchanged.
 //
 // The barrier must be unsealed, because the root key is the MAC key. A
 // StrategyNone deployment keeps no root key and expects no MAC; calling this
@@ -3926,14 +4071,21 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 			stamped.Parameters = own
 		}
 	}
-	if sealed.HKDFVersion == HKDFV2 && sealed.Algorithm == 0 {
+	if sealed.HKDFVersion == HKDFV2 && sealed.Algorithm == 0 && b.recordsAlgorithmLocked() {
 		stamped.Algorithm = b.algorithm
 	}
 	if err := checkStampedParameters(&stamped); err != nil {
 		return err
 	}
-	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(own) {
-		return ErrInvalidSealedParameters
+	if sealed.HKDFVersion == HKDFV3 {
+		if !stamped.Parameters.sameFor(sealed.KnownEpochs, own) {
+			return ErrInvalidSealedParameters
+		}
+		// There is no epoch 0 for an entry to start at, except where the record
+		// this barrier loaded already does.
+		if stamped.Parameters.Epochs[0].From == 0 && own.Epochs[0].From != 0 {
+			return ErrInvalidSealedParameters
+		}
 	}
 	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(&stamped) {
 		return ErrInvalidSealedParameters
@@ -3950,7 +4102,7 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 // epoch the loaded blob names they are those of its record, which for a kept
 // cipher are the ones it was derived with: a live reload that changes them is
 // refused. For an epoch it does not name they are those of the cipher the barrier
-// keeps. An epoch above the current one continues the last entry, as a rotation
+// keeps. An epoch above the current one continues the last entry, as Rotate
 // does. It reports false for any other epoch, also when an entry of the record
 // reaches over it. Caller must hold b.mu.
 func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
@@ -3964,15 +4116,12 @@ func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
 }
 
 // recordForEpochsLocked returns the record of a blob that names the known
-// epochs, or nil when the barrier has no algorithms for one of them. It leaves
-// out an epoch 0, which no record describes. Caller must hold b.mu.
+// epochs, or nil when the barrier has no algorithms for one of them, as for an
+// epoch 0. Caller must hold b.mu.
 func (b *Barrier) recordForEpochsLocked(known []uint64) *Parameters {
 	p := &Parameters{StateMAC: b.params.stateMAC}
 	var previous uint64
 	for _, epoch := range slices.Sorted(slices.Values(known)) {
-		if epoch == 0 {
-			continue
-		}
 		a, ok := b.epochParametersLocked(epoch)
 		if !ok {
 			return nil
@@ -3992,11 +4141,15 @@ func (b *Barrier) recordForEpochsLocked(known []uint64) *Parameters {
 }
 
 // hasEarlierFormParametersLocked reports whether the barrier has, for every
-// epoch sealed names, the algorithms an HKDFV2 blob means: its Algorithm, with
-// the default names. Caller must hold b.mu.
+// epoch sealed names, the algorithms an HKDFV2 blob means: its Algorithm, or the
+// barrier's when it records none, with the default names. Caller must hold b.mu.
 func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
+	alg := sealed.Algorithm
+	if alg == 0 {
+		alg = b.algorithm
+	}
 	for _, epoch := range sealed.KnownEpochs {
-		if p, ok := b.epochParametersLocked(epoch); !ok || p.alg != sealed.Algorithm || p.KDF != kdfNameHKDFSHA256 {
+		if p, ok := b.epochParametersLocked(epoch); !ok || p.alg != alg || p.KDF != kdfNameHKDFSHA256 {
 			return false
 		}
 	}
@@ -4004,14 +4157,15 @@ func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
 }
 
 // checkStampedParameters refuses, before a key is used, to stamp a blob whose
-// version and Parameters do not belong together. An HKDFV3 blob is judged as a
-// load judges it, by recordedParameters. SetSealedRootKey judges everything else,
-// an epoch 0 in KnownEpochs included: no record describes that epoch.
+// version and Parameters do not belong together, or that names an epoch 0, which
+// no data has and every load refuses. An HKDFV3 blob is judged as a load judges
+// it, by recordedParameters. SetSealedRootKey judges everything else.
 func checkStampedParameters(s *SealedRootKey) error {
+	if slices.Contains(s.KnownEpochs, 0) {
+		return ErrInvalidSealedParameters
+	}
 	if s.HKDFVersion == HKDFV3 {
-		judged := *s
-		judged.KnownEpochs = slices.DeleteFunc(slices.Clone(s.KnownEpochs), func(epoch uint64) bool { return epoch == 0 })
-		_, err := recordedParameters(&judged)
+		_, err := recordedParameters(s)
 		return err
 	}
 	if s.Parameters != nil {
@@ -4037,8 +4191,9 @@ func checkStampedParameters(s *SealedRootKey) error {
 // cluster.
 //
 // There is no barrier to ask for the algorithms: an HKDFV3 blob without
-// Parameters is refused with ErrInvalidSealedParameters, and so is one whose
-// Parameters a load would refuse.
+// Parameters is refused with ErrInvalidSealedParameters, and so are one whose
+// Parameters a load would refuse and a blob of either version that names an
+// epoch 0.
 //
 // The same ordering rule applies: stamp only once every covered field has its
 // final value. See StampSealedStateMAC for the full list.
@@ -4125,8 +4280,9 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // first), and one below the barrier's claimed LoadGeneration is retained with
 // the claimed generation, re-stamped, after the StatePersister (when one is
 // configured) has written that copy; when the write fails the reload is refused
-// with *StatePersistError and the barrier is unchanged. A superseded barrier
-// writes no claim: it refuses such a blob with *SupersededError, unchanged.
+// with *StatePersistError and the barrier is unchanged. With a StatePersister the
+// HKDFV2 form of the claimed generation is retained in the same way, in the HKDFV3
+// form the barrier holds. A superseded barrier writes no claim: it refuses such a blob with *SupersededError, unchanged.
 //
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
@@ -4269,8 +4425,9 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 
 	// A verified blob below this barrier's claim is its own older state. The
 	// claim is carried into the retained copy and made durable before the copy
-	// is adopted, so every loader of the persisted state claims above it.
-	if verified && sealed.LoadGeneration < b.loadGeneration {
+	// is adopted, so every loader of the persisted state claims above it. The
+	// earlier form of the claimed generation takes the claimed form the same way.
+	if verified && (sealed.LoadGeneration < b.loadGeneration || b.revertsFormLocked(sealed)) {
 		if err := b.carryClaimLocked(sealed, params); err != nil {
 			return err
 		}
@@ -4389,7 +4546,7 @@ func (b *Barrier) loadedParametersLocked(sealed *SealedRootKey) (SymmetricAlgori
 // gives the load and nothing more: Unseal asks the constructed strategy.
 func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, error) {
 	recorded := sealed.Algorithm
-	if configured := b.config.Algorithm; configured != 0 {
+	if configured := SymmetricAlgorithm(b.configuredAlgorithm.Load()); configured != 0 {
 		if recorded != 0 && recorded != configured {
 			return 0, &AlgorithmMismatchError{Sealed: recorded, Configured: configured}
 		}
@@ -4410,8 +4567,16 @@ func checkUsable(alg SymmetricAlgorithm) error {
 	return checkFIPSApproved(alg)
 }
 
+// revertsFormLocked reports whether adopting sealed would put the HKDFV2 form in
+// place of the HKDFV3 one in force, where this barrier writes the current form.
+// The caller must hold b.mu.
+func (b *Barrier) revertsFormLocked(sealed *SealedRootKey) bool {
+	return sealed.HKDFVersion == HKDFV2 && b.sealed != nil && b.sealed.HKDFVersion == HKDFV3 &&
+		b.writesCurrentFormLocked(sealed)
+}
+
 // carryClaimLocked raises sealed, a private copy of a verified blob below this
-// barrier's claim, to the claimed load generation, re-stamps it and hands it to
+// barrier's claim or of the earlier form of it, to the claimed load generation, re-stamps it and hands it to
 // the StatePersister when one is configured. Only the current holder of the
 // sealed state writes its claim: a superseded barrier is refused with
 // *SupersededError. On an error the barrier is unchanged and sealed must not be
@@ -4421,11 +4586,9 @@ func (b *Barrier) carryClaimLocked(sealed *SealedRootKey, params *sealAlgorithms
 		return &SupersededError{Observed: b.supersededBy, Claimed: b.loadGeneration}
 	}
 	sealed.LoadGeneration = b.loadGeneration
-	// What is persisted has the current form, so the blob this barrier wrote with
-	// its claim is never replaced by the earlier one.
-	if b.config.StatePersister != nil {
-		writeParameters(sealed, params)
-	}
+	// The blob this barrier wrote with its claim is never replaced by the earlier
+	// form of it.
+	b.writeFormLocked(sealed, params)
 	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
 	defer cancel()
 	if err := b.restampStateMACFromEnclaveLocked(ctx, sealed); err != nil {
@@ -4487,12 +4650,13 @@ func (b *Barrier) backoffStateLocked() (failedAttempts, lastFailedUnixNano int64
 	return b.failedAttempts, b.lastFailedAt.UnixNano()
 }
 
-// sameStateBelowClaim reports whether loaded is claimed from before its claim:
-// loaded names a lower LoadGeneration and the two differ in nothing else but
+// sameClaimedState reports whether loaded is claimed from before its claim, or in
+// another form: loaded names no higher LoadGeneration and the two differ in
+// nothing else but
 // the StateMAC, which covers the generation, the backoff counters and the form
 // the claim wrote (sameParameters).
-func sameStateBelowClaim(loaded, claimed *SealedRootKey) bool {
-	return loaded.LoadGeneration < claimed.LoadGeneration &&
+func sameClaimedState(loaded, claimed *SealedRootKey) bool {
+	return loaded.LoadGeneration <= claimed.LoadGeneration &&
 		loaded.Strategy == claimed.Strategy &&
 		loaded.Version == claimed.Version &&
 		loaded.Epoch == claimed.Epoch &&
@@ -4514,7 +4678,8 @@ func sameStateBelowClaim(loaded, claimed *SealedRootKey) bool {
 // BarrierConfig.StatePersister when one is configured.
 //
 // The write keeps this barrier's claim: when the loaded blob is the claimed
-// state from before that claim (sameStateBelowClaim), the claimed state is
+// state from before that claim or in its earlier form (sameClaimedState), the
+// claimed state is
 // written with the counters. No root key is at hand to stamp the claim into any
 // other blob, so one that differs further is written as it was loaded.
 // Caller must hold b.mu (write lock).
@@ -4541,7 +4706,7 @@ func (b *Barrier) persistBackoffState() {
 		return
 	}
 	state := cloneSealedRootKey(b.sealed)
-	if b.claimedState != nil && sameStateBelowClaim(b.sealed, b.claimedState) {
+	if b.claimedState != nil && sameClaimedState(b.sealed, b.claimedState) {
 		state = cloneSealedRootKey(b.claimedState)
 		state.FailedAttempts, state.LastFailedUnixNano = failedAttempts, lastFailed
 	}
