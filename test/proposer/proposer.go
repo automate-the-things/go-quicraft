@@ -148,6 +148,15 @@ const retryInterval = 20 * time.Millisecond
 // ErrTimeout, reporting leadership churn as a slow shard.
 const minAttempt = 200 * time.Millisecond
 
+// now is the clock drive measures the budget of each attempt with. It is a
+// variable so that the unit tests can set the time; nothing else assigns it.
+var now = time.Now
+
+// proposeOnce is the single attempt of Try and TryWith. It is a variable so that
+// the unit tests can refuse an attempt of the exported functions without a
+// cluster; nothing else assigns it.
+var proposeOnce = Once
+
 // ToLeader proposes cmd to whichever replica leads shardID at the moment of the
 // call, waits for the entry to commit, and fails the test on any error.
 //
@@ -199,7 +208,7 @@ func Try(
 ) (quicraft.RequestResult, error) {
 	return driveProposal(resolve, shardID, timeout,
 		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
-			return Once(h, shardID, cmd, budget)
+			return proposeOnce(h, shardID, cmd, budget)
 		})
 }
 
@@ -247,7 +256,7 @@ func TryWith(
 ) (quicraft.RequestResult, error) {
 	return drive(resolve, shardID, timeout, retryable,
 		func(h *quicraft.Host, budget time.Duration) (quicraft.RequestResult, error) {
-			return Once(h, shardID, cmd, budget)
+			return proposeOnce(h, shardID, cmd, budget)
 		})
 }
 
@@ -268,7 +277,7 @@ func drive[T any](
 	attempt func(h *quicraft.Host, budget time.Duration) (T, error),
 ) (T, error) {
 	var zero T
-	deadline := time.Now().Add(timeout)
+	deadline := now().Add(timeout)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	expiry := time.NewTimer(timeout)
@@ -282,7 +291,7 @@ func drive[T any](
 
 	for {
 		if h := resolve(shardID); h != nil {
-			remaining := time.Until(deadline)
+			remaining := deadline.Sub(now())
 			if remaining < minAttempt {
 				return zero, lastErr
 			}
