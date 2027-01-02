@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -1149,4 +1150,59 @@ func TestMemberAdmission_ClaimIsAskedAfterTheSenderBinding(t *testing.T) {
 	if addr := h.registeredAddress(1, observerID); addr != "" {
 		t.Errorf("a refused message registered the address %q", addr)
 	}
+}
+
+// Heartbeats pass through the Leader check, so the sender's role is looked up
+// without a copy of the membership for each message.
+func TestMemberAdmission_RepeatedClaimCopiesNoMembership(t *testing.T) {
+	eng, h, _, _ := claimRig(t, nil)
+	var role ReplicaRole
+	lookUp := func() { role = h.claimantRole(eng.node, 1, observerID, "spki:four") }
+	lookUp()
+	if allocs := testing.AllocsPerRun(100, lookUp); allocs != 0 {
+		t.Errorf("a repeated lookup allocates %v times, want 0", allocs)
+	}
+	if role != ReplicaRoleObserver {
+		t.Errorf("role %q, want %q", role, ReplicaRoleObserver)
+	}
+	if got := h.claimantRole(eng.node, 1, observerID, "spki:two"); got != ReplicaRoleUnknown {
+		t.Errorf("role %q for another member's identity, want %q", got, ReplicaRoleUnknown)
+	}
+
+	// The shard started again with the member as a voter.
+	eng.node = newEngineNodeWithFullMembership(t, 1, 1, proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000", observerID: "10.0.0.4:5000"},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+	})
+	if lookUp(); role != ReplicaRoleVoter {
+		t.Errorf("role %q on the shard's next node, want %q", role, ReplicaRoleVoter)
+	}
+}
+
+// A view of the membership is used while it is the newest, and for a bounded
+// time after the replica has applied more.
+func TestMemberAdmission_MemberViewAge(t *testing.T) {
+	ms := proto.Membership{Addresses: map[uint64]string{1: "10.0.0.1:5000"}}
+	node := newEngineNodeWithFullMembership(t, 1, 1, ms)
+	other := newEngineNodeWithFullMembership(t, 1, 1, ms)
+	readAt := time.Now()
+	view := newMemberView(node, readAt)
+	applied := node.Peer().ConfigFoldedThrough()
+	for _, tc := range []struct {
+		name    string
+		node    *engine.Node
+		applied uint64
+		age     time.Duration
+		want    bool
+	}{
+		{"nothing applied since", node, applied, time.Hour, true},
+		{"more applied, young", node, applied + 1, memberViewMaxAge - 1, true},
+		{"more applied, old", node, applied + 1, memberViewMaxAge, false},
+		{"another node", other, applied, 0, false},
+	} {
+		if got := view.usable(tc.node, tc.applied, readAt.Add(tc.age)); got != tc.want {
+			t.Errorf("%s: usable %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	runtime.KeepAlive(node)
 }
