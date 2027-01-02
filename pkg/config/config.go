@@ -892,9 +892,11 @@ func (c *Config) validateTiming() error {
 	// rng.Intn(electionTimeout). A value >= 2^63 narrows to a NEGATIVE int and
 	// panics StartShard; a value in (2^62, 2^63) survives the narrowing but
 	// produces an electionTimeout so large the shard never elects. Capping at
-	// MaxInt32 keeps every downstream int conversion and arithmetic
-	// (including 2*HeartbeatRTT below) safely in range. Real deployments use
-	// tick multiples in the tens; two billion is far beyond any legitimate value.
+	// MaxInt32 keeps the int conversions in range on every platform. It keeps
+	// the multiples of ElectionRTT that raft computes as int (up to 30 times,
+	// for a quiesced shard) in range only where int has 64 bits; where it has
+	// 32 bits, a value near the cap can still overflow them. Real deployments
+	// use tick multiples in the tens, far below that.
 	if c.HeartbeatRTT > math.MaxInt32 {
 		return newValidationError("HeartbeatRTT",
 			"must be <= 2147483647 (raft narrows the tick multiple to int)")
