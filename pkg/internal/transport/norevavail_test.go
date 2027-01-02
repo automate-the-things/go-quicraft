@@ -244,6 +244,40 @@ func generalNameForms() []generalNameForm {
 		{"last byte not in IA5", []byte{'c', 'a', 0xff}},
 	}
 
+	// The forms of a DirectoryString, as the partyName and as the nameAssigner.
+	var ediAccepted, ediRefused []nameContent
+	both := func(list []nameContent, what string, der []byte) []nameContent {
+		return append(list,
+			nameContent{"party: " + what, party(der...)},
+			nameContent{"assigner: " + what, join(assigner(der...), party(text...))})
+	}
+	for _, c := range []nameContent{
+		{"utf8String", derElement(0x0c, []byte("c\u00e9\U0010ffff")...)},
+		{"printableString", derElement(0x13, []byte("azAZ09 '()+,-./:=?")...)},
+		// Not in the character set, but crypto/x509 accepts both in a name.
+		{"printableString with an asterisk and an ampersand", derElement(0x13, '*', '&')},
+		{"teletexString", derElement(0x14, 'c', 0xe9)},
+		{"universalString", derElement(0x1c, 0, 0, 0, 'c', 0, 0x10, 0xff, 0xff)},
+		{"bmpString", derElement(0x1e, 0, 'c', 0xd7, 0xff, 0xe0, 0)},
+	} {
+		ediAccepted = both(ediAccepted, c.name, c.der)
+	}
+	for _, c := range []nameContent{
+		{"utf8String cut inside a character", derElement(0x0c, 'c', 0xc3)},
+		{"utf8String with a surrogate", derElement(0x0c, 0xed, 0xa0, 0x80)},
+		{"printableString with an at sign", derElement(0x13, 'c', '@')},
+		{"printableString with a byte outside ASCII", derElement(0x13, 'c', 0xe9)},
+		{"universalString of 5 bytes", derElement(0x1c, 0, 0, 0, 'c', 0)},
+		{"universalString with a surrogate", derElement(0x1c, 0, 0, 0xd8, 0)},
+		{"universalString above the last code point", derElement(0x1c, 0, 0x11, 0, 0)},
+		{"universalString with the highest bit set", derElement(0x1c, 0x80, 0, 0, 'c')},
+		{"bmpString of 3 bytes", derElement(0x1e, 0, 'c', 0)},
+		{"bmpString with the first surrogate", derElement(0x1e, 0, 'c', 0xd8, 0)},
+		{"bmpString with the last surrogate", derElement(0x1e, 0xdf, 0xff)},
+	} {
+		ediRefused = both(ediRefused, c.name, c.der)
+	}
+
 	return []generalNameForm{
 		{
 			name: "otherName", tag: 0xa0,
@@ -313,15 +347,8 @@ func generalNameForms() []generalNameForm {
 		},
 		{
 			name: "ediPartyName", tag: 0xa5,
-			accepted: []nameContent{
-				{"utf8String", party(text...)},
-				{"with an assigner", join(assigner(text...), party(text...))},
-				{"printableString", party(derElement(0x13, 'c', 'a')...)},
-				{"teletexString", party(derElement(0x14, 'c', 'a')...)},
-				{"universalString", party(derElement(0x1c, 0, 0, 0, 'c')...)},
-				{"bmpString", party(derElement(0x1e, 0, 'c')...)},
-			},
-			refused: []nameContent{
+			accepted: ediAccepted,
+			refused: append(ediRefused, []nameContent{
 				{"empty", nil},
 				{"party missing", assigner(text...)},
 				{"party without its tag", text},
@@ -335,7 +362,7 @@ func generalNameForms() []generalNameForm {
 				{"party cut short", party(cutShort...)},
 				{"assigner without a string", join(assigner(), party(text...))},
 				{"assigner that is no directory string", join(assigner(derElement(0x16, 'c', 'a')...), party(text...))},
-			},
+			}...),
 		},
 		{
 			name: "uniformResourceIdentifier", tag: 0x86,
