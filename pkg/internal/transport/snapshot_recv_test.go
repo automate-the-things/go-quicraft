@@ -3572,6 +3572,23 @@ func memoryCount() (inUse, allocated int64) {
 	return int64(m.HeapAlloc), int64(m.TotalAlloc)
 }
 
+// leastOfSamples runs sample five times, each in a synctest bubble of its own,
+// and returns the smallest number of bytes it reported. The count of allocated
+// bytes is that of the whole process: what else runs in it can add to a sample
+// and never take from it, so memory the receiver itself takes is in all five.
+func leastOfSamples(t *testing.T, sample func(t *testing.T) int64) int64 {
+	t.Helper()
+	least := int64(-1)
+	for range 5 {
+		synctest.Test(t, func(t *testing.T) {
+			if got := sample(t); least < 0 || got < least {
+				least = got
+			}
+		})
+	}
+	return least
+}
+
 // chargedMemory is what every transfer of sr has charged to the budget. The
 // records are left out: they are charged for a slice that is made before the
 // first chunk comes.
@@ -3798,7 +3815,7 @@ func TestSnapshotReceive_NextFileIsReservedFirst(t *testing.T) {
 	const path, metadata = "/snapshots/file-1", 2 * memorySlack
 	for _, short := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("%d bytes short", short), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			least := leastOfSamples(t, func(t *testing.T) int64 {
 				sr := defaultSnapshotReceiver(t)
 				var record int64
 				x, frames := metadataTransfer(t, 2, func(i uint64, c *proto.SnapshotChunk) {
@@ -3824,16 +3841,17 @@ func TestSnapshotReceive_NextFileIsReservedFirst(t *testing.T) {
 				checkBudgetRestored(t, sr)
 				if short == 0 {
 					x.checkReceived(t)
-					return
+					return 0
 				}
 				var over *SnapshotMemoryBudgetExceededError
 				if !errors.As(x.rejected, &over) || over.Budget != sr.maxMemory {
 					t.Errorf("the transfer ended with %v, want the budget of %d bytes exceeded", x.rejected, sr.maxMemory)
 				}
-				if got := after - before; got > memorySlack {
-					t.Errorf("%d bytes were allocated for a file that was refused", got)
-				}
+				return after - before
 			})
+			if least > memorySlack {
+				t.Errorf("at least %d bytes were allocated for a file that was refused", least)
+			}
 		})
 	}
 }
@@ -3844,7 +3862,7 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 	const declared = 4 << 20
 	for name, frameLength := range map[string]uint32{"more than the frame": declared / 2, "more than the budget": 2 * declared} {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			least := leastOfSamples(t, func(t *testing.T) int64 {
 				sr := newSnapshotReceiver(1, declared/2, 0, 0, newTestHandler())
 				x := newTestTransfer(1, 1, 1)
 				c := x.chunk(0, nil)
@@ -3857,9 +3875,6 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 				x.link.send(frame)
 				<-x.link.gone
 				_, after := memoryCount()
-				if got := after - before; got > 4*memorySlack {
-					t.Errorf("%d bytes were allocated", got)
-				}
 				var over *SnapshotMemoryBudgetExceededError
 				if frameLength < declared {
 					if !errors.Is(x.rejected, proto.ErrBufferTooSmall) {
@@ -3869,7 +3884,11 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 					t.Errorf("the transfer ended with %v, want the budget exceeded", x.rejected)
 				}
 				checkBudgetRestored(t, sr)
+				return after - before
 			})
+			if least > 4*memorySlack {
+				t.Errorf("at least %d bytes were allocated", least)
+			}
 		})
 	}
 }
