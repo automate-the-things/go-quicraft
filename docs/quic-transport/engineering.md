@@ -1249,21 +1249,33 @@ The `snapshotReceiver` enforces host-wide limits:
   | Memory | Limit | What counts |
   |---|---|---|
   | budget | `MaxSnapshotReceiveMemory` | the data, and once the encoded length of each membership, path and file record that is kept |
-  | allowance | one sixty-fourth of the budget | the record of each chunk: its struct and its fixed fields; once the allowance is full it counts against the budget |
-  | reserve | 4.64 MiB (`snapshotSlotReserveBytes`) for each of `MaxConcurrentSnapshotReceives` | the window, and what a decoded membership takes beyond its encoded length |
+  | allowance | one sixty-fourth of the data the same transfer has charged | the blocks of chunk records; what passes the allowance counts against the budget |
+  | reserve | 4.79 MiB (`snapshotSlotReserveBytes`) for each of `MaxConcurrentSnapshotReceives` | the window, what a decoded membership takes beyond its encoded length, the table of blocks, and the first block |
+
+  The records of the chunks (`SnapshotChunks`) lie in blocks of 64
+  (`snapshotBlockChunks`). A block is charged whole, with the room of one record
+  more for what the allocator rounds up, and only then allocated; it is never
+  copied or grown. A table with one pointer for each block of the declared count,
+  128 KiB at the most, says which block is which and is allocated once. A refused
+  transfer has therefore allocated nothing beyond its reserve. The handler puts
+  the records in order in the same blocks (`validateSnapshotChunks`) and allocates
+  nothing for it.
 
   Received snapshots use at most the sum of the three: `MaxSnapshotReceiveMemory`
-  × 65/64 + `MaxConcurrentSnapshotReceives` × 4.64 MiB, 1059 MiB at the defaults.
-  One peer has the same share of the allowance as of the budget. The reserve is
+  × 65/64 + `MaxConcurrentSnapshotReceives` × 4.79 MiB, 1059 MiB at the defaults.
+  Each transfer has its allowance from its own data, so none uses up another's.
+  The sum is taken anew with each chunk: a transfer that begins with short chunks
+  gets back what its later data covers. 64 chunks of 32 KiB, the least a full
+  paced frame carries, bring the allowance for the next block. The reserve is
   computed from the limits of the format, so no legal membership needs more, and
   no other transfer can use it up. It is charged to nothing.
 
   Every part of a frame counts once at most, so no transfer costs the budget more
   than its whole frames and their structs. A snapshot the budget admits in chunks
-  of 2 MiB is admitted with every send rate. `reserveShares`, behind
-  `reserveChunkMemory`, is the only code that charges the budget.
-  `maxAdmissibleChunkCount` uses the same sum: as many chunks as the allowance and
-  the budget have room for records.
+  of 2 MiB is admitted with every send rate. `reserveChunkMemory` is
+  the only code that charges the budget.
+  `maxAdmissibleChunkCount` uses the same sum: the first
+  block, which is the reserve's, and as many more as the budget has room for.
   `TransportConfig.Validate` refuses a value above 0 but below
   `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
   needs; 0 selects the default. Both budget rejections name
@@ -1365,14 +1377,17 @@ an honest chunk takes. The declared count is bounded by
 **Send rate:** `MaxSnapshotSendRate` puts everything a host sends in snapshots
 under one `snapshotSendBudget`, `SendSnapshotStreaming` and `SendSnapshot`
 alike. What counts is the encoded frame, with the path and the membership that
-every chunk repeats. A snapshot producer asks `SnapshotSendChunkSize` once for
+every chunk repeats, and the 64 bytes of the header frame that begins a transfer. A snapshot producer asks `SnapshotSendChunkSize` once for
 each transfer, because the header declares the number of chunks before the first
 one is sent. The frame is what the rate passes in one second, between 64 KiB and
 2 MiB, and never less than twice what it repeats, so at least half of it is data.
 A receiver admits `defaultMaxSnapshotChunkCount` chunks, so a snapshot that would
 need more gets longer frames: at the least rate that is one above 32 GiB.
 With the setting at 0 the data of a chunk is 2 MiB, and there is no
-budget, no turn and no wait.
+budget, no turn and no wait. With any setting the whole frame stays within the
+16 MiB the format allows: beside a very large membership a chunk carries less
+data. A snapshot that would need a longer frame, or more chunks than a receiver
+admits, is refused before its stream is opened.
 
 A transfer first takes a turn (`begin`). As many run at once as leave each frame
 15 s (`snapshotFrameSeconds`) on its way, against the 30 s a receiver waits for
@@ -1391,7 +1406,8 @@ rate that is a frame of more than 960 KiB, for a path and membership of more tha
 480 KiB or for a snapshot that needs frames of that length to stay within the
 number of chunks.
 
-Before each chunk the transfer waits until the rate has passed that frame. The
+Before its header and before each chunk the transfer waits until the rate has
+passed that frame. The
 transfers take the rate in quarters of a usual frame, one behind the other, so
 they share it evenly, and when one ends the others get its part. The wait holds
 no lock, and the write deadline of a chunk starts after it. Snapshots have
@@ -1401,9 +1417,8 @@ budget.
 Source: `pkg/internal/transport/snapshot_send_rate.go`
 
 **Memory budget safety:** `transferMemory` records every charge of a transfer, and
-`receiveChunks` defers its `release`, the only one, which restores the budget and
-the allowance on all exit paths, including early
-returns on error. Without this, early returns after processing N>0 chunks would
+`receiveChunks` defers its `release`, the only one, which restores the budget on
+all exit paths, including early returns on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
 

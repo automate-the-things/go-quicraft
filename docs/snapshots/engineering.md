@@ -251,7 +251,7 @@ Per host, on `config.TransportConfig`:
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit of each transfer |
 | `MaxSnapshotSendRate` | 0 (no limit) | bytes per second this host sends in snapshots, over all its transfers together |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
-| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory, and a host uses one sixty-fourth of it for the records of the chunks and a fixed 4.64 MiB for each slot on top. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
+| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory, and on top each transfer uses up to one sixty-fourth of its data for the records of its chunks and a fixed 4.79 MiB for its slot. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
 
 With the defaults that share is 512 MiB, and a larger snapshot is refused on
 every attempt. Size the pool at more than n/ceil(n/2) (about 2) times the

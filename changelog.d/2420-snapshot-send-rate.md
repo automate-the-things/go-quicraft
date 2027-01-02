@@ -24,13 +24,17 @@
 - A snapshot in small chunks takes no more of `MaxSnapshotReceiveMemory` than
   one in large chunks. A receiver keeps the membership once for each snapshot and
   the path and record of a file once for each file, and counts these and the data.
-  The fixed record of each chunk counts against an allowance of one sixty-fourth
-  of the setting on top of it, and against the setting once that is full. Each
-  transfer a host receives at once has a fixed reserve of 4.64 MiB besides (#2420).
+  The fixed record of each chunk counts against an allowance on top, one
+  sixty-fourth of the data of its own transfer, and against the setting beyond
+  that. Each transfer a host receives at once has a fixed reserve of 4.79 MiB
+  besides (#2420).
 - A snapshot whose chunks do not all have the same membership is refused as
   `malformed` (#2420).
 
 ### Fixed
 
+- A snapshot with a very large membership goes out in frames the format allows:
+  its chunks carry less data. One that cannot be sent so is refused before its
+  stream is opened (#2420).
 - A slow disk no longer holds back the shards of an engine worker that sends a
   snapshot: the transfer opens the snapshot's file itself (#2420).
