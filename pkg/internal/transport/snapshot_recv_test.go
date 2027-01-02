@@ -3906,8 +3906,11 @@ func chargedMemory(sr *snapshotReceiver) int64 {
 // TestSnapshotReceive_DataKeepsNoFrame receives frames with 64 KiB, 1 MiB and
 // 2 MiB of data, each in two parts. Between the parts and after the frame, the
 // memory in use is what is charged: the data, and once for all frames the path
-// and the membership. Nothing is allocated for a frame but its data.
+// and the membership. Nothing is allocated for a frame but its data. It runs on
+// one processor: the runtime keeps memory of its own for each processor that
+// collects, which on a machine with many is more than memorySlack.
 func TestSnapshotReceive_DataKeepsNoFrame(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	synctest.Test(t, func(t *testing.T) {
 		sizes := []int{64 << 10, 1 << 20, 2 << 20, 64 << 10, 0, 1}
 		sr := defaultSnapshotReceiver(t)
@@ -3923,10 +3926,15 @@ func TestSnapshotReceive_DataKeepsNoFrame(t *testing.T) {
 		check := func(when string, i int) {
 			synctest.Wait()
 			inUse, allocated := memoryCount()
-			if got, want := inUse-base, chargedMemory(sr); got > want+memorySlack || got < want-memorySlack {
+			// The slot's reserve, not the budget, holds the first block of records.
+			if got, want := inUse-base, chargedMemory(sr); got > want+blockCharge()+memorySlack || got < want-memorySlack {
 				t.Errorf("%s of chunk %d: %d bytes are in use, %d are charged", when, i, got, want)
 			}
-			if got, most := allocated-before, int64(sizes[i])+memorySlack; got > most {
+			most := int64(sizes[i]) + memorySlack
+			if i == 0 {
+				most += blockCharge()
+			}
+			if got := allocated - before; got > most {
 				t.Errorf("%s of chunk %d: %d bytes were allocated for it, its data has %d", when, i, got, sizes[i])
 			}
 		}
@@ -4178,8 +4186,10 @@ func metadataTransfer(t *testing.T, count uint64, change func(i uint64, c *proto
 
 // TestSnapshotReceive_RepeatedMetadataIsNotDecoded receives chunks that repeat
 // a path, a file record and a membership of 100 KiB. After the first chunk none
-// of the three takes memory, and every chunk holds all of them.
+// of the three takes memory, and every chunk holds all of them. It runs on one
+// processor: a thread the runtime starts for another takes more than the limit.
 func TestSnapshotReceive_RepeatedMetadataIsNotDecoded(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	synctest.Test(t, func(t *testing.T) {
 		sr := defaultSnapshotReceiver(t)
 		x, frames := metadataTransfer(t, 4, nil)
