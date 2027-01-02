@@ -9,7 +9,6 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"math/big"
 	"net"
 	"slices"
@@ -102,7 +101,8 @@ func presenting(ca *reloadCA, leaf *reloadCA, intermediates ...*reloadCA) *MTLSC
 // TestNoRevAvailContradiction_RefusedInHandshake checks RFC 9608 §3 on both
 // sides of a handshake, without a revocation checker: a certificate with
 // noRevAvail is refused when it also has the CA flag, a CRL distribution point,
-// a freshest-CRL extension or an OCSP location, and only then.
+// a freshest-CRL extension, an OCSP location or an access location that is
+// malformed, and only then.
 func TestNoRevAvailContradiction_RefusedInHandshake(t *testing.T) {
 	ca := newReloadCA(t, "norevavail-ca")
 	leaf := func(edit func(*x509.Certificate)) *MTLSConfig {
@@ -115,6 +115,10 @@ func TestNoRevAvailContradiction_RefusedInHandshake(t *testing.T) {
 	markedCA := noRevAvailCert(t, ca, 13, asCA(noRevAvailExt))
 	markedRoot := noRevAvailCert(t, nil, 14, asCA(noRevAvailExt))
 	trustedLeaf := noRevAvailCert(t, nil, 15, withExtensions(noRevAvailExt, ocspNameExt))
+	// The location of the CA issuer, 1.3.6.1.5.5.7.48.2, is a DNS name that is
+	// not an IA5String. crypto/x509 accepts the certificate.
+	malformedNameExt := accessInfo(slices.Concat(
+		derElement(6, 0x2b, 6, 1, 5, 5, 7, 0x30, 2), derElement(0x82, 'c', 'a', 0xe9)))
 
 	for _, tc := range []struct {
 		name string
@@ -135,6 +139,7 @@ func TestNoRevAvailContradiction_RefusedInHandshake(t *testing.T) {
 		})},
 		{name: "CRL locations without noRevAvail", peer: leaf(withExtensions(crlPointExt, freshestCRLExt))},
 		{name: "OCSP location without noRevAvail", peer: leaf(withExtensions(ocspNameExt))},
+		{name: "malformed name without noRevAvail", peer: leaf(withExtensions(malformedNameExt))},
 		{name: "CA flag without noRevAvail", peer: leaf(asCA())},
 		{name: "intermediate without noRevAvail", peer: under(plainCA)},
 		{
@@ -157,6 +162,7 @@ func TestNoRevAvailContradiction_RefusedInHandshake(t *testing.T) {
 			c.OCSPServer = []string{"http://ocsp.example"}
 			c.IssuingCertificateURL = []string{"http://ca.example/ca.cer"}
 		}), conflict: "OCSP location"},
+		{name: "malformed name", peer: leaf(withExtensions(noRevAvailExt, malformedNameExt)), conflict: "unreadable authority information access"},
 		{name: "intermediate", peer: under(markedCA), conflict: "CA flag"},
 		// One chain ends at markedCA as the anchor, the other goes through it.
 		{name: "intermediate that is an anchor too", peer: under(markedCA), bundle: []*reloadCA{markedCA}, conflict: "CA flag"},
@@ -202,10 +208,166 @@ func derElement(tag byte, content ...byte) []byte {
 	return append([]byte{tag, byte(len(content))}, content...)
 }
 
+// nameContent is the content of a GeneralName, without its tag and length.
+type nameContent struct {
+	name string
+	der  []byte
+}
+
+// generalNameForm is a name form with the first byte of its encoding.
+type generalNameForm struct {
+	name              string
+	tag               byte
+	accepted, refused []nameContent
+}
+
+// generalNameForms lists the name forms of RFC 5280 §4.2.1.6. Each has contents
+// that have the form and contents that do not.
+func generalNameForms() []generalNameForm {
+	join := slices.Concat[[]byte]
+	// What follows builds a name with the common name "ca".
+	var (
+		oid      = derElement(6, 0x55, 4, 3)
+		padded   = derElement(6, 0x55, 0x80, 3)
+		text     = derElement(0x0c, 'c', 'a')
+		cutShort = []byte{0x0c, 3, 'c', 'a'}
+		// Tag number 31 takes a second byte.
+		highTag = []byte{0xdf, 31, 2, 'c', 'a'}
+	)
+	rdn := func(attribute ...[]byte) []byte { return derElement(0x31, derElement(0x30, join(attribute...)...)...) }
+	dn := func(rdns ...[]byte) []byte { return derElement(0x30, join(rdns...)...) }
+	// The two explicitly tagged elements of an ediPartyName.
+	assigner := func(content ...byte) []byte { return derElement(0xa0, content...) }
+	party := func(content ...byte) []byte { return derElement(0xa1, content...) }
+	ia5Refused := []nameContent{
+		{"first byte not in IA5", []byte{0x80, 'a'}},
+		{"last byte not in IA5", []byte{'c', 'a', 0xff}},
+	}
+
+	return []generalNameForm{
+		{
+			name: "otherName", tag: 0xa0,
+			accepted: []nameContent{
+				{"text", join(oid, derElement(0xa0, text...))},
+				{"value with a high tag number", join(oid, derElement(0xa0, highTag...))},
+			},
+			refused: []nameContent{
+				{"empty", nil},
+				{"type missing", derElement(0xa0, text...)},
+				{"type with a padded component", join(padded, derElement(0xa0, text...))},
+				{"value missing", oid},
+				{"value without its tag", join(oid, text)},
+				{"value with tag 1", join(oid, derElement(0xa1, text...))},
+				{"value with a primitive tag", join(oid, derElement(0x80, text...))},
+				{"value empty", join(oid, derElement(0xa0))},
+				{"value cut short", join(oid, derElement(0xa0, cutShort...))},
+				{"two values", join(oid, derElement(0xa0, join(text, text)...))},
+				{"element after the value", join(oid, derElement(0xa0, text...), text)},
+			},
+		},
+		{
+			name: "rfc822Name", tag: 0x81,
+			accepted: []nameContent{{"address", []byte("ca@ca.example")}, {"empty", nil}, {"last IA5 byte", []byte{0x7f}}},
+			refused:  ia5Refused,
+		},
+		{
+			name: "dNSName", tag: 0x82,
+			accepted: []nameContent{{"name", []byte("ca.example")}, {"empty", nil}},
+			refused:  ia5Refused,
+		},
+		{
+			name: "x400Address", tag: 0xa3,
+			accepted: []nameContent{
+				// A country name and nothing else.
+				{"country", derElement(0x30, derElement(0x61, derElement(0x13, 'D', 'E')...)...)},
+				{"with domain attributes", join(derElement(0x30), derElement(0x30))},
+			},
+			refused: []nameContent{
+				{"element cut short", []byte{0x30, 3, 0x13, 0}},
+				{"second element cut short", []byte{0x30, 0, 0x30}},
+			},
+		},
+		{
+			name: "directoryName", tag: 0xa4,
+			accepted: []nameContent{
+				{"common name", dn(rdn(oid, text))},
+				{"two relative names", dn(rdn(oid, text), rdn(oid, text))},
+				{"two attributes in a relative name", dn(derElement(0x31, join(
+					derElement(0x30, join(oid, text)...), derElement(0x30, join(oid, text)...))...))},
+				{"value with a high tag number", dn(rdn(oid, highTag))},
+				{"no relative name", dn()},
+			},
+			refused: []nameContent{
+				{"empty", nil},
+				{"set for the sequence", derElement(0x31, rdn(oid, text)...)},
+				{"two names", join(dn(rdn(oid, text)), dn(rdn(oid, text)))},
+				{"relative name that is no set", dn(derElement(0x30, derElement(0x30, join(oid, text)...)...))},
+				{"relative name without an attribute", dn(rdn(oid, text), derElement(0x31))},
+				{"attribute that is no sequence", dn(derElement(0x31, derElement(0x31, join(oid, text)...)...))},
+				{"attribute without a type", dn(rdn(text))},
+				{"type with a padded component", dn(rdn(padded, text))},
+				{"attribute without a value", dn(rdn(oid))},
+				{"value cut short", dn(rdn(oid, cutShort))},
+				{"two values", dn(rdn(oid, text, text))},
+			},
+		},
+		{
+			name: "ediPartyName", tag: 0xa5,
+			accepted: []nameContent{
+				{"utf8String", party(text...)},
+				{"with an assigner", join(assigner(text...), party(text...))},
+				{"printableString", party(derElement(0x13, 'c', 'a')...)},
+				{"teletexString", party(derElement(0x14, 'c', 'a')...)},
+				{"universalString", party(derElement(0x1c, 0, 0, 0, 'c')...)},
+				{"bmpString", party(derElement(0x1e, 0, 'c')...)},
+			},
+			refused: []nameContent{
+				{"empty", nil},
+				{"party missing", assigner(text...)},
+				{"party without its tag", text},
+				{"party before the assigner", join(party(text...), assigner(text...))},
+				{"element after the party", join(party(text...), text)},
+				{"party with a primitive tag", derElement(0x81, text...)},
+				{"party without a string", party()},
+				{"party that is no directory string", party(derElement(0x16, 'c', 'a')...)},
+				{"party with an empty string", party(derElement(0x0c)...)},
+				{"party with two strings", party(join(text, text)...)},
+				{"party cut short", party(cutShort...)},
+				{"assigner without a string", join(assigner(), party(text...))},
+				{"assigner that is no directory string", join(assigner(derElement(0x16, 'c', 'a')...), party(text...))},
+			},
+		},
+		{
+			name: "uniformResourceIdentifier", tag: 0x86,
+			accepted: []nameContent{{"URI", []byte("http://ca.example/ca.cer")}, {"empty", nil}},
+			refused:  ia5Refused,
+		},
+		{
+			name: "iPAddress", tag: 0x87,
+			accepted: []nameContent{{"IPv4", net.IPv4(192, 0, 2, 1).To4()}, {"IPv6", net.ParseIP("2001:db8::1")}},
+			refused: []nameContent{
+				{"empty", nil},
+				{"3 bytes", make([]byte, 3)},
+				{"IPv4 with a mask", make([]byte, 8)},
+				{"IPv6 with a mask", make([]byte, 32)},
+			},
+		},
+		{
+			name: "registeredID", tag: 0x88,
+			accepted: []nameContent{{"identifier", []byte{0x55, 4, 3}}},
+			refused: []nameContent{
+				{"empty", nil},
+				{"padded component", []byte{0x55, 0x80, 3}},
+				{"cut inside a component", []byte{0x55, 0x84}},
+			},
+		},
+	}
+}
+
 // TestNoRevAvailContradiction_AccessInformationEntries: next to noRevAvail, an
 // authority information access extension is accepted only when each entry has
-// the form of RFC 5280 §4.2.2.1 and none is an OCSP location. One that cannot be
-// read is refused, because it can hide such a location.
+// the form of RFC 5280 §4.2.2.1, its name included, and none is an OCSP location.
+// One that cannot be read is refused, because it can hide such a location.
 func TestNoRevAvailContradiction_AccessInformationEntries(t *testing.T) {
 	const unreadable, ocsp = "unreadable authority information access", "OCSP location"
 	var (
@@ -260,16 +422,20 @@ func TestNoRevAvailContradiction_AccessInformationEntries(t *testing.T) {
 		{name: "OCSP location after the location", ext: accessInfo(slices.Concat(issuer, derElement(6, ocspID...), uri)), conflict: unreadable, handshake: true},
 		{name: "unreadable entry after a CA issuer", ext: accessInfo(issuer, method), conflict: unreadable, handshake: true},
 	}
-	// The name forms of RFC 5280 §4.2.1.6: 0x80 is context-specific, 0x20
-	// constructed.
-	for tag, form := range []byte{0xa0, 0x81, 0x82, 0xa3, 0xa4, 0xa5, 0x86, 0x87, 0x88} {
-		name := fmt.Sprintf("name form %d", tag)
-		location, other := derElement(form, 5, 0), derElement(form^0x20, 5, 0)
-		cases = append(cases,
-			entryCase{name: name, ext: accessInfo(slices.Concat(method, location)), handshake: true},
-			entryCase{name: name + " of an OCSP location", ext: accessInfo(slices.Concat(derElement(6, ocspID...), location)), conflict: ocsp, handshake: true},
-			entryCase{name: name + " primitive for constructed or the reverse", ext: accessInfo(slices.Concat(method, other)), conflict: unreadable, handshake: true},
-		)
+	for _, form := range generalNameForms() {
+		add := func(what string, method []byte, tag byte, content []byte, conflict string) {
+			ext := accessInfo(slices.Concat(method, derElement(tag, content...)))
+			cases = append(cases, entryCase{name: form.name + ", " + what, ext: ext, conflict: conflict, handshake: true})
+		}
+		for _, c := range form.accepted {
+			add(c.name, method, form.tag, c.der, "")
+		}
+		for _, c := range form.refused {
+			add("malformed: "+c.name, method, form.tag, c.der, unreadable)
+		}
+		add("of an OCSP location", derElement(6, ocspID...), form.tag, form.accepted[0].der, ocsp)
+		// 0x20 marks a constructed element.
+		add("primitive for constructed or the reverse", method, form.tag^0x20, form.accepted[0].der, unreadable)
 	}
 
 	ca := newReloadCA(t, "norevavail-ca")
