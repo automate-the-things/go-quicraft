@@ -34,17 +34,19 @@ check_version() {
 }
 
 [ -f VERSION ] || fail "no VERSION file"
-version=$(cat VERSION) || fail "cannot read VERSION"
+# Read VERSION once. Translate NUL to a byte outside the version alphabet
+# before the shell can discard it. The final dot preserves trailing newlines
+# through command substitution and is removed before validation.
+version=$(LC_ALL=C tr '\000' '\001' <VERSION && printf '.') || fail "cannot read VERSION"
+version=${version%.}
+newline='
+'
+version=${version%"$newline"}
+case $version in
+*"$(printf '\001')"* | *"$newline") fail "VERSION is not one line: it holds an invalid byte or more than one newline" ;;
+esac
 version=${version#v}
 check_version "VERSION '$version'" "$version"
-# The substitution above drops NUL bytes and every newline at the end, so the
-# file itself is read for what is in it beside the version: one newline or
-# nothing.
-rest=$(LC_ALL=C tr -d '0-9A-Za-z.+-' <VERSION | od -An -v -tx1 | tr -d ' \n')
-case $rest in
-'' | 0a) ;;
-*) fail "VERSION is not one line: it holds a NUL byte or more than one newline" ;;
-esac
 
 base=${API_BASE:-}
 if [ -z "$base" ]; then
