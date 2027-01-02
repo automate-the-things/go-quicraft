@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,7 +271,11 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 	})
 
 	t.Run("reads during writes never return a value older than a known commit", func(t *testing.T) {
-		const key = "counter"
+		const (
+			key       = "counter"
+			minWrites = 200
+			minReads  = 20
+		)
 		type acked struct {
 			value int
 			index uint64
@@ -335,7 +340,9 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 			}
 		}()
 
-		reads := make([]int, len(followers))
+		reads := make([]atomic.Int64, len(followers))
+		// gaveUp is set when a reader ends on its failures, before stop.
+		var gaveUp atomic.Bool
 		failures := make([][]string, len(followers))
 		for r, fi := range followers {
 			readers.Add(1)
@@ -373,7 +380,7 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 					if _, late := isUnresolved(v); late {
 						// A failed write landing after later ones; its
 						// order against them is not defined.
-						reads[r]++
+						reads[r].Add(1)
 						continue
 					}
 					if v < snap.value {
@@ -384,31 +391,47 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 						fail("FollowerRead = %d after an earlier read returned %d", v, prev)
 					}
 					prev = v
-					reads[r]++
+					reads[r].Add(1)
 				}
+				gaveUp.Store(true)
 			}()
 		}
 
-		enough := waitUntil(30*time.Second, func() bool {
-			return snapshot().value >= 200
+		// Both minimums must be met: a fast writer can finish its share before
+		// a follower has finished its reads. A reader that gave up never will.
+		waitUntil(30*time.Second, func() bool {
+			if gaveUp.Load() {
+				return true
+			}
+			for r := range reads {
+				if reads[r].Load() < minReads {
+					return false
+				}
+			}
+			return snapshot().value >= minWrites
 		})
+		writes := snapshot().value
 		close(stop)
 		writers.Wait()
 		readers.Wait()
+		// When a reader gave up, its failures fail the test. The others were
+		// stopped early, so their counts say nothing.
+		checked := make([]int64, len(followers))
 		for r := range followers {
 			for _, f := range failures[r] {
 				t.Error(f)
 			}
-			if reads[r] < 20 {
-				t.Errorf("replica %d completed %d checked reads, want at least 20", followers[r]+1, reads[r])
+			checked[r] = reads[r].Load()
+			if checked[r] < minReads && !gaveUp.Load() {
+				t.Errorf("replica %d completed %d checked reads, want at least %d", followers[r]+1, checked[r], minReads)
 			}
 		}
-		if !enough {
-			t.Errorf("the writer acknowledged only %d writes in 30s", snapshot().value)
+		if writes < minWrites && !gaveUp.Load() {
+			t.Errorf("the writer acknowledged only %d writes in 30s, want at least %d", writes, minWrites)
 		}
 		mu.Lock()
 		t.Logf("%d writes acknowledged; checked reads per follower %v; failed writes %v",
-			last.value, reads, unresolved)
+			last.value, checked, unresolved)
 		mu.Unlock()
 	})
 
