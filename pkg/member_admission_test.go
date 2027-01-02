@@ -961,8 +961,17 @@ func TestMemberAdmission_PromotedAndAdmittedMemberLeads(t *testing.T) {
 	admitted.Store(true)
 	// The member is at a term of its own and has not taken the write above, so no
 	// voter votes for it yet. Once it is admitted its term reaches the leader,
-	// which leads again above it; no replica here campaigns by timeout.
+	// which leads again above it; no replica here campaigns by timeout. Nor does
+	// a voter stop following by timeout, and while it follows it drops a
+	// candidate more than one term above it. So a voter below the member's term
+	// campaigns too, which ends that.
 	if !waitUntil(memberCheckWait, func() bool {
+		for _, id := range voters {
+			voter := c.host(id).engine.GetNode(observerShard)
+			if at := voter.Peer().Term(); at < node.Peer().Term() {
+				requestCampaign(c.host(id), voter, at)
+			}
+		}
 		campaignUntilLeader(leader, observerShard, time.Second)
 		got, _ := c.leadership(observerID)
 		return got == memberCheckLeader
@@ -977,6 +986,12 @@ func TestMemberAdmission_PromotedAndAdmittedMemberLeads(t *testing.T) {
 		if !waitUntil(memberCheckWait, func() bool { got, _ := c.leadership(id); return got == observerID }) {
 			t.Errorf("replica %d never followed the admitted member", id)
 		}
+		// A claim within memberViewMaxAge of the promotion can still name the
+		// role before it; the new leader goes on sending, so a later one follows.
+		waitUntil(memberCheckWait, func() bool {
+			asked := c.claims[id].of(observerID)
+			return len(asked) > 0 && asked[len(asked)-1].Role == ReplicaRoleVoter
+		})
 		asked := c.claims[id].of(observerID)
 		if len(asked) == 0 {
 			t.Errorf("replica %d did not ask about the promoted member", id)
