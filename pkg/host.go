@@ -9024,13 +9024,22 @@ var ErrEntropyDegenerate = errors.New(
 // sm.ResultSessionExpired, and the session must belong to the specified
 // shard. On success the session is prepared for normal proposals.
 //
-// A call whose context has already ended returns ErrCanceled or ErrTimeout and
-// leaves the session as it was.
+// A call refused before its entry is accepted leaves the session as it was: on
+// a closed or draining host, for example, on a paused shard, or with no known
+// leader. Once the entry is accepted it may still be applied, so a call that
+// fails later leaves the session unfit for proposals until a RegisterSession
+// succeeds.
 //
-// It returns ErrInvalidOperation, with the session left as it was, on a
-// witness and on a replica the membership lists with a witness role its
-// configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
-// sm.DiskStateMachine, for the reason given on that error.
+// A context that has already ended is such a refusal, with ErrCanceled or
+// ErrTimeout, unless an earlier check names another error: ErrClosed for a
+// closed host comes first, then ErrInvalidSession for the session itself, then
+// ErrShardNotFound, ErrSessionsUnsupportedOnDisk and ErrInvalidOperation for
+// the shard.
+//
+// It returns ErrInvalidOperation on a witness and on a replica the membership
+// lists with a witness role its configuration does not have. It returns
+// ErrSessionsUnsupportedOnDisk on a shard backed by an sm.DiskStateMachine, for
+// the reason given on that error.
 func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session, error) {
 	if h.closed.Load() {
 		return nil, ErrClosed
@@ -9061,21 +9070,12 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 	if err := rejectSessionsOnDisk(ns); err != nil {
 		return nil, err
 	}
-	// Refused before PrepareForRegister, so the caller's session is left as
-	// it was (see refuseSessionOp).
 	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
-	// proposeSession checks the context too, but only after the session has been
-	// changed.
-	if err := ctx.Err(); err != nil {
-		return nil, mapContextError(err)
-	}
-
-	session.PrepareForRegister()
 
 	// Propose session registration through Raft.
-	rs, err := h.proposeSession(ctx, ns, session)
+	rs, err := h.proposeSessionOp(ctx, ns, session, (*Session).PrepareForRegister)
 	if err != nil {
 		return nil, err
 	}
@@ -9104,8 +9104,17 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 // Raft consensus. Returns a RequestState that resolves when the
 // unregistration is committed and applied.
 //
-// A call whose context has already ended returns ErrCanceled or ErrTimeout and
-// leaves the session as it was, so it can still propose.
+// A call that returns an error was refused before its entry was accepted and
+// leaves the session as it was, so it can still propose: on a closed or
+// draining host, for example, on a paused shard, or with no known leader. Once
+// a RequestState is returned the session no longer proposes, whatever its
+// result.
+//
+// A context that has already ended is such a refusal, with ErrCanceled or
+// ErrTimeout, unless an earlier check names another error: ErrClosed for a
+// closed host comes first, then ErrShardNotFound and
+// ErrSessionsUnsupportedOnDisk for the shard, ErrInvalidOperation or
+// ErrInvalidSession for the session, and ErrInvalidOperation on a witness.
 //
 // It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error. Nothing can have
@@ -9130,20 +9139,31 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 	if !session.ValidForSessionOp(shardID) {
 		return nil, ErrInvalidSession
 	}
-	// Refused before PrepareForUnregister, so the caller's session is left
-	// as it was (see refuseSessionOp).
 	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
-	// proposeSession checks the context too, but only after the session has been
-	// changed.
-	if err := ctx.Err(); err != nil {
-		return nil, mapContextError(err)
+
+	return h.proposeSessionOp(ctx, ns, session, (*Session).PrepareForUnregister)
+}
+
+// proposeSessionOp proposes the operation prepare sets on a session
+// (PrepareForRegister or PrepareForUnregister) for the caller's session, and
+// changes that session only once the entry is accepted.
+//
+// The entry is built from a copy, so a refusal leaves the caller's session
+// without so much as a passing change. Every error of proposeSession is such
+// a refusal: proposeEntry returns one only when the entry did not enter the
+// proposal queue. From then on the entry may be applied and the session stays
+// marked, whatever the RequestState reports.
+func (h *Host) proposeSessionOp(ctx context.Context, ns *nodeState, session *Session, prepare func(*Session)) (*RequestState, error) {
+	op := newSession(session.ShardID(), session.ClientID(), session.OwnerID())
+	prepare(op)
+	rs, err := h.proposeSession(ctx, ns, op)
+	if err != nil {
+		return nil, err
 	}
-
-	session.PrepareForUnregister()
-
-	return h.proposeSession(ctx, ns, session)
+	prepare(session)
+	return rs, nil
 }
 
 // proposeSession proposes a session register or unregister operation through
