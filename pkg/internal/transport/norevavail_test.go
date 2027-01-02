@@ -305,6 +305,15 @@ func generalNameForms() []generalNameForm {
 		}
 		return list
 	}
+	// Members of a relative name. DER orders them by their encodings: the
+	// organization with one letter is the shortest, so its length byte is the
+	// lowest, and the types order the other two.
+	set := func(members ...[]byte) []byte { return dn(derElement(0x31, join(members...)...)) }
+	var (
+		shortOrg = derElement(0x30, join(derElement(6, 0x55, 4, 10), derElement(0x0c, 'c'))...)
+		common   = derElement(0x30, join(oid, text)...)
+		org      = derElement(0x30, join(derElement(6, 0x55, 4, 10), text)...)
+	)
 	asOtherName := func(der []byte) []byte { return join(oid, derElement(0xa0, der...)) }
 	asAttribute := func(der []byte) []byte { return dn(rdn(oid, der)) }
 	asAddress := func(der []byte) []byte { return join(derElement(0x30), der) }
@@ -357,8 +366,9 @@ func generalNameForms() []generalNameForm {
 			accepted: with([]nameContent{
 				{"common name", dn(rdn(oid, text))},
 				{"two relative names", dn(rdn(oid, text), rdn(oid, text))},
-				{"two attributes in a relative name", dn(derElement(0x31, join(
-					derElement(0x30, join(oid, text)...), derElement(0x30, join(oid, text)...))...))},
+				{"two equal attributes in a relative name", set(common, common)},
+				{"two attributes in order", set(common, org)},
+				{"three attributes in order", set(shortOrg, common, org)},
 				{"value with a high tag number", dn(rdn(oid, highTag))},
 				{"no relative name", dn()},
 			}, nestedAccepted, asAttribute),
@@ -374,6 +384,10 @@ func generalNameForms() []generalNameForm {
 				{"attribute without a value", dn(rdn(oid))},
 				{"value cut short", dn(rdn(oid, cutShort))},
 				{"two values", dn(rdn(oid, text, text))},
+				{"two attributes in the wrong order", set(org, common)},
+				{"longer attribute before a shorter one", set(common, shortOrg)},
+				{"last of three attributes in the wrong order", set(shortOrg, org, common)},
+				{"wrong order in the second relative name", dn(rdn(oid, text), derElement(0x31, join(org, common)...))},
 			}, nestedRefused, asAttribute),
 		},
 		{
