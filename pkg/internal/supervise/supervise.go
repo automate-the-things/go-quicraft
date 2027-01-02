@@ -225,6 +225,12 @@ func RunEach(n int, call func(i int)) {
 	})
 }
 
+// RunEachQuiet is RunEach for a caller that reports a call that did not end
+// normally itself.
+func RunEachQuiet(n int, call func(i int)) {
+	RunEach(n, call)
+}
+
 // DiagnosticQueueCapacity is how many contained diagnostics may wait for the
 // slog handler at once (LogContained). A record submitted while the queue is
 // full is dropped and counted in DiagnosticsDropped.

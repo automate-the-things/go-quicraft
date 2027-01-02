@@ -8,11 +8,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
@@ -305,6 +309,147 @@ func TestMemberAdmission_AbnormalEndLosesNoOtherEntry(t *testing.T) {
 				t.Errorf("%d refusals counted, want 1", n)
 			}
 		})
+	}
+}
+
+// waitingError is an error whose text is not there before release closes.
+type waitingError struct{ release <-chan struct{} }
+
+func (e waitingError) Error() string {
+	<-e.release
+	return "the text that waited"
+}
+
+// refusalLog makes the default logger keep its records until the test ends.
+func refusalLog(t *testing.T) <-chan slog.Record {
+	t.Helper()
+	records := make(chan slog.Record, 4*supervise.DiagnosticQueueCapacity)
+	installDefaultLogger(t, recordingLogHandler{records: records})
+	return records
+}
+
+// loggedError waits for the record whose message starts with prefix and returns
+// the text of its error attribute.
+func loggedError(t *testing.T, records <-chan slog.Record, prefix string) string {
+	t.Helper()
+	deadline := time.After(memberCheckWait)
+	for {
+		select {
+		case r := <-records:
+			if !strings.HasPrefix(r.Message, prefix) {
+				continue
+			}
+			var text string
+			r.Attrs(func(a slog.Attr) bool {
+				if a.Key == "error" {
+					text = a.Value.String()
+				}
+				return true
+			})
+			return text
+		case <-deadline:
+			t.Fatalf("no record %q", prefix)
+		}
+	}
+}
+
+// The text of a refusal is for the log. An error that does not give it yet holds
+// neither the entries beside the refused one nor the goroutine that receives,
+// and the line names it once it is there.
+func TestMemberAdmission_ErrorThatWaitsHoldsNoEntry(t *testing.T) {
+	records := refusalLog(t)
+	release := make(chan struct{})
+	deliver, metrics := admissionRig(t, func(e ForwardedEntry) error {
+		if string(e.Command) == "refused" {
+			return waitingError{release: release}
+		}
+		return nil
+	})
+
+	delivered := make(chan []proto.Message, 1)
+	go func() {
+		delivered <- deliver(commandEntries([]byte("first"), []byte("refused"), []byte("last")))
+	}()
+	select {
+	case got := <-delivered:
+		if len(got) != 1 || len(got[0].Entries) != 2 ||
+			string(got[0].Entries[0].Cmd) != "first" || string(got[0].Entries[1].Cmd) != "last" {
+			t.Errorf("delivered %+v, want one message with the first and the last entry", got)
+		}
+		if reason := metrics.lastReason(); reason != "refused_entry" {
+			t.Errorf("drop reason %q, want refused_entry", reason)
+		}
+		close(release)
+	case <-time.After(5 * time.Second):
+		t.Error("the accepted entries waited for the text of the refusal")
+		close(release)
+		<-delivered
+	}
+	if text := loggedError(t, records, "rejected forwarded entry"); text != "the text that waited" {
+		t.Errorf("the line names %q, want the text of the check's error", text)
+	}
+}
+
+// However many entries a check ends its goroutine for, each is counted and the
+// log gets the sampled line alone: the queue the library's other diagnostics
+// wait in does not fill.
+func TestMemberAdmission_GoexitAddsNoDiagnostic(t *testing.T) {
+	eng, h, _ := identityRig(t, proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+		Observers:  map[uint64]string{observerID: "10.0.0.4:5000"},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+	})
+	counter := &refusalCounter{}
+	h.host.metrics = counter
+	h.admitEntry = func(e ForwardedEntry) error {
+		if string(e.Command) == "end" {
+			runtime.Goexit()
+		}
+		return nil
+	}
+	records := refusalLog(t)
+	dropped := supervise.DiagnosticsDropped()
+
+	const ending = 2 * supervise.DiagnosticQueueCapacity
+	cmds := make([][]byte, ending, ending+1)
+	for i := range cmds {
+		cmds[i] = []byte("end")
+	}
+	if err := h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{{
+		Type: proto.Propose, ShardID: 1, From: observerID, To: 1,
+		Entries: commandEntries(append(cmds, []byte("last"))...),
+	}}}, certCoveringAs("spki:four", "10.0.0.4:5000")); err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if len(eng.delivered) != 1 || len(eng.delivered[0].Entries) != 1 {
+		t.Errorf("delivered %+v, want one message with the last entry", eng.delivered)
+	}
+	if n := counter.refused.Load(); n != ending {
+		t.Errorf("%d refusals counted, want %d", n, ending)
+	}
+
+	// The queue is served in order, so this runs behind what was added to it.
+	flushed := make(chan struct{})
+	supervise.LogContained(func() { close(flushed) })
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Error("the queue of diagnostics took no record")
+	}
+	if n := supervise.DiagnosticsDropped() - dropped; n != 0 {
+		t.Errorf("%d diagnostics were dropped, want none", n)
+	}
+	lines, others := 0, 0
+	for len(records) > 0 {
+		switch r := <-records; {
+		case strings.HasPrefix(r.Message, "rejected forwarded entry"):
+			lines++
+		case strings.HasPrefix(r.Message, "user code ended a resilient run"):
+			others++
+		}
+	}
+	if lines != 1 || others != 0 {
+		t.Errorf("%d sampled lines and %d other diagnostics, want 1 and none", lines, others)
 	}
 }
 
