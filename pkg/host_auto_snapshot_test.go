@@ -204,15 +204,18 @@ func proposeAutoSnap(t *testing.T, h *Host, from, to int) {
 const autoSnapPollInterval = 5 * time.Millisecond
 
 // pollAutoSnap polls cond until it holds or deadline has come, and reports
-// whether it held.
+// whether it held before the deadline. It does not look at cond from the
+// deadline on, and a look that ends only then does not count.
 func pollAutoSnap(deadline time.Time, cond func() bool) bool {
-	for !cond() {
-		if time.Now().After(deadline) {
-			return false
+	for time.Now().Before(deadline) {
+		holds := cond()
+		left := time.Until(deadline)
+		if holds {
+			return left > 0
 		}
-		time.Sleep(autoSnapPollInterval)
+		time.Sleep(min(autoSnapPollInterval, left))
 	}
-	return true
+	return false
 }
 
 // waitAutoSnap polls cond until it holds or the wait ends (autoSnapWaitEnd).
