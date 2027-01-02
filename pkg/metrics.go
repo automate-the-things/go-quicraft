@@ -123,7 +123,9 @@ type TransportMetrics interface {
 	// instead of delivering. reason comes from a closed set defined by the
 	// transport: "unresolved_target", "queue_full", "stream_unavailable",
 	// "write_failed", "marshal_failed", "protocol_violation", "unsendable",
-	// "peer_rejected", "identity_mismatch". Implementations must treat it as a metric label and
+	// "peer_rejected", "identity_mismatch", "snapshot_send_rate". The last is
+	// a snapshot that was not sent because TransportConfig.MaxSnapshotSendRate
+	// is too low for it (SnapshotSendRateTooLowError). Implementations must treat it as a metric label and
 	// must not derive new label values from it. shardID and to are both 0
 	// for "protocol_violation", which refuses a whole frame, or a peer that
 	// fails peer verification, rather than one message.

@@ -291,6 +291,63 @@ func TestTransportConfig_Validate_SnapshotReceiveRate(t *testing.T) {
 	})
 }
 
+// TestTransportConfig_SnapshotSendRateBelowTheLeastRefused holds the send rate
+// to the least value of the receive rate: a lower one would pace a transfer so
+// slowly that its receivers end it. Zero is no limit and stays zero.
+func TestTransportConfig_SnapshotSendRateBelowTheLeastRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		rate    int64
+		refused bool
+	}{
+		{"negative", -1, true},
+		{"one byte per second", 1, true},
+		{"just below the least", MinMaxSnapshotReceiveRate - 1, true},
+		{"zero is no limit", 0, false},
+		{"the least", MinMaxSnapshotReceiveRate, false},
+		{"the greatest", math.MaxInt64, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tc := validTransportConfig()
+			tc.MaxSnapshotSendRate = tt.rate
+			err := tc.Validate()
+			if tt.refused {
+				assertTransportValidationError(t, err, "TransportConfig.MaxSnapshotSendRate")
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+
+	var tc TransportConfig
+	tc.SetDefaults()
+	if tc.MaxSnapshotSendRate != 0 {
+		t.Fatalf("default MaxSnapshotSendRate = %d, want 0 (no limit)", tc.MaxSnapshotSendRate)
+	}
+}
+
+// TestTransportConfig_SlowestChunkFitsTheReceiversWait computes, from the
+// constants, how long the slowest paced transfer takes for one frame: the frame
+// of the least rate, sent at the share each transfer has when as many run as
+// may. A frame has half of the time a receiver waits for it, 15 seconds, so a
+// change of one of the numbers that breaks the pacing fails here.
+func TestTransportConfig_SlowestChunkFitsTheReceiversWait(t *testing.T) {
+	frame := max(MinMaxSnapshotReceiveRate, int64(MinSnapshotSendChunkSize))
+	slowest := time.Duration(frame) * time.Duration(MaxConcurrentSnapshotSends) * time.Second /
+		time.Duration(MinMaxSnapshotReceiveRate)
+	if most := 15 * time.Second; slowest <= 0 || slowest > most || 2*most != SnapshotChunkReadTimeout {
+		t.Fatalf("the slowest paced transfer sends a frame in %v, want at most %v; a receiver waits %v for it",
+			slowest, most, SnapshotChunkReadTimeout)
+	}
+	if MinSnapshotSendChunkSize > MaxSnapshotSendChunkSize ||
+		MaxSnapshotSendChunkSize > int(proto.MaxSnapshotChunkDataLen) {
+		t.Fatalf("chunk sizes [%d, %d] are not a range the wire accepts",
+			MinSnapshotSendChunkSize, MaxSnapshotSendChunkSize)
+	}
+}
+
 func TestTransportConfig_Validate_ConcurrentSnapshotReceives(t *testing.T) {
 	t.Run("zero concurrent receives", func(t *testing.T) {
 		tc := validTransportConfig()

@@ -1231,11 +1231,51 @@ The `snapshotReceiver` enforces host-wide limits:
 - **MaxConcurrentSnapshotReceives** (default 4): parallel inbound transfers,
   across every peer.
 - **MaxSnapshotReceiveMemory** (default 1 GB): total in-flight chunk memory.
-  A chunk is charged its frame length *plus* its retained
-  `proto.SnapshotChunk` struct, because `receiveChunks` accumulates every
-  accepted chunk for the whole transfer. Charging the frame length alone
-  under-counts residency by roughly 2.6x for minimum-size chunks and lets
-  concurrent transfers hold multiples of the configured budget.
+  `receiveChunks` keeps every accepted chunk for the whole transfer, and what it
+  keeps is charged for that long, before the memory is allocated.
+  `proto.SnapshotChunkReader` reads every frame the same way, whatever its size.
+  What stands before the data passes through a window of 64 KiB, which every
+  frame uses again. The data, which comes last, is read from the stream into
+  memory of its own length, so no frame is kept and no data is copied. A length
+  the peer declares is checked against the rest of the frame and against the
+  budget before memory is taken.
+
+  The membership, which every chunk repeats, is decoded from the first chunk and
+  kept once. In every further chunk its encoded bytes are hashed (SHA-256) as they
+  pass the window, and a chunk with another membership ends the transfer as
+  `malformed`. The path and the file record are kept as the first chunk of each
+  file has them, and the further chunks of the file share them.
+
+  | Memory | Limit | What counts |
+  |---|---|---|
+  | budget | `MaxSnapshotReceiveMemory` | the data, and once the encoded length of each membership, path and file record that is kept |
+  | allowance | one sixty-fourth of the data the same transfer has charged | the blocks of chunk records; what passes the allowance counts against the budget |
+  | reserve | 4.79 MiB (`snapshotSlotReserveBytes`) for each of `MaxConcurrentSnapshotReceives` | the window, what a decoded membership takes beyond its encoded length, the table of blocks, and the first block |
+
+  The records of the chunks (`SnapshotChunks`) lie in blocks of 64
+  (`snapshotBlockChunks`). A block is charged whole, with the room of one record
+  more for what the allocator rounds up, and only then allocated; it is never
+  copied or grown. A table with one pointer for each block of the declared count,
+  128 KiB at the most, says which block is which and is allocated once. A refused
+  transfer has therefore allocated nothing beyond its reserve. The handler puts
+  the records in order in the same blocks (`validateSnapshotChunks`) and allocates
+  nothing for it.
+
+  Received snapshots use at most the sum of the three: `MaxSnapshotReceiveMemory`
+  × 65/64 + `MaxConcurrentSnapshotReceives` × 4.79 MiB, 1059 MiB at the defaults.
+  Each transfer has its allowance from its own data, so none uses up another's.
+  The sum is taken anew with each chunk: a transfer that begins with short chunks
+  gets back what its later data covers. 64 chunks of 32 KiB, the least a full
+  paced frame carries, bring the allowance for the next block. The reserve is
+  computed from the limits of the format, so no legal membership needs more, and
+  no other transfer can use it up. It is charged to nothing.
+
+  Every part of a frame counts once at most, so no transfer costs the budget more
+  than its whole frames and their structs. A snapshot the budget admits in chunks
+  of 2 MiB is admitted with every send rate. `reserveChunkMemory` is
+  the only code that charges the budget.
+  `maxAdmissibleChunkCount` uses the same sum: the first
+  block, which is the reserve's, and as many more as the budget has room for.
   `TransportConfig.Validate` refuses a value above 0 but below
   `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
   needs; 0 selects the default. Both budget rejections name
@@ -1270,9 +1310,10 @@ close that:
 
 | Bound | Value | Purpose |
 |-------|-------|---------|
-| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
+| `transferLimit` | `transferBudget`, or 30 s (`chunkAllowance`) for each declared chunk when that is longer | Absolute deadline |
+| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | What the declared work takes at this host's own rate: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
 | `snapshotProgressGracePeriod` | 60 s | Grace before the throughput floor applies, absorbing stream setup and sender disk reads |
-| `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
+| `minSnapshotReceiveBytesPerSec` | 4096 | Average throughput required over the last minute (`snapshotProgressWindow`), past the grace period; half of what a transfer gets that shares the least send rate with seven others, so it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
 Two drops come before the snapshot header is read and neither increments
@@ -1320,9 +1361,64 @@ are not reached. As a complementary guard at the config boundary,
 `MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0 selects the default. The 5 s
 ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
-**Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`charged` to the memory budgets on all exit paths, including early returns
-on error. Without this, early returns after processing N>0 chunks would
+**Transfer liveness:** three bounds end a transfer that does not move on. Each
+chunk frame must arrive within 30 s (`config.SnapshotChunkReadTimeout`). After
+the first minute a transfer must have moved at least 4 KB/s on average over the
+last minute (`minSnapshotReceiveBytesPerSec`, `snapshotProgressWindow`): a fast
+start does not make up for a standstill later. And the whole transfer has a limit
+(`transferLimit`), the longer of two: what the declared work takes at
+`MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour
+(`transferBudget`), and 30 s for each declared chunk, which can pass the hour.
+The second is there for a host that paces what it sends: each of its frames is
+on its way for 15 s at the most (see the send rate below), so 30 s is twice what
+an honest chunk takes. The declared count is bounded by
+`maxAdmissibleChunkCount`, so the limit is too.
+
+**Send rate:** `MaxSnapshotSendRate` puts everything a host sends in snapshots
+under one `snapshotSendBudget`, `SendSnapshotStreaming` and `SendSnapshot`
+alike. What counts is the encoded frame, with the path and the membership that
+every chunk repeats, and the 64 bytes of the header frame that begins a transfer. A snapshot producer asks `SnapshotSendChunkSize` once for
+each transfer, because the header declares the number of chunks before the first
+one is sent. The frame is what the rate passes in one second, between 64 KiB and
+2 MiB, and never less than twice what it repeats, so at least half of it is data.
+A receiver admits `defaultMaxSnapshotChunkCount` chunks, so a snapshot that would
+need more gets longer frames: at the least rate that is one above 32 GiB.
+With the setting at 0 the data of a chunk is 2 MiB, and there is no
+budget, no turn and no wait. With any setting the whole frame stays within the
+16 MiB the format allows: beside a very large membership a chunk carries less
+data. A snapshot that would need a longer frame, or more chunks than a receiver
+admits, is refused before its stream is opened.
+
+A transfer first takes a turn (`begin`). As many run at once as leave each frame
+15 s (`snapshotFrameSeconds`) on its way, against the 30 s a receiver waits for
+it: eight with frames of the usual size, fewer when the largest frame of any of
+them is larger, one at the least. At 64 KB/s, eight transfers with frames of
+64 KiB run at once, and three with frames of 320 KiB. A further transfer waits
+before it opens its stream, until it is its turn or the transport closes. The
+turns go in the order the transfers came, and none with small frames passes one
+with large ones, so each gets its turn.
+
+A frame that takes longer than 15 s with no other transfer running is never
+started. The send ends with `SnapshotSendRateTooLowError`, which names the rate
+it needs, one fifteenth of the frame for each second. The host logs it, and
+`IncMessagesDropped` counts it with the reason `snapshot_send_rate`. At the least
+rate that is a frame of more than 960 KiB, for a path and membership of more than
+480 KiB or for a snapshot that needs frames of that length to stay within the
+number of chunks.
+
+Before its header and before each chunk the transfer waits until the rate has
+passed that frame. The
+transfers take the rate in quarters of a usual frame, one behind the other, so
+they share it evenly, and when one ends the others get its part. The wait holds
+no lock, and the write deadline of a chunk starts after it. Snapshots have
+streams of their own, so heartbeats, votes and log entries never wait for the
+budget.
+
+Source: `pkg/internal/transport/snapshot_send_rate.go`
+
+**Memory budget safety:** `transferMemory` records every charge of a transfer, and
+`receiveChunks` defers its `release`, the only one, which restores the budget on
+all exit paths, including early returns on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
 
@@ -1912,6 +2008,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `MaxStreamsPerConnection`       | int           | 256            | Concurrent inbound data-stream goroutines per connection |
 | `StreamReadIdleTimeout`         | time.Duration | 30 s           | Idle re-check interval at a clean frame boundary; not a stream lifetime |
 | `MaxSnapshotReceiveRate`        | int64         | 256 MB/s       | Inbound bandwidth of each snapshot transfer, not of the host; non-zero values below 64 KB/s are rejected |
+| `MaxSnapshotSendRate`           | int64         | 0 (no limit)   | Outbound snapshot bandwidth of the whole host, shared evenly by at most 8 transfers at once; non-zero values below 64 KB/s are rejected |
 | `MaxConcurrentSnapshotReceives` | int           | 4              | Parallel inbound snapshot transfers  |
 | `MaxSnapshotReceiveMemory`      | int64         | 1 GB           | Total in-flight snapshot chunk budget |
 | `MaxMessageReceiveMemory`       | int64         | 512 MB (derived) | Aggregate in-flight message-frame heap budget (each frame charged at 8x its wire length plus decompression delta); zero derives `MessageReceiveBudgetFrames` x 128 MB; below 128 MB is rejected; also derives the QUIC per-connection receive window |
@@ -1962,7 +2059,7 @@ label values from them creates unbounded Prometheus child series.
 | Counter | Reasons |
 |---------|---------|
 | `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `unauthorized`, `not_accepting` |
-| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
+| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`, `snapshot_send_rate` |
 
 `shardID` is 0 for `IncSnapshotsRejected` when the transfer was rejected before
 its sender was authorized, since until then the shard the header names is
@@ -2024,6 +2121,7 @@ The signals worth alerting on:
 |---|---|
 | `IncMessagesDropped` with `queue_full` | a peer that cannot keep up shows here before it shows as a Raft timeout |
 | `IncMessagesDropped` with `identity_mismatch` | a destination replica's bound identity is not what the peer at its address presents |
+| `IncMessagesDropped` with `snapshot_send_rate` | `MaxSnapshotSendRate` is too low for a snapshot, and the replica that needs it does not get it until the rate is raised |
 | `IncSnapshotsRejected` with `concurrency_limit` or `memory_budget` | snapshot transfers are being shed |
 | `IncUnauthorizedMessageDropped` with `identity_mismatch` | a forged `From`, or a stale identity after a key rotation; never routine |
 | `IncUnauthorizedMessageDropped` with `missing_identity` | committed membership names the sender but records no node identity for it, so nothing can authorize it; every message from that member is dropped |

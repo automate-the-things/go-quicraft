@@ -402,7 +402,8 @@ type Node struct {
 	// without this a save could replace a receive's published directory while
 	// the receive awaited raft's verdict, or a declined receive could discard
 	// the directory a save had just recorded. Taken after the write lease when
-	// both are held, never before, so the two cannot deadlock.
+	// both are held, never before, so the two cannot deadlock. It is held over
+	// disk work, so a step or commit worker never takes it.
 	snapshotDirMu sync.Mutex
 
 	// claimedSnapshotDirs holds the indexes whose canonical directory a
@@ -412,9 +413,17 @@ type Node struct {
 	// unrecorded occupant, which is an orphan. Guarded by snapshotDirMu.
 	claimedSnapshotDirs map[uint64]struct{}
 
+	// pinnedDirsMu guards pinnedSnapshotDirs alone. It is held for one access
+	// to the map and never over disk work, so an engine worker may pin a
+	// directory while a save or a clean-up holds snapshotDirMu. Order of the
+	// two: snapshotDirMu first, then pinnedDirsMu; nothing is locked under
+	// pinnedDirsMu.
+	pinnedDirsMu sync.Mutex
+
 	// pinnedSnapshotDirs counts, per cleaned directory, the snapshot
-	// recoveries reading it; the snapshot GC spares every one. Guarded by
-	// snapshotDirMu.
+	// recoveries reading it and the snapshot sends that have yet to open
+	// their file in it; the snapshot GC spares every one. Guarded by
+	// pinnedDirsMu.
 	pinnedSnapshotDirs map[string]int
 
 	// unloaded is set by UnloadNode before it stops the node: this
@@ -946,23 +955,34 @@ func (n *Node) IsSnapshotDirClaimed(index uint64) bool {
 	return ok
 }
 
-// PinSnapshotDir marks dir as being read by a snapshot recovery, so the
-// snapshot GC spares it until UnpinSnapshotDir. Recovery chooses the directory
-// the LogDB record names at that moment and reads it by path for its whole
-// length; a receive or save recording a newer snapshot meanwhile would
-// otherwise GC it underneath the recovery and fail the shard. The caller
-// holds the snapshot-directory lock; pins nest.
+// PinSnapshotDir marks dir as being read, so the snapshot GC spares it until
+// UnpinSnapshotDir. Pins nest. It waits for no disk work, so the engine's
+// workers may call it.
+//
+// A recovery chooses the directory the LogDB record names at that moment and
+// reads it by path for its whole length; a receive or save recording a newer
+// snapshot meanwhile would otherwise GC it underneath the recovery and fail
+// the shard. It chooses and pins under the snapshot-directory lock, which the
+// clean-up holds too, so no clean-up runs between the two.
+//
+// A snapshot send pins the directory raft has chosen without that lock, which
+// is held over disk work, and keeps the pin until it has opened its file. A
+// clean-up that had already come to the directory is not stopped: the open
+// then fails, the send is refused, and the leader asks again.
 func (n *Node) PinSnapshotDir(dir string) {
+	n.pinnedDirsMu.Lock()
+	defer n.pinnedDirsMu.Unlock()
 	if n.pinnedSnapshotDirs == nil {
 		n.pinnedSnapshotDirs = make(map[string]int)
 	}
 	n.pinnedSnapshotDirs[filepath.Clean(dir)]++
 }
 
-// UnpinSnapshotDir ends one pin taken by PinSnapshotDir. The caller holds the
-// snapshot-directory lock.
+// UnpinSnapshotDir ends one pin taken by PinSnapshotDir.
 func (n *Node) UnpinSnapshotDir(dir string) {
 	dir = filepath.Clean(dir)
+	n.pinnedDirsMu.Lock()
+	defer n.pinnedDirsMu.Unlock()
 	if n.pinnedSnapshotDirs[dir] <= 1 {
 		delete(n.pinnedSnapshotDirs, dir)
 		return
@@ -971,30 +991,37 @@ func (n *Node) UnpinSnapshotDir(dir string) {
 }
 
 // GCSparedSnapshotDirs returns the directories the snapshot GC must spare
-// besides the recorded one: those recoveries are reading (PinSnapshotDir) and
+// besides the recorded one: those being read (PinSnapshotDir) and
 // those receives have published and not yet settled (ClaimSnapshotDir). A
 // claimed directory is unrecorded until raft's verdict, and GC selects by
 // index alone, so unrecorded directories at higher indexes — receives a stop
 // abandoned, or a crash left — could push it into the removal window; raft
 // adopting it then records a snapshot whose directory is gone. The caller
-// holds the snapshot-directory lock.
+// holds the snapshot-directory lock, which keeps the claims as they are. A pin
+// can come after this call, so the clean-up asks IsSnapshotDirPinned again
+// right before it removes a directory.
 func (n *Node) GCSparedSnapshotDirs() []string {
+	n.pinnedDirsMu.Lock()
 	dirs := make([]string, 0, len(n.pinnedSnapshotDirs)+len(n.claimedSnapshotDirs))
 	for dir := range n.pinnedSnapshotDirs {
 		dirs = append(dirs, dir)
 	}
+	n.pinnedDirsMu.Unlock()
 	for index := range n.claimedSnapshotDirs {
 		dirs = append(dirs, filepath.Clean(n.SnapshotSaveDir(index)))
 	}
 	return dirs
 }
 
-// IsSnapshotDirPinned reports whether a recovery is reading dir. A publish
+// IsSnapshotDirPinned reports whether dir is being read. A publish
 // that would replace an unrecorded occupant of a canonical name must refuse
 // a pinned one: a recovery falls back to the newest directory on disk when
-// the record names none, so what it reads can be unrecorded. The caller holds
-// the snapshot-directory lock.
+// the record names none, so what it reads can be unrecorded. A caller that
+// relies on a recovery's pin holds the snapshot-directory lock, under which a
+// recovery pins.
 func (n *Node) IsSnapshotDirPinned(dir string) bool {
+	n.pinnedDirsMu.Lock()
+	defer n.pinnedDirsMu.Unlock()
 	return n.pinnedSnapshotDirs[filepath.Clean(dir)] > 0
 }
 

@@ -16,12 +16,16 @@ package quicraft
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,7 +141,7 @@ func TestHostMessageHandler_HandleSnapshot_UnauthorizedSender(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected error for unauthorized snapshot sender")
 	}
@@ -280,14 +284,14 @@ func TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound(t *testing.T) 
 	// The connection presents no node identity, so it is not the one the
 	// membership binds to the claimed sender.
 	denyAll := transport.PeerAuth{AuthorizesAddress: func(string) bool { return false }}
-	err := handler.HandleSnapshot(chunks, denyAll)
+	err := handler.HandleSnapshot(receivedChunks(chunks), denyAll)
 	var authErr *UnauthorizedMessageError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("expected UnauthorizedMessageError for unbound identity, got %T: %v", err, err)
 	}
 
 	// The zero PeerAuth must also be treated as unauthorized.
-	err = handler.HandleSnapshot(chunks, transport.PeerAuth{})
+	err = handler.HandleSnapshot(receivedChunks(chunks), transport.PeerAuth{})
 	if !errors.As(err, &authErr) {
 		t.Fatalf("expected UnauthorizedMessageError for nil callback, got %T: %v", err, err)
 	}
@@ -298,17 +302,136 @@ func TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound(t *testing.T) 
 	chunksFromStranger := []proto.SnapshotChunk{
 		{ShardID: 1, ReplicaID: 1, From: 99, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 1, Data: []byte("x")},
 	}
-	err = handler.HandleSnapshot(chunksFromStranger, authorizeAllSenders)
+	err = handler.HandleSnapshot(receivedChunks(chunksFromStranger), authorizeAllSenders)
 	if !errors.As(err, &authErr) {
 		t.Fatalf("expected UnauthorizedMessageError for a sender outside the committed "+
 			"membership, got %T: %v", err, err)
 	}
 }
 
+// receivedChunks is a chunk set as the transport hands it to the handler, in the
+// order of chunks. It holds copies of the records, so the handler may move them.
+func receivedChunks(chunks []proto.SnapshotChunk) *transport.SnapshotChunks {
+	received := transport.NewSnapshotChunks(uint64(len(chunks)))
+	for i := range chunks {
+		received.Append(chunks[i])
+	}
+	return received
+}
+
+// orderChunks is validateSnapshotChunks for a set made by receivedChunks. It
+// returns the data of the chunk at each place afterwards.
+func orderChunks(received *transport.SnapshotChunks) (func(place int) []byte, error) {
+	if err := validateSnapshotChunks(received); err != nil {
+		return nil, err
+	}
+	return func(place int) []byte { return received.At(place).Data }, nil
+}
+
+// numberedChunks is a valid set of count chunks, in order. The data of each is
+// its number.
+func numberedChunks(count int) []proto.SnapshotChunk {
+	chunks := make([]proto.SnapshotChunk, count)
+	for i := range chunks {
+		chunks[i] = proto.SnapshotChunk{
+			ShardID: 1, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkID: uint64(i), ChunkCount: uint64(count),
+			Data: binary.LittleEndian.AppendUint64(nil, uint64(i)),
+		}
+	}
+	return chunks
+}
+
+// TestValidateSnapshotChunks_OrdersInPlace gives the chunks of a snapshot of
+// several blocks in order, reversed and shuffled. Each lies at the place of its
+// number afterwards, and nothing was allocated for it.
+func TestValidateSnapshotChunks_OrdersInPlace(t *testing.T) {
+	const count = 3*64 + 7
+	for name, arrange := range map[string]func([]proto.SnapshotChunk){
+		"in order": func([]proto.SnapshotChunk) {},
+		"reversed": slices.Reverse[[]proto.SnapshotChunk],
+		"shuffled": func(c []proto.SnapshotChunk) {
+			rand.New(rand.NewPCG(1, 2)).Shuffle(len(c), func(i, j int) { c[i], c[j] = c[j], c[i] })
+		},
+		"each one place late": func(c []proto.SnapshotChunk) {
+			last := c[len(c)-1]
+			copy(c[1:], c)
+			c[0] = last
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			chunks := numberedChunks(count)
+			arrange(chunks)
+			// AllocsPerRun calls once more than it is told to. Each call needs a
+			// set that is still in the order it arrived in.
+			const runs = 5
+			sets := make([]*transport.SnapshotChunks, runs+1)
+			for i := range sets {
+				sets[i] = receivedChunks(chunks)
+			}
+			next := 0
+			if got := testing.AllocsPerRun(runs, func() {
+				_ = validateSnapshotChunks(sets[next])
+				next++
+			}); got != 0 {
+				t.Errorf("%v allocations to put %d chunks in order, want none", got, count)
+			}
+			data, err := orderChunks(receivedChunks(chunks))
+			if err != nil {
+				t.Fatalf("a complete set was refused: %v", err)
+			}
+			for i := range count {
+				if got := binary.LittleEndian.Uint64(data(i)); got != uint64(i) {
+					t.Fatalf("place %d holds the data of chunk %d", i, got)
+				}
+			}
+		})
+	}
+}
+
+// TestValidateSnapshotChunks_DuplicateMissingAndOutOfRangeRefused gives sets of
+// several blocks with one wrong number, at the front, inside and at the end of
+// the order they arrive in. A missing chunk shows as the duplicate that stands
+// for it.
+func TestValidateSnapshotChunks_DuplicateMissingAndOutOfRangeRefused(t *testing.T) {
+	const count = 2*64 + 5
+	for _, tc := range []struct {
+		name   string
+		at     int
+		number uint64
+		reason string
+	}{
+		{"the first again", count - 1, 0, "duplicate chunk ID"},
+		{"the last before its time", 0, count - 1, "duplicate chunk ID"},
+		{"one of another block", 70, 3, "duplicate chunk ID"},
+		{"one of a later block", 3, 70, "duplicate chunk ID"},
+		{"one past the last", 64, count, "chunk ID out of range"},
+		{"far past the last", 0, math.MaxUint64, "chunk ID out of range"},
+	} {
+		for _, reversed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, reversed %v", tc.name, reversed), func(t *testing.T) {
+				chunks := numberedChunks(count)
+				chunks[tc.at].ChunkID = tc.number
+				if reversed {
+					slices.Reverse(chunks)
+				}
+				_, err := orderChunks(receivedChunks(chunks))
+				var recv *SnapshotReceiveError
+				var chunk *SnapshotChunkError
+				if !errors.As(err, &recv) || recv.Op != "validate" || !errors.As(err, &chunk) {
+					t.Fatalf("the set was refused with %v, want a SnapshotChunkError", err)
+				}
+				if chunk.ChunkID != tc.number || chunk.ChunkCount != count || chunk.Reason != tc.reason {
+					t.Errorf("the set was refused with %+v, want chunk %d: %s", chunk, tc.number, tc.reason)
+				}
+			})
+		}
+	}
+}
+
 func TestHostMessageHandler_HandleSnapshot_NilChunks(t *testing.T) {
 	handler := &hostMessageHandler{}
 
-	err := handler.HandleSnapshot(nil, transport.PeerAuth{})
+	err := handler.HandleSnapshot(receivedChunks(nil), transport.PeerAuth{})
 	if err != nil {
 		t.Fatalf("HandleSnapshot returned unexpected error: %v", err)
 	}
@@ -322,7 +445,7 @@ func TestHostMessageHandler_HandleSnapshot_NilHost(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 1},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err != nil {
 		t.Fatalf("HandleSnapshot with nil host returned unexpected error: %v", err)
 	}
@@ -414,7 +537,7 @@ func TestHostMessageHandler_HandleSnapshot_WritesSnapshotToDisk(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err != nil {
 		t.Fatalf("HandleSnapshot returned error: %v", err)
 	}
@@ -537,7 +660,7 @@ func TestHostMessageHandler_HandleSnapshot_EmptyChunkData(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err != nil {
 		t.Fatalf("HandleSnapshot returned error for empty data chunk: %v", err)
 	}
@@ -597,7 +720,7 @@ func TestHostMessageHandler_HandleSnapshot_NilLogDB(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err != nil {
 		t.Fatalf("HandleSnapshot returned error with nil logdb: %v", err)
 	}
@@ -887,7 +1010,7 @@ func TestHostMessageHandler_HandleSnapshot_CleansUpOnWriteError(t *testing.T) {
 		},
 	}
 
-	err = handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err = handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected error from HandleSnapshot, got nil")
 	}
@@ -1200,7 +1323,7 @@ func TestHostMessageHandler_HandleSnapshot_MkdirError(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected error from HandleSnapshot, got nil")
 	}
@@ -1258,7 +1381,7 @@ func TestHostMessageHandler_HandleSnapshot_MetadataWriteError(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected error from HandleSnapshot, got nil")
 	}
@@ -1342,7 +1465,7 @@ func TestHostMessageHandler_HandleSnapshot_LogDBSaveError(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected error from HandleSnapshot, got nil")
 	}
@@ -1454,7 +1577,7 @@ func TestHostMessageHandler_HandleSnapshot_DuplicateSkipped(t *testing.T) {
 			Data:       []byte("old-snapshot"),
 		},
 	}
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err != nil {
 		t.Fatalf("HandleSnapshot should return nil for dedup, got: %v", err)
 	}
@@ -1504,7 +1627,7 @@ func TestHostMessageHandler_HandleSnapshot_NoEngineDelivery(t *testing.T) {
 			Data:       []byte("snapshot-data"),
 		},
 	}
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	var authErr *UnauthorizedMessageError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("expected UnauthorizedMessageError for unloaded shard, got %T: %v", err, err)
@@ -1574,7 +1697,7 @@ func TestHandleSnapshot_RejectsMissingMiddleChunk(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 2, ChunkCount: 3, Data: []byte("c")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 2, ChunkCount: 3, Data: []byte("c2")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1587,7 +1710,7 @@ func TestHandleSnapshot_RejectsDuplicate(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, Data: []byte("a")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, Data: []byte("a-dup")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1601,7 +1724,7 @@ func TestHandleSnapshot_RejectsWrongCount(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 5, Data: []byte("a")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 1, ChunkCount: 5, Data: []byte("b")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1614,7 +1737,7 @@ func TestHandleSnapshot_RejectsInconsistentCount(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, Data: []byte("a")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 1, ChunkCount: 3, Data: []byte("b")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1627,7 +1750,7 @@ func TestHandleSnapshot_RejectsIdentityMismatch(t *testing.T) {
 		// Term 6 differs from chunk 0's Term 5.
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 6, ChunkID: 1, ChunkCount: 2, Data: []byte("b")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1641,7 +1764,7 @@ func TestHandleSnapshot_RejectsEpochMismatch(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, Epoch: 3, Data: []byte("a")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 1, ChunkCount: 2, Epoch: 9, Data: []byte("b")},
 	}
-	assertValidateError(t, handler.HandleSnapshot(chunks, authorizeAllSenders))
+	assertValidateError(t, handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders))
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
@@ -1656,7 +1779,7 @@ func TestHandleSnapshot_RejectsFileSizeMismatch(t *testing.T) {
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, FileSize: 100, Data: []byte("abc")},
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 1, ChunkCount: 2, FileSize: 100, Data: []byte("def")},
 	}
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("expected FileSize mismatch error, got nil")
 	}
@@ -1681,7 +1804,7 @@ func TestHandleSnapshot_ReassemblesOutOfOrder(t *testing.T) {
 		{ShardID: 4, ReplicaID: 1, From: 2, Index: 700, Term: 9, ChunkID: 0, ChunkCount: 3, Data: []byte("AAA")},
 		{ShardID: 4, ReplicaID: 1, From: 2, Index: 700, Term: 9, ChunkID: 1, ChunkCount: 3, Data: []byte("BBB")},
 	}
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot returned error: %v", err)
 	}
 
@@ -1742,7 +1865,7 @@ func TestHandleSnapshot_LandsUnderNodeSnapshotDir(t *testing.T) {
 		ShardID: shardID, ReplicaID: localReplica, From: fromReplica,
 		Index: index, Term: 3, ChunkID: 0, ChunkCount: 1, Data: []byte("snapshot-payload"),
 	}}
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot: %v", err)
 	}
 
@@ -2263,7 +2386,7 @@ func TestHostMessageHandler_PendingRemovalRefusesTheMemberByEveryName(t *testing
 		ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 9, ChunkID: 0, ChunkCount: 1, Data: []byte("x"),
 	}}
 	var authErr *UnauthorizedMessageError
-	if err := handler.HandleSnapshot(chunks, certCoveringAs(memberID, memberAddr)); !errors.As(err, &authErr) {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), certCoveringAs(memberID, memberAddr)); !errors.As(err, &authErr) {
 		t.Fatalf("HandleSnapshot from a member with a pending removal = %v, want *UnauthorizedMessageError", err)
 	}
 }

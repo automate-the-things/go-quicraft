@@ -513,8 +513,10 @@ func (s *noopSender) SendSnapshot(_ proto.Message) {}
 var _ engine.MessageSender = (*noopSender)(nil)
 
 // snapshotChunkSize is the byte size of each chunk when splitting a
-// snapshot file for transport. Matches dragonboat's default of 2MB.
-const snapshotChunkSize = 2 * 1024 * 1024
+// snapshot file for transport, unless a send rate asks for other ones
+// (transport.QUICTransport.SnapshotSendChunkSize). Matches dragonboat's
+// default of 2MB.
+const snapshotChunkSize = config.MaxSnapshotSendChunkSize
 
 // maxSnapshotFrameLen bounds a single encrypted snapshot frame read during
 // send/export decryption. Frames are written by the engine at a 64 KiB
@@ -1000,13 +1002,12 @@ func (s *transportSender) Send(msgs []proto.Message) {
 // on failure, a rejected SnapshotStatus tells the leader to transition
 // the remote out of snapshot state so replication can be retried.
 func (s *transportSender) SendSnapshot(msg proto.Message) {
-	// Open the artifact NOW, before the asynchronous hand-off, and read only
-	// through the handle from here on. Opening inside the goroutine left a
-	// window in which a newer snapshot's GC removed the directory raft had
-	// just chosen; an open file stays readable whatever happens to its name.
-	// The snapshot.meta record the send verifies the handle's bytes against is
-	// read here too, for the same reason. Both are a handful of syscalls on a
-	// path taken once per lagging follower, cheap enough for the step worker.
+	// The worker that calls this hands the transfer over and does nothing
+	// else: it does no disk work and takes no lock that is held over disk
+	// work, because every shard on it waits meanwhile, heartbeats included. It
+	// pins the directory raft has chosen in memory, so a newer snapshot's GC
+	// spares it until the transfer has opened the file in it; an open file
+	// stays readable whatever happens to its name.
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
@@ -1046,13 +1047,15 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 		refuse()
 		return
 	}
-	var src *verifiedSnapshotFile
-	var openErr error
-	if msg.Snapshot.Filepath != "" {
-		src, openErr = openVerifiedSnapshotFile(s.snapshotFsys(), msg.Snapshot.Filepath)
+	unpin := func() {}
+	if node != nil && msg.Snapshot.Filepath != "" {
+		dir := filepath.Dir(msg.Snapshot.Filepath)
+		node.PinSnapshotDir(dir)
+		unpin = func() { node.UnpinSnapshotDir(dir) }
 	}
 	s.snapshotWg.Add(1)
 	go func() {
+		var src *verifiedSnapshotFile
 		defer s.snapshotWg.Done()
 		defer s.endSnapshotStream(key)
 		if node != nil {
@@ -1091,9 +1094,22 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 				})
 			}
 		}()
+		var openErr error
+		src, openErr = s.openPinnedSnapshotFile(msg.Snapshot.Filepath, unpin)
 		s.doSendSnapshot(msg, src, openErr)
 		normalReturn = true
 	}()
+}
+
+// openPinnedSnapshotFile opens the data file of the snapshot to send and reads
+// its record, and then takes away the pin on their directory, a panic in
+// either included. A snapshot without a data file (path is "") has no file.
+func (s *transportSender) openPinnedSnapshotFile(path string, unpin func()) (*verifiedSnapshotFile, error) {
+	defer unpin()
+	if path == "" {
+		return nil, nil
+	}
+	return openVerifiedSnapshotFile(s.snapshotFsys(), path)
 }
 
 // safeNotifySnapshotRejected attempts to deliver a rejected SnapshotStatus
@@ -1183,11 +1199,12 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	}
 	defer cleanup()
 
-	// src was opened by SendSnapshot before this goroutine was handed the
-	// transfer, and every read below goes through it or through the
-	// anonymous decrypt scratch file — never through a path. A snapshot
-	// directory the GC removes meanwhile (a newer receive or save, the next
-	// incarnation, an offline import) takes only its names with it.
+	// src was opened while its directory was pinned (see SendSnapshot), and
+	// every read below goes through it or through the anonymous decrypt
+	// scratch file — never through a path. A snapshot directory the GC removes
+	// from now on (a newer receive or save, the next incarnation, an offline
+	// import) takes only its names with it. One it removed before the open
+	// fails the open, and the leader asks again.
 	if openErr != nil {
 		s.logger.Warn("snapshot send refused: the artifact could not be opened",
 			"shard", msg.ShardID,
@@ -1279,39 +1296,16 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	// Stream snapshot chunks directly to the transport. The producer reads
 	// one chunk at a time from the open file, and SendSnapshotStreaming
 	// writes it to the wire immediately, so at most one chunk
-	// (snapshotChunkSize = 2MB) is held in memory at any point rather than
-	// the entire snapshot file.
-	snap := &msg.Snapshot
-	fileSize := snap.FileSize
-	var chunkCount uint64
-	if snap.Filepath == "" || fileSize == 0 {
-		chunkCount = 1
-	} else {
-		chunkCount = (fileSize-1)/snapshotChunkSize + 1
-	}
-
-	meta := transport.SnapshotHeader{
-		ShardID:    msg.ShardID,
-		ReplicaID:  msg.To,
-		Index:      snap.Index,
-		Term:       snap.Term,
-		ChunkCount: chunkCount,
-		Epoch:      snap.Epoch,
-		From:       msg.From,
-	}
-
-	producer := func(emit func(proto.SnapshotChunk) error) error {
-		// A snapshot with no data file is the one metadata-only transfer.
-		if snap.Filepath == "" {
-			return emit(emptySnapshotChunk(msg, snap))
-		}
-		// For a plaintext artifact source IS src, so the check runs over the
-		// bytes being streamed. For a decrypted one it was already made, and
-		// repeating it before the last chunk costs a comparison.
-		return streamSnapshotChunks(source, msg, emit, src.Verify)
-	}
-
-	if err := s.transport.SendSnapshotStreaming(meta, producer); err != nil {
+	// (2 MiB, more only where a send rate meets a membership of more than that)
+	// is held in memory at any point rather than the entire snapshot file.
+	//
+	// For a plaintext artifact source IS src, so the check src.Verify makes
+	// runs over the bytes being streamed. For a decrypted one it was already
+	// made, and repeating it before the last chunk costs a comparison.
+	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
+	chunkSize := s.transport.SnapshotSendChunkSize(&repeated, msg.Snapshot.FileSize)
+	meta, producer := outboundSnapshot(source, msg, uint64(chunkSize), src.Verify)
+	if err := s.transport.SendSnapshotStreamingOf(meta, &repeated, chunkSize, producer); err != nil {
 		s.logger.Warn("snapshot send failed",
 			"shard", msg.ShardID,
 			"to", msg.To,
@@ -1592,6 +1586,44 @@ func (s *transportSender) notifySnapshotStatus(shardID, localReplicaID, targetRe
 	}
 }
 
+// snapshotChunkCount is how many chunks of chunkSize data bytes carry fileSize
+// bytes. A snapshot with no data is one empty chunk.
+func snapshotChunkCount(fileSize, chunkSize uint64) uint64 {
+	if fileSize == 0 {
+		return 1
+	}
+	return (fileSize-1)/chunkSize + 1
+}
+
+// outboundSnapshot returns the stream header and the chunk producer of the
+// transfer msg asks for, both for the same chunkSize, so the count the header
+// declares is the count sent. source is read and verify called as
+// streamSnapshotChunks does; neither is used for a snapshot with no data file.
+func outboundSnapshot(
+	source snapshotFile, msg proto.Message, chunkSize uint64, verify func() error,
+) (transport.SnapshotHeader, transport.SnapshotChunkProducer) {
+	snap := &msg.Snapshot
+	header := transport.SnapshotHeader{
+		ShardID:    msg.ShardID,
+		ReplicaID:  msg.To,
+		Index:      snap.Index,
+		Term:       snap.Term,
+		ChunkCount: 1,
+		Epoch:      snap.Epoch,
+		From:       msg.From,
+	}
+	// A snapshot with no data file is the one metadata-only transfer.
+	if snap.Filepath == "" {
+		return header, func(emit func(proto.SnapshotChunk) error) error {
+			return emit(emptySnapshotChunk(msg, snap))
+		}
+	}
+	header.ChunkCount = snapshotChunkCount(snap.FileSize, chunkSize)
+	return header, func(emit func(proto.SnapshotChunk) error) error {
+		return streamSnapshotChunksOf(chunkSize, source, msg, emit, verify)
+	}
+}
+
 // emptySnapshotChunk builds the single metadata-only chunk that represents a
 // snapshot with no data: a witness snapshot (no Filepath) or a data file that
 // is genuinely zero bytes.
@@ -1686,8 +1718,14 @@ func forEachSnapshotChunk(fsys snapshotFS, msg proto.Message, emit func(proto.Sn
 	return nil
 }
 
-// streamSnapshotChunks streams an ALREADY-OPEN snapshot data file as chunks,
-// after verifying that its size is the one msg declares. Only one chunk's
+// streamSnapshotChunks is streamSnapshotChunksOf with the largest chunk size,
+// the one of a host that sends snapshots with no rate set.
+func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error) error {
+	return streamSnapshotChunksOf(snapshotChunkSize, f, msg, emit, verify)
+}
+
+// streamSnapshotChunksOf streams an ALREADY-OPEN snapshot data file as chunks
+// of chunkSize data bytes, after verifying that its size is the one msg declares. Only one chunk's
 // worth of data is held in memory at a time, avoiding OOM on large snapshots
 // (up to DefaultMaxSnapshotSize = 4GB).
 //
@@ -1701,7 +1739,9 @@ func forEachSnapshotChunk(fsys snapshotFS, msg proto.Message, emit func(proto.Sn
 // send that fails here delivers nothing the follower can install — which is
 // what lets the integrity check ride along with the one read the stream makes
 // instead of costing a second pass over the file.
-func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error) error {
+func streamSnapshotChunksOf(
+	chunkSize uint64, f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error,
+) error {
 	snap := &msg.Snapshot
 	filePath := snap.Filepath
 	fileSize := snap.FileSize
@@ -1734,14 +1774,10 @@ func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.Sna
 		return emit(emptySnapshotChunk(msg, snap))
 	}
 
-	chunkCount := (fileSize-1)/snapshotChunkSize + 1
+	chunkCount := snapshotChunkCount(fileSize, chunkSize)
 
 	for i := uint64(0); i < chunkCount; i++ {
-		remaining := fileSize - i*snapshotChunkSize
-		chunkLen := uint64(snapshotChunkSize)
-		if remaining < chunkLen {
-			chunkLen = remaining
-		}
+		chunkLen := min(chunkSize, fileSize-i*chunkSize)
 		chunkData := make([]byte, chunkLen)
 		if _, err := io.ReadFull(f, chunkData); err != nil {
 			return &SnapshotSendError{
@@ -11734,7 +11770,15 @@ func (h *Host) gcShardSnapshots(baseDir string, shardID, replicaID uint64, spare
 			"shard_id", shardID, "replica_id", replicaID, "error", recErr)
 		return
 	}
-	if err := engine.GCSnapshotDirs(baseDir, shardID, replicaID, recorded, spare...); err != nil {
+	// A snapshot send pins its directory at any moment, so a loaded node is
+	// asked again before each removal.
+	pinned := func(string) bool { return false }
+	if h.engine != nil {
+		if node := h.engine.GetNode(shardID); node != nil {
+			pinned = node.IsSnapshotDirPinned
+		}
+	}
+	if err := engine.GCUnheldSnapshotDirs(baseDir, shardID, replicaID, recorded, pinned, spare...); err != nil {
 		h.logger.Warn("snapshot recorded, but reclaiming the superseded snapshot "+
 			"directories failed; they will be reclaimed by a later snapshot",
 			"shard_id", shardID, "replica_id", replicaID, "error", err)
@@ -15553,6 +15597,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		StreamPoolSize:            tc.StreamPoolSize,
 		MaxStreamPoolSize:         tc.MaxStreamPoolSize,
 		MaxSnapshotReceiveRate:    tc.MaxSnapshotReceiveRate,
+		MaxSnapshotSendRate:       tc.MaxSnapshotSendRate,
 		MaxConcurrentSnapshotRecv: tc.MaxConcurrentSnapshotReceives,
 		MaxSnapshotReceiveMemory:  tc.MaxSnapshotReceiveMemory,
 		MaxMessageReceiveMemory:   tc.MaxMessageReceiveMemory,

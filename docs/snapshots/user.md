@@ -311,6 +311,7 @@ key purge could then orphan the snapshot's key.
 ## Tune snapshot transfer
 
 ```go
+tc.MaxSnapshotSendRate = 32 << 20          // bytes per second, for the whole host
 tc.MaxSnapshotReceiveRate = 256 << 20      // bytes per second, for each transfer
 tc.MaxConcurrentSnapshotReceives = 4
 tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
@@ -319,6 +320,48 @@ tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
 A recovering follower uses whatever bandwidth you allow. Snapshot transfers run
 outside the stream pool, so they do not block ordinary replication, but they do
 compete for the link.
+
+`MaxSnapshotSendRate` limits what one host sends in snapshots, over all its
+transfers together. The default, 0, is no limit; the least value is 64 KB/s, and
+`Validate` refuses a lower one. Votes, heartbeats and log entries are not counted
+and not delayed. A low rate means a follower waits longer for its snapshot, so
+choose one that moves your largest snapshot in a time you accept, also when eight
+are sent at once.
+
+With a rate set:
+
+- **The snapshot goes out in frames of what the rate passes in one second**, at
+  least 64 KiB and at most 2 MiB. Each frame repeats the file path and the
+  membership of the shard, and a frame is at least twice as long as these, so at
+  least half of what is sent is your data. No frame is longer than the 16 MiB
+  the format allows. A receiver takes about a million
+  chunks, so a very large snapshot, at the least rate one above 32 GiB, goes out
+  in longer frames.
+- **The transfers that run share the rate evenly**, and at most eight run at once.
+  Each frame gets through in 15 seconds, so with a membership large enough to
+  need larger frames fewer run at once, down to one. A further transfer waits,
+  and the waiting ones get their turn in the order they came.
+- **A snapshot the rate is too low for is not sent.** Even with no other transfer,
+  one of its frames would take longer than 15 seconds. At the least rate that
+  is a frame of more than 960 KiB, for a path and membership of more than
+  480 KiB, or for a snapshot above 960 GiB. The log then has a `SnapshotSendRateTooLowError` that names
+  the rate to set, and the dropped-messages metric counts it with the reason
+  `snapshot_send_rate`. Nothing is lost: the follower gets its snapshot once the
+  rate is high enough.
+
+A receiver ends a transfer that does not move on, whatever the sender's setting:
+when a chunk takes longer than 30 seconds, when the transfer, after its first
+minute, moved less than 4 KB/s on average over the last minute, or when it
+passes its limit. The limit is the time the declared chunks take at the
+receiver's own `MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour,
+or 30 seconds for each declared chunk when that is longer. A host at the least
+rate keeps within all three.
+
+Older releases do not have the limit of 30 seconds for each chunk and end a slow
+transfer too early. They also count more of every small chunk against their
+memory, and refuse a large snapshot sooner. So first upgrade every host that
+receives snapshots, and only then give a host that sends to them a rate. After
+that the hosts can take the setting one after another, in any order.
 
 A whole snapshot transfer is held in memory while it is received. With
 n = `MaxConcurrentSnapshotReceives`, one sending host may use ceil(n/2) of the
@@ -331,7 +374,22 @@ every host to more than twice the size of your largest snapshot, and make sure
 the host has that memory. Validate refuses a value above 0 but below the memory
 one largest chunk needs (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); 0 selects
 the default. The refusal is logged naming `MaxSnapshotReceiveMemory` and counted
-in the rejected-transfers metric with the reason `memory_budget`.
+in the rejected-transfers metric with the reason `memory_budget`. The size of the
+chunks does not matter for this.
+
+The setting counts the data, and once the encoded length of the membership and of
+each file's path and record. On top of it a host uses:
+
+- an allowance for what it notes about each chunk, one sixty-fourth of the data
+  of the same transfer. Notes beyond that count against the setting, which
+  happens only to a snapshot in chunks of less than about 22 KiB;
+- a reserve of 4.79 MiB for each transfer it may receive at once. It is the same
+  for every transfer.
+
+No transfer can use up the allowance or the reserve of another.
+
+The memory to have ready for received snapshots is the sum: at the defaults
+1 GiB + 16 MiB + 4 × 4.79 MiB, about 1059 MiB.
 
 ## Watch the right things
 

@@ -101,7 +101,11 @@ type MessageHandler interface {
 	// authenticated by mTLS, and a snapshot replaces both the state machine and
 	// the committed membership every other authorization decision reads, so
 	// this is the single most consequential binding in the transport.
-	HandleSnapshot(chunks []proto.SnapshotChunk, peer PeerAuth) error
+	//
+	// The chunks are in the order they arrived in. The handler may move them
+	// within the list, and must not use it after it returns: the memory budget is
+	// given back then.
+	HandleSnapshot(chunks *SnapshotChunks, peer PeerAuth) error
 
 	// AuthorizeSnapshot decides, from the stream header alone, whether a
 	// snapshot transfer may proceed: the sending replica from, to replica

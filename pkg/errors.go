@@ -681,6 +681,14 @@ var ErrNodeIdentityChanged = transport.ErrNodeIdentityChanged
 // naming the identity in force and the refused one.
 type NodeIdentityChangedError = transport.NodeIdentityChangedError
 
+// SnapshotSendRateTooLowError reports a snapshot this host did not send,
+// because TransportConfig.MaxSnapshotSendRate cannot pass one frame of it in
+// 15 seconds. NeededRate is the least rate that sends it. No call of
+// this package returns it: the host logs it with the failed send and counts it
+// in IncMessagesDropped with the reason "snapshot_send_rate". It is an alias of
+// the transport type.
+type SnapshotSendRateTooLowError = transport.SnapshotSendRateTooLowError
+
 // ErrNoRevAvailContradiction is the sentinel for a peer certificate refused
 // because other parts of it contradict its noRevAvail extension. The concrete
 // error is a *NoRevAvailContradictionError.

@@ -674,11 +674,9 @@ func TestExportRunbook_ArtifactHeaderIndexCoversTheDrainedCommittedBoundary(t *t
 // timeout, and never fails the test itself: a caller holding the lock
 // releases it before reporting the failure.
 func waitForGoroutineBlockedOnMutex(timeout time.Duration, frames ...string) error {
-	buf := make([]byte, 1<<20)
 	deadline := time.Now().Add(timeout)
 	for {
-		n := runtime.Stack(buf, true)
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		for _, g := range goroutineStacks() {
 			if !strings.Contains(g, "sync.(*Mutex).Lock") {
 				continue
 			}

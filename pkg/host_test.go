@@ -7914,7 +7914,7 @@ func TestIsShardJoining_TransitionsOnSnapshot(t *testing.T) {
 		},
 	}
 
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot returned error: %v", err)
 	}
 
@@ -12941,6 +12941,24 @@ func TestBuildTransportConfig_WithMTLS(t *testing.T) {
 	}
 	if string(tc.MTLSConfig.Key) != "key-pem" {
 		t.Fatalf("Key: got %q, want %q", tc.MTLSConfig.Key, "key-pem")
+	}
+}
+
+// TestBuildTransportConfig_SnapshotSendRateReachesTheTransport verifies that
+// the host hands MaxSnapshotSendRate to the transport as it was set, and that
+// a rate left unset stays no limit.
+func TestBuildTransportConfig_SnapshotSendRateReachesTheTransport(t *testing.T) {
+	for _, rate := range []int64{0, config.MinMaxSnapshotReceiveRate, 5 << 20} {
+		hc := config.HostConfig{
+			ListenAddress:   ":4001",
+			DeploymentID:    1,
+			TransportConfig: config.TransportConfig{MaxSnapshotSendRate: rate},
+		}
+		hc.SetDefaults()
+
+		if got := buildTransportConfig(hc).MaxSnapshotSendRate; got != rate {
+			t.Fatalf("MaxSnapshotSendRate in the transport: got %d, want %d", got, rate)
+		}
 	}
 }
 

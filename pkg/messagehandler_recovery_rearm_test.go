@@ -137,7 +137,7 @@ func TestHandleSnapshot_RecoveryRearm_LongSaveLeavesRecoveryOwed(t *testing.T) {
 	if !node.TryStartSnapshot() {
 		t.Fatal("could not take the snapshotting slot")
 	}
-	if err := handler.HandleSnapshot(rearmSnapshotChunks(shardID, localID, fromID, snapIndex), authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(rearmSnapshotChunks(shardID, localID, fromID, snapIndex)), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot while a save holds the slot = %v, want nil: the snapshot is "+
 			"recorded and its recovery is owed", err)
 	}
@@ -177,7 +177,7 @@ func TestHandleSnapshot_RecoveryRearm_StoppedNodeQueuesNothing(t *testing.T) {
 	idC := make(chan string, 1)
 	go func() {
 		idC <- currentGoroutineID()
-		done <- handler.HandleSnapshot(rearmSnapshotChunks(shardID, localID, fromID, snapIndex), authorizeAllSenders)
+		done <- handler.HandleSnapshot(receivedChunks(rearmSnapshotChunks(shardID, localID, fromID, snapIndex)), authorizeAllSenders)
 	}()
 	recvID := <-idC
 	waitRearm(t, "the snapshot to be recorded", func() bool {

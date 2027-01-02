@@ -1268,8 +1268,8 @@ func (h *hostMessageHandler) AuthorizeSnapshot(shardID, replicaID, from, index u
 // chunks for a snapshot have been received and validated.
 //
 //nolint:gocyclo // snapshot receive handles validation, directory creation, assembly, and cleanup
-func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer transport.PeerAuth) error {
-	if len(chunks) == 0 {
+func (h *hostMessageHandler) HandleSnapshot(chunks *transport.SnapshotChunks, peer transport.PeerAuth) error {
+	if chunks.Len() == 0 {
 		return nil
 	}
 
@@ -1279,18 +1279,17 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		return nil
 	}
 
-	// Validate the chunk set BEFORE trusting chunks[0] for identity and
+	// Validate the chunk set BEFORE trusting its first chunk for identity and
 	// metadata. A reordered, gapped, duplicated, truncated, or
 	// inconsistent chunk set must never be reassembled or persisted: doing
 	// so would corrupt the on-disk snapshot and inject a bad
-	// InstallSnapshot into raft. ordered holds the chunks indexed by
-	// ChunkID so reassembly is independent of arrival order.
-	ordered, err := validateSnapshotChunks(chunks)
-	if err != nil {
+	// InstallSnapshot into raft. It leaves each chunk at the place its ChunkID
+	// names, so reassembly is independent of arrival order.
+	if err := validateSnapshotChunks(chunks); err != nil {
 		return err
 	}
 
-	first := &chunks[0]
+	first := chunks.At(0)
 	shardID := first.ShardID
 	replicaID := first.ReplicaID
 	fromReplicaID := first.From
@@ -1515,8 +1514,8 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 
 	// Reassemble the snapshot data from chunks in ChunkID order.
 	totalSize := uint64(0)
-	for i := range ordered {
-		totalSize += uint64(len(ordered[i].Data))
+	for i := range chunks.Len() {
+		totalSize += uint64(len(chunks.At(i).Data))
 	}
 
 	// If a declared total file size is present, the reassembled byte count
@@ -1656,7 +1655,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// SnapshotCompressionType describes nothing about it — so recovery must take
 	// it from the artifact. Reading it out of the chunks rather than back off
 	// the file is what lets the write below be encrypted from the start.
-	recvCompression := classifySnapshotCompression(snapshotChunkPrefix(ordered))
+	recvCompression := classifySnapshotCompression(snapshotChunkPrefix(chunks))
 
 	// Write the reassembled snapshot data, ENCRYPTED UNDER THE RECEIVER'S OWN
 	// BARRIER AS IT IS WRITTEN.
@@ -1695,7 +1694,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 
 	var recvEpoch uint64
 	var writeErr error
-	plain := &snapshotChunkReader{chunks: ordered}
+	plain := &snapshotChunkReader{chunks: chunks}
 	if recvBarrier != nil {
 		// Pin the at-rest epoch across the write, the metadata file and the
 		// LogDB record — the whole window in which this artifact's epoch is
@@ -2352,22 +2351,23 @@ func recoveryStoppedError(shardID, replicaID uint64, engNode *engine.Node) error
 // and sequencing must be validated rather than trusted.
 //
 // The checks enforced are:
-//   - Every chunk carries the same identity and metadata as chunks[0]:
-//     ShardID, ReplicaID, From, Index, Term, Epoch, and OnDiskIndex.
-//   - Every chunk's ChunkCount is identical and equals len(chunks).
+//   - Every chunk carries the same identity and metadata as the first one that
+//     arrived: ShardID, ReplicaID, From, Index, Term, Epoch, and OnDiskIndex.
+//   - Every chunk's ChunkCount is identical and equals the number received.
 //   - The set of ChunkIDs is exactly {0, 1, ..., N-1} with no gaps and
 //     no duplicates.
 //
-// On success it returns the chunks indexed by ChunkID (ordered[i] is the
-// chunk with ChunkID == i) so the caller reassembles data in sequence
-// order, not arrival order. On any inconsistency it returns a
-// *SnapshotReceiveError with Op == "validate" and no ordered slice.
-func validateSnapshotChunks(chunks []proto.SnapshotChunk) ([]*proto.SnapshotChunk, error) {
-	first := &chunks[0]
-	n := uint64(len(chunks))
+// On success the chunk with ChunkID i is at place i, so the caller reassembles
+// data in sequence order, not arrival order. The records are moved where they
+// lie and nothing is allocated, since a list beside them would be memory that
+// the receive budget does not count. On any inconsistency it returns a
+// *SnapshotReceiveError with Op == "validate", and the order is undefined.
+func validateSnapshotChunks(chunks *transport.SnapshotChunks) error {
+	first := chunks.At(0)
+	n := uint64(chunks.Len())
 
-	validateErr := func(chunkID uint64, reason string) ([]*proto.SnapshotChunk, error) {
-		return nil, &SnapshotReceiveError{
+	validateErr := func(chunkID uint64, reason string) error {
+		return &SnapshotReceiveError{
 			ShardID:   first.ShardID,
 			ReplicaID: first.ReplicaID,
 			Op:        "validate",
@@ -2375,14 +2375,14 @@ func validateSnapshotChunks(chunks []proto.SnapshotChunk) ([]*proto.SnapshotChun
 		}
 	}
 
-	// The position every chunk must agree on is checked ONCE, on chunk 0,
-	// before the agreement loop: a set that agrees on a position the protocol
-	// cannot do arithmetic on is refused as one defect, not as the same defect
-	// once per chunk. It is the sentinel the bound is defined with, wrapped in
-	// the validate error like every other refusal here, so errors.Is finds
+	// The position every chunk must agree on is checked ONCE, on the first
+	// chunk, before the agreement loop: a set that agrees on a position the
+	// protocol cannot do arithmetic on is refused as one defect, not as the same
+	// defect once per chunk. It is the sentinel the bound is defined with, wrapped
+	// in the validate error like every other refusal here, so errors.Is finds
 	// proto.ErrLogIndexOutOfRange / proto.ErrTermOutOfRange one level down.
 	if err := (&proto.Snapshot{Index: first.Index, Term: first.Term}).CheckBounds(); err != nil {
-		return nil, &SnapshotReceiveError{
+		return &SnapshotReceiveError{
 			ShardID:   first.ShardID,
 			ReplicaID: first.ReplicaID,
 			Op:        "validate",
@@ -2390,9 +2390,8 @@ func validateSnapshotChunks(chunks []proto.SnapshotChunk) ([]*proto.SnapshotChun
 		}
 	}
 
-	ordered := make([]*proto.SnapshotChunk, n)
-	for i := range chunks {
-		c := &chunks[i]
+	for i := range chunks.Len() {
+		c := chunks.At(i)
 
 		if c.ShardID != first.ShardID ||
 			c.ReplicaID != first.ReplicaID ||
@@ -2422,20 +2421,22 @@ func validateSnapshotChunks(chunks []proto.SnapshotChunk) ([]*proto.SnapshotChun
 		if c.ChunkID >= n {
 			return validateErr(c.ChunkID, "chunk ID out of range")
 		}
-		if ordered[c.ChunkID] != nil {
-			return validateErr(c.ChunkID, "duplicate chunk ID")
-		}
-		ordered[c.ChunkID] = c
 	}
 
-	// Every slot must be filled; a nil slot means a missing ChunkID (gap).
-	for id := range ordered {
-		if ordered[id] == nil {
-			return validateErr(uint64(id), "missing chunk ID")
+	// Each exchange puts one chunk at its place for good, so there are fewer of
+	// them than chunks. n numbers below n without a duplicate leave none out, so
+	// a missing chunk shows as the duplicate that came instead of it.
+	for i := range n {
+		at := chunks.At(int(i))
+		for at.ChunkID != i {
+			place := chunks.At(int(at.ChunkID))
+			if place.ChunkID == at.ChunkID {
+				return validateErr(at.ChunkID, "duplicate chunk ID")
+			}
+			*at, *place = *place, *at
 		}
 	}
-
-	return ordered, nil
+	return nil
 }
 
 // snappyStreamIdentifier is the mandatory first block of the Snappy framing
@@ -2480,16 +2481,16 @@ func classifySnapshotCompression(head []byte) config.CompressionType {
 // reassembled snapshot, gathered across chunk boundaries. The identifier is 10
 // bytes and a chunk is megabytes, so the loop virtually always ends in the
 // first chunk — but a sender is free to split anywhere, and a classifier that
-// only looked at chunks[0] would silently misclassify a Snappy artifact whose
+// only looked at the first would silently misclassify a Snappy artifact whose
 // first chunk is shorter than the identifier.
-func snapshotChunkPrefix(chunks []*proto.SnapshotChunk) []byte {
+func snapshotChunkPrefix(chunks *transport.SnapshotChunks) []byte {
 	head := make([]byte, 0, snappyStreamIdentifierSize)
-	for i := range chunks {
+	for i := range chunks.Len() {
 		need := snappyStreamIdentifierSize - len(head)
 		if need <= 0 {
 			break
 		}
-		data := chunks[i].Data
+		data := chunks.At(i).Data
 		if len(data) > need {
 			data = data[:need]
 		}
@@ -2503,7 +2504,7 @@ func snapshotChunkPrefix(chunks []*proto.SnapshotChunk) []byte {
 // It is what lets the receive path encrypt straight from the chunks it already
 // holds instead of writing a plaintext artifact and re-encrypting it.
 type snapshotChunkReader struct {
-	chunks []*proto.SnapshotChunk
+	chunks *transport.SnapshotChunks
 	chunk  int // index of the chunk being read
 	off    int // read offset within that chunk
 }
@@ -2517,8 +2518,8 @@ func (r *snapshotChunkReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	n := 0
-	for n < len(p) && r.chunk < len(r.chunks) {
-		data := r.chunks[r.chunk].Data
+	for n < len(p) && r.chunk < r.chunks.Len() {
+		data := r.chunks.At(r.chunk).Data
 		if r.off >= len(data) {
 			r.chunk++
 			r.off = 0

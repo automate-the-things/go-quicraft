@@ -546,7 +546,7 @@ func TestHandleSnapshot_RefusesABindingThisHostDoesNotPresent(t *testing.T) {
 			},
 		}}
 	}
-	err = handler.HandleSnapshot(chunks(testIdentity(2)), certCoveringAs(leaderID, leaderAddr))
+	err = handler.HandleSnapshot(receivedChunks(chunks(testIdentity(2))), certCoveringAs(leaderID, leaderAddr))
 	var authErr *UnauthorizedMessageError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("a snapshot binding this replica to a foreign identity = %v, want *UnauthorizedMessageError", err)
@@ -555,7 +555,7 @@ func TestHandleSnapshot_RefusesABindingThisHostDoesNotPresent(t *testing.T) {
 		t.Fatal("the refused snapshot was adopted")
 	}
 	// The binding this host presents is not what the check refuses.
-	err = handler.HandleSnapshot(chunks(h.NodeIdentity()), certCoveringAs(leaderID, leaderAddr))
+	err = handler.HandleSnapshot(receivedChunks(chunks(h.NodeIdentity())), certCoveringAs(leaderID, leaderAddr))
 	if errors.As(err, &authErr) {
 		t.Fatalf("a snapshot binding this replica to its own identity was refused as unauthorized: %v", err)
 	}

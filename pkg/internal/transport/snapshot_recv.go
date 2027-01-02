@@ -47,30 +47,92 @@ const (
 )
 
 var (
-	// snapshotChunkStructBytes is the resident size of one retained
-	// proto.SnapshotChunk header. receiveChunks accumulates every accepted
-	// chunk in a slice for the whole transfer, so charging the memory budget
-	// the frame length alone under-counts residency — by ~2.6x for
-	// minimum-size chunks — and lets concurrent transfers hold multiples of
-	// the configured budget.
+	// snapshotChunkStructBytes is the record of one chunk: what a
+	// proto.SnapshotChunk takes without its data, path and membership. The fixed
+	// fields of the encoded frame are not kept beside it.
 	snapshotChunkStructBytes = int64(unsafe.Sizeof(proto.SnapshotChunk{}))
 
-	// minSnapshotChunkResidentBytes is the least memory one admitted chunk can
-	// occupy: the smallest frame a valid chunk can arrive in, plus its
-	// retained struct header. It converts a memory budget into a chunk-count
-	// ceiling at admission time.
-	minSnapshotChunkResidentBytes = int64((&proto.SnapshotChunk{}).Size()) + snapshotChunkStructBytes
+	// snapshotBlockBytes is what a block of records is charged: the records, and
+	// the room of one more for what the allocator rounds the block up by.
+	snapshotBlockBytes = (snapshotBlockChunks + 1) * snapshotChunkStructBytes
+
+	// snapshotSlotReserveBytes is what one transfer may hold that is charged to
+	// nothing: the window its frames are read through, what the largest
+	// membership takes decoded beyond its encoded length, the table of blocks for
+	// the largest declared count, and the first block. It is the same for every
+	// transfer and no other can use it up, so all receives of a host hold at most
+	// maxMemory, one part in snapshotRecordShare of it, and this for each receive
+	// slot.
+	snapshotSlotReserveBytes = proto.SnapshotChunkReserveBytes +
+		defaultMaxSnapshotChunkCount/snapshotBlockChunks*int64(unsafe.Sizeof((*snapshotChunkBlock)(nil))) +
+		snapshotBlockBytes
 
 	// maxSnapshotChunkResidentBytes is the most memory one admitted chunk can
-	// occupy: the smallest valid frame, plus the largest Data payload a chunk
-	// may carry, plus the longest filepath it may name. It is the FLOOR on the
-	// derived per-peer memory ceiling (see snapshotReceiver.maxPerPeerMemory),
-	// so an operator who configures a small MaxSnapshotReceiveMemory cannot end
-	// up with a per-peer ceiling too tight for a single legal chunk — which
-	// would refuse every transfer rather than only unfair ones.
-	maxSnapshotChunkResidentBytes = minSnapshotChunkResidentBytes +
+	// occupy: the smallest valid frame and its record, plus the largest Data
+	// payload a chunk may carry, plus the longest filepath it may name. It is the
+	// FLOOR on the derived per-peer memory ceiling (see
+	// snapshotReceiver.maxPerPeerMemory), so an operator who configures a small
+	// MaxSnapshotReceiveMemory cannot end up with a per-peer ceiling too tight for
+	// a single legal chunk — which would refuse every transfer rather than only
+	// unfair ones.
+	maxSnapshotChunkResidentBytes = int64((&proto.SnapshotChunk{}).Size()) + snapshotChunkStructBytes +
 		int64(maxSnapshotChunkDataLen) + int64(maxSnapshotFilepathLen)
 )
+
+const (
+	// snapshotRecordShare is the part of its own data that a transfer is allowed
+	// on top of the budget for the records of its chunks. Without it a host that
+	// paces its snapshots, and sends the same bytes in up to 32 times the chunks,
+	// would use up a budget that admits them in large ones.
+	snapshotRecordShare = 64
+
+	// snapshotBlockChunks is how many records of chunks are allocated at once.
+	// A paced frame carries at least 32 KiB of data, so as many bring an
+	// allowance of 32 KiB, which covers the next block.
+	snapshotBlockChunks = 64
+)
+
+// snapshotChunkBlock holds the records of snapshotBlockChunks chunks.
+type snapshotChunkBlock [snapshotBlockChunks]proto.SnapshotChunk
+
+// SnapshotChunks is the list of the chunks of one snapshot. Their records lie in
+// blocks that are never copied: a table that is allocated once says which block
+// is which, and a block is allocated with its first record.
+type SnapshotChunks struct {
+	blocks []*snapshotChunkBlock
+	count  int
+}
+
+// NewSnapshotChunks returns an empty list with room for declared chunks, and for
+// no more than the protocol admits in one snapshot.
+func NewSnapshotChunks(declared uint64) *SnapshotChunks {
+	most := min(declared, defaultMaxSnapshotChunkCount)
+	return &SnapshotChunks{
+		blocks: make([]*snapshotChunkBlock, (most+snapshotBlockChunks-1)/snapshotBlockChunks),
+	}
+}
+
+// Len returns the number of chunks in the list.
+func (c *SnapshotChunks) Len() int { return c.count }
+
+// At returns the chunk at place i, which stays where it lies for as long as the
+// list does.
+func (c *SnapshotChunks) At(i int) *proto.SnapshotChunk {
+	return &c.blocks[i/snapshotBlockChunks][i%snapshotBlockChunks]
+}
+
+// Append puts a chunk at the end of the list. The list must have been made for
+// that many.
+func (c *SnapshotChunks) Append(chunk proto.SnapshotChunk) {
+	if c.nextStartsBlock() {
+		c.blocks[c.count/snapshotBlockChunks] = new(snapshotChunkBlock)
+	}
+	c.count++
+	*c.At(c.count - 1) = chunk
+}
+
+// nextStartsBlock reports whether the next chunk needs a block of its own.
+func (c *SnapshotChunks) nextStartsBlock() bool { return c.count%snapshotBlockChunks == 0 }
 
 // maxRateLimitChunkSleep caps the per-chunk rate-limit sleep. A pathologically
 // small MaxSnapshotReceiveRate (combined with a large chunk) could otherwise
@@ -86,11 +148,20 @@ const maxRateLimitChunkSleep = 5 * time.Second
 // peer that emits one frame header just inside each deadline holds its
 // concurrency slot indefinitely. These bound the transfer as a whole.
 const (
-	// maxSnapshotTransferDuration is the absolute ceiling on one inbound
-	// transfer, regardless of progress and regardless of how much work the
-	// sender declared. It is the clamp on the derived per-transfer budget
-	// (see transferBudget), never the budget itself.
+	// maxSnapshotTransferDuration is the ceiling on the time transferBudget
+	// derives from the declared work and this host's own receive rate. Only a
+	// transfer of many chunks may take longer: see snapshotChunkAllowance.
 	maxSnapshotTransferDuration = time.Hour
+
+	// snapshotChunkAllowance is how long a transfer may take for each chunk it
+	// declares, whatever transferBudget says: 30 seconds. A host that paces
+	// what it sends (Config.MaxSnapshotSendRate) has each chunk through in at
+	// most snapshotFrameSeconds, however large its frame and however many
+	// transfers share the rate; this is twice that. A peer gains no more from
+	// it than from declaring the work: the count is bounded by
+	// maxAdmissibleChunkCount, and the throughput floor holds for as long as
+	// the transfer runs.
+	snapshotChunkAllowance = time.Duration(2*snapshotFrameSeconds) * time.Second
 
 	// minSnapshotTransferDuration is the floor on the derived per-transfer
 	// budget, so a small snapshot on a congested link is not failed by an
@@ -114,10 +185,16 @@ const (
 	// sender disk reads) without failing a legitimate transfer.
 	snapshotProgressGracePeriod = 60 * time.Second
 
+	// snapshotProgressWindow is the time the throughput floor looks back over:
+	// what a transfer moved earlier does not make up for a standstill now.
+	snapshotProgressWindow = 60 * time.Second
+
 	// minSnapshotReceiveBytesPerSec is the average throughput a transfer must
-	// sustain past the grace period. Far below any real link, it exists only to
-	// evict a peer trickling bytes to occupy a concurrency slot.
-	minSnapshotReceiveBytesPerSec = 1024
+	// sustain over each snapshotProgressWindow past the grace period: half of
+	// what a transfer gets when it shares config.MinMaxSnapshotReceiveRate, the
+	// least rate a host sends at, with seven others. It evicts a peer trickling
+	// bytes to occupy a concurrency slot.
+	minSnapshotReceiveBytesPerSec = 4096
 
 	// maxConsecutiveZeroLengthFrames bounds zero-length chunk frames in a row.
 	// A legitimate sender emits none — SendSnapshot and SendSnapshotStreaming
@@ -125,6 +202,38 @@ const (
 	// the declared ChunkCount to hold its slot.
 	maxConsecutiveZeroLengthFrames = 8
 )
+
+// recentBytes counts the bytes a transfer received in the last
+// snapshotProgressWindow, by the whole second. The second that is running and
+// the one the window begins in both count in full, so the sum is never less
+// than what the window holds. The size does not depend on how many chunks come.
+// Time is given as how long the transfer has run.
+type recentBytes struct {
+	perSecond [snapshotProgressWindow/time.Second + 1]int64
+	// second is the latest second seen, sum the total of perSecond.
+	second int64
+	sum    int64
+}
+
+// add counts n bytes received at elapsed.
+func (r *recentBytes) add(elapsed time.Duration, n int64) {
+	r.total(elapsed)
+	r.perSecond[r.second%int64(len(r.perSecond))] += n
+	r.sum += n
+}
+
+// total returns the bytes of the window that ends at elapsed.
+func (r *recentBytes) total(elapsed time.Duration) int64 {
+	now := int64(elapsed / time.Second)
+	// Further back than one round every second is cleared already.
+	for s := max(r.second, now-int64(len(r.perSecond))) + 1; s <= now; s++ {
+		slot := &r.perSecond[s%int64(len(r.perSecond))]
+		r.sum -= *slot
+		*slot = 0
+	}
+	r.second = max(r.second, now)
+	return r.sum
+}
 
 // chunkReader abstracts the stream operations needed for receiving snapshot
 // chunks: setting a read deadline and reading bytes. This enables testing
@@ -180,14 +289,16 @@ type snapshotReceiver struct {
 	// the per-peer slot limit exists to prevent, one level down.
 	maxPerPeerMemory int64
 
-	// maxTransferDuration, minTransferDuration, progressGracePeriod and
-	// minBytesPerSec are the whole-transfer liveness bounds, seeded from the
-	// package constants. Fields rather than direct constant references so
+	// maxTransferDuration, minTransferDuration, chunkAllowance,
+	// progressGracePeriod and minBytesPerSec are the whole-transfer liveness
+	// bounds, seeded from the package constants. Fields rather than direct constant references so
 	// tests can exercise the bounds without waiting out production-scale
 	// timeouts. maxTransferDuration and minTransferDuration clamp the
 	// per-transfer budget derived by transferBudget; they are not the budget.
+	// chunkAllowance may pass it (see transferLimit).
 	maxTransferDuration time.Duration
 	minTransferDuration time.Duration
+	chunkAllowance      time.Duration
 	progressGracePeriod time.Duration
 	minBytesPerSec      int64
 
@@ -257,6 +368,7 @@ func newSnapshotReceiver(
 		maxPerPeerMemory:    perPeerSnapshotMemory(maxMemory, maxConcurrent, maxPerPeer),
 		maxTransferDuration: maxSnapshotTransferDuration,
 		minTransferDuration: minSnapshotTransferDuration,
+		chunkAllowance:      snapshotChunkAllowance,
 		progressGracePeriod: snapshotProgressGracePeriod,
 		minBytesPerSec:      minSnapshotReceiveBytesPerSec,
 		maxMemory:           maxMemory,
@@ -273,7 +385,7 @@ func newSnapshotReceiver(
 // resources: the concurrent transfers it holds and the memory those transfers
 // have reserved.
 //
-// Both live in ONE entry, guarded by peerMu, because their lifetimes are the
+// All of it lives in ONE entry, guarded by peerMu, because the lifetimes are the
 // same: memory is only ever charged by a transfer that holds a slot, and every
 // charge is refunded before the slot it was taken under is released (the
 // refund runs inside receiveChunks, which returns before receiveSnapshot's
@@ -282,6 +394,11 @@ func newSnapshotReceiver(
 type peerSnapshotUse struct {
 	slots    int
 	reserved int64
+}
+
+// idle reports whether the peer holds nothing, so that its entry can go.
+func (u *peerSnapshotUse) idle() bool {
+	return u.slots == 0 && u.reserved == 0
 }
 
 // perPeerSnapshotMemory derives the per-peer receive-memory ceiling from the
@@ -327,7 +444,7 @@ func (sr *snapshotReceiver) acquirePeerSlot(peerKey string) bool {
 		sr.peerUse[peerKey] = use
 	}
 	if use.slots >= sr.maxPerPeer {
-		if use.slots == 0 && use.reserved == 0 {
+		if use.idle() {
 			delete(sr.peerUse, peerKey)
 		}
 		return false
@@ -352,7 +469,7 @@ func (sr *snapshotReceiver) releasePeerSlot(peerKey string) {
 	if use.slots > 0 {
 		use.slots--
 	}
-	if use.slots == 0 && use.reserved == 0 {
+	if use.idle() {
 		delete(sr.peerUse, peerKey)
 	}
 }
@@ -373,7 +490,7 @@ func (sr *snapshotReceiver) reservePeerMemory(peerKey string, n int64) bool {
 		sr.peerUse[peerKey] = use
 	}
 	if use.reserved+n > sr.maxPerPeerMemory {
-		if use.slots == 0 && use.reserved == 0 {
+		if use.idle() {
 			delete(sr.peerUse, peerKey)
 		}
 		return false
@@ -393,11 +510,8 @@ func (sr *snapshotReceiver) releasePeerMemory(peerKey string, n int64) {
 	if !ok {
 		return
 	}
-	use.reserved -= n
-	if use.reserved < 0 {
-		use.reserved = 0
-	}
-	if use.slots == 0 && use.reserved == 0 {
+	use.reserved = max(use.reserved-n, 0)
+	if use.idle() {
 		delete(sr.peerUse, peerKey)
 	}
 }
@@ -418,9 +532,9 @@ type chunkMemoryRejection struct {
 //
 // Both ceilings are needed and neither subsumes the other. The global budget
 // bounds host memory; the per-peer budget bounds one peer's share of it. Paired
-// with releaseChunkMemory.
+// with releaseChunkMemory. Nothing else charges the budget.
 func (sr *snapshotReceiver) reserveChunkMemory(peerKey string, n int64) *chunkMemoryRejection {
-	if remaining := sr.memoryBudget.Add(-n); remaining < 0 {
+	if remaining := sr.memoryBudget.Add(-n); remaining < 0 && n > 0 {
 		sr.memoryBudget.Add(n)
 		return &chunkMemoryRejection{
 			detail: "receive memory budget exhausted: raise TransportConfig.MaxSnapshotReceiveMemory",
@@ -445,12 +559,103 @@ func (sr *snapshotReceiver) releaseChunkMemory(peerKey string, n int64) {
 	sr.releasePeerMemory(peerKey, n)
 }
 
+// transferMemory is the memory one transfer is charged for, by the host and by
+// its peer's share alike. Every charge is made before the memory is allocated,
+// and release returns all of them when the transfer ends, however it ends.
+//
+// The budget is charged the data of each chunk, and the encoded length of each
+// path, file record and membership that is kept. Of the blocks of records after
+// the first, which the slot's reserve holds, it is charged what passes one part
+// in snapshotRecordShare of the data of this transfer. That allowance comes from
+// the transfer's own data, so no other can use it up, and all of them together
+// are never more than that part of the budget. A chunk costs at most its data,
+// what is kept of it and its share of a block, so no transfer costs the budget
+// more than its whole frames and their records would.
+type transferMemory struct {
+	sr      *snapshotReceiver
+	peerKey string
+
+	held    int64 // charged to the budget
+	data    int64 // the data of the chunks that are kept
+	blocks  int64 // what the blocks after the first take
+	records int64 // what of blocks is charged to the budget
+}
+
+// memoryRefusedError is a charge that a budget refused.
+type memoryRefusedError struct {
+	detail string
+	err    *SnapshotMemoryBudgetExceededError
+}
+
+func (e *memoryRefusedError) Error() string { return e.detail }
+func (e *memoryRefusedError) Unwrap() error { return e.err }
+
+// reserve charges n bytes.
+func (m *transferMemory) reserve(n int64) error {
+	if rejection := m.sr.reserveChunkMemory(m.peerKey, n); rejection != nil {
+		return &memoryRefusedError{
+			detail: rejection.detail,
+			err:    &SnapshotMemoryBudgetExceededError{Accumulated: m.held + n, Budget: rejection.budget},
+		}
+	}
+	m.held += n
+	return nil
+}
+
+// recordsOverAllowance is what of the blocks the data does not allow.
+func (m *transferMemory) recordsOverAllowance() int64 {
+	return max(m.blocks-m.data/snapshotRecordShare, 0)
+}
+
+// reserveBlock charges a further block of records. On refusal the transfer ends,
+// and release returns what it holds.
+func (m *transferMemory) reserveBlock() error {
+	m.blocks += snapshotBlockBytes
+	over := m.recordsOverAllowance()
+	if err := m.reserve(over - m.records); err != nil {
+		return err
+	}
+	m.records = over
+	return nil
+}
+
+// allowData counts the n bytes of data of a chunk, which are charged, for the
+// allowance, and returns what the blocks no longer cost for it.
+func (m *transferMemory) allowData(n int64) {
+	m.data += n
+	over := m.recordsOverAllowance()
+	back := m.records - over
+	m.records = over
+	m.held -= back
+	m.sr.releaseChunkMemory(m.peerKey, back)
+}
+
+// release returns everything the transfer holds.
+func (m *transferMemory) release() {
+	m.sr.releaseChunkMemory(m.peerKey, m.held)
+	*m = transferMemory{sr: m.sr, peerKey: m.peerKey}
+}
+
+// transferLimit returns how long ONE inbound transfer of the declared chunk
+// count may run before it is failed regardless of progress: transferBudget, or
+// chunkAllowance for each chunk when that is longer, which a sender that paces
+// its chunks needs. 0 is no limit.
+func (sr *snapshotReceiver) transferLimit(chunkCount uint64) time.Duration {
+	budget := sr.transferBudget(chunkCount)
+	if budget <= 0 {
+		return 0
+	}
+	// Saturated for the same reason as in transferBudget.
+	chunkCount = min(chunkCount, uint64(defaultMaxSnapshotChunkCount))
+	return max(budget, time.Duration(chunkCount)*sr.chunkAllowance)
+}
+
 // transferBudget returns how long ONE inbound transfer of the declared chunk
-// count may run before it is failed regardless of progress.
+// count may run by this host's own receive rate (see transferLimit).
 //
 // A flat ceiling is the wrong shape for this bound. Combined with the
 // throughput floor it fixes the work a single held slot represents at
-// ceiling * minBytesPerSec — a bit over 3 MB for an hour-and-1 KB/s pair
+// ceiling * minBytesPerSec — about 14 MB for an hour-and-4 KB/s pair
 // applied to every transfer alike — while saying nothing about how much work
 // the sender actually claimed to be doing. Deriving the budget from
 // the DECLARED work ties the two together: a peer that wants a long slot has
@@ -475,7 +680,7 @@ func (sr *snapshotReceiver) transferBudget(chunkCount uint64) time.Duration {
 		return 0
 	}
 	if sr.bytesPerSec <= 0 {
-		// No configured rate to derive from; fall back to the absolute ceiling.
+		// No configured rate to derive from; fall back to the ceiling.
 		return sr.maxTransferDuration
 	}
 
@@ -635,236 +840,40 @@ func rateLimitChunkSleep(length uint32, bytesPerSec int64) time.Duration {
 
 // receiveChunks reads snapshot chunks from the stream, enforces the memory
 // budget, applies rate limiting, and dispatches chunks to the handler.
-//
-//nolint:gocyclo // chunk streaming interleaves budget reservation with four distinct release paths, liveness accounting and validation; the budget charge and its release must stay in one function, since a missed release is a permanent leak that eventually rejects every inbound snapshot host-wide
-func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeader, peerKey string, peer PeerAuth, stopC <-chan struct{}) { //nolint:gocognit // metrics instrumentation
-	recvStart := time.Now()
-	// Cap initial allocation to prevent a malicious header from causing an
-	// oversized pre-allocation. The slice grows dynamically beyond this cap.
-	const maxInitialChunkCap = 1024
-	initCap := hdr.ChunkCount
-	if initCap > maxInitialChunkCap {
-		initCap = maxInitialChunkCap
+func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeader, peerKey string, peer PeerAuth, stopC <-chan struct{}) {
+	r := chunkReceive{
+		sr:     sr,
+		stream: stream,
+		hdr:    hdr,
+		stopC:  stopC,
+		start:  time.Now(),
+		// The absolute deadline is derived from the work the sender DECLARED,
+		// so a slot's lifetime is proportional to the transfer it was taken out
+		// for rather than a flat ceiling every transfer inherits alike.
+		limit:  sr.transferLimit(hdr.ChunkCount),
+		memory: transferMemory{sr: sr, peerKey: peerKey},
+		chunks: NewSnapshotChunks(hdr.ChunkCount),
 	}
-	chunks := make([]proto.SnapshotChunk, 0, initCap)
-	// nfStream is the stream identity an integration build's sender stamps
-	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
-	var nfStream uint64
-	// totalBytes counts WIRE bytes: it drives the throughput floor and the
-	// bytes-received metric. charged counts what was reserved against the
-	// memory budget, which is the wire bytes PLUS the retained struct header
-	// of every accumulated chunk. Keeping them separate stops the accounting
-	// correction from inflating the reported transfer size.
-	var totalBytes, charged int64
-
-	// Restore all reserved memory on every exit.
-	defer func() {
-		if charged > 0 {
-			sr.releaseChunkMemory(peerKey, charged)
-		}
-	}()
+	// memory holds every charge of the transfer. A missed release would be a
+	// permanent leak that eventually rejects every inbound snapshot host-wide,
+	// so this is the only one.
+	defer r.memory.release()
+	r.reader = proto.NewSnapshotChunkReader(stream, sr.wire.Proto, r.memory.reserve)
 
 	// Pre-allocate a stopped timer for rate limiting to avoid per-chunk
 	// allocations that create GC pressure on large snapshots.
-	rateLimitTimer := time.NewTimer(0)
-	if !rateLimitTimer.Stop() {
-		<-rateLimitTimer.C
+	r.rateLimitTimer = time.NewTimer(0)
+	if !r.rateLimitTimer.Stop() {
+		<-r.rateLimitTimer.C
 	}
-	defer rateLimitTimer.Stop()
+	defer r.rateLimitTimer.Stop()
 
-	// The absolute deadline is derived from the work the sender DECLARED, so a
-	// slot's lifetime is proportional to the transfer it was taken out for
-	// rather than a flat ceiling every transfer inherits alike.
-	transferBudget := sr.transferBudget(hdr.ChunkCount)
-
-	// truncated tracks whether the transfer ended before all expected chunks
-	// arrived (early EOF or stop). A truncated transfer must NOT be committed
-	// as a snapshot: a partial snapshot persisted as the latest snapshot is
-	// usable for recovery and would corrupt state.
-	truncated := false
-
-	// zeroFrames counts consecutive zero-length chunk frames, which no
-	// legitimate sender produces.
-	zeroFrames := 0
-
-	for i := uint64(0); i < hdr.ChunkCount; i++ {
-		// Bound the transfer as a whole. The per-frame deadline below is reset
-		// on every iteration, so without these a peer can trickle one frame
-		// header per deadline and hold its concurrency slot for years.
-		elapsed := time.Since(recvStart)
-		if transferBudget > 0 && elapsed > transferBudget {
-			sr.rejectSnapshot(hdr, snapshotRejectLiveness, "transfer exceeded maximum duration", totalBytes,
-				&SnapshotTransferTimeoutError{
-					Elapsed:       elapsed,
-					Limit:         transferBudget,
-					ReceivedBytes: totalBytes,
-				})
-			return
-		}
-		if sr.minBytesPerSec > 0 && elapsed > sr.progressGracePeriod &&
-			totalBytes < int64(elapsed/time.Second)*sr.minBytesPerSec {
-			sr.rejectSnapshot(hdr, snapshotRejectLiveness, "transfer below minimum throughput", totalBytes,
-				&SnapshotProgressStalledError{
-					Elapsed:        elapsed,
-					ReceivedBytes:  totalBytes,
-					MinBytesPerSec: sr.minBytesPerSec,
-				})
-			return
-		}
-
-		select {
-		case <-stopC:
-			// Stop requested: mark truncated and exit the loop. (A bare
-			// break here would only break the select, not the for loop,
-			// so set the flag and break the loop explicitly.)
-			truncated = true
-		default:
-		}
-		if truncated {
-			break
-		}
-
-		if err := stream.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			truncated = true
-			break
-		}
-
-		length, flags, err := readFrameHeaderWindow(stream, sr.wire)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				truncated = true
-				break
-			}
-			// The header was read in full when its validation fails (bad
-			// magic, version, flags or length): that is a malformed frame
-			// from the peer, also while the transport is stopping.
-			reason := readFailureReason(stopC)
-			if isProtocolViolation(err) {
-				reason = snapshotRejectMalformed
-			}
-			sr.rejectSnapshot(hdr, reason, "chunk frame read failed", totalBytes, err)
-			return
-		}
-		// Chunk frames are always written with FlagNone; a compressed one
-		// would be parsed as raw chunk bytes, so it is malformed.
-		if flags&FlagCompressed != 0 {
-			sr.rejectSnapshot(hdr, snapshotRejectMalformed, "compressed chunk frame", totalBytes,
-				errors.New("transport: snapshot chunk frame sets FlagCompressed"))
-			return
-		}
-
-		if length == 0 {
-			zeroFrames++
-			if zeroFrames > maxConsecutiveZeroLengthFrames {
-				sr.rejectSnapshot(hdr, snapshotRejectLiveness, "zero-length chunk frame flood", totalBytes,
-					&SnapshotZeroLengthFrameFloodError{
-						Count: zeroFrames,
-						Max:   maxConsecutiveZeroLengthFrames,
-					})
-				return
-			}
-			continue
-		}
-		zeroFrames = 0
-
-		// Check memory budget before allocating. The charge covers the frame
-		// buffer AND the SnapshotChunk header that will be retained in chunks
-		// until the transfer completes; charging the frame length alone lets a
-		// flood of minimum-size chunks hold multiples of the accounted memory.
-		chunkCharge := int64(length) + snapshotChunkStructBytes
-		if rejection := sr.reserveChunkMemory(peerKey, chunkCharge); rejection != nil {
-			// Over budget. reserveChunkMemory leaves nothing charged on
-			// refusal, so there is no inline restore to do here.
-			sr.rejectSnapshot(hdr, snapshotRejectMemory, rejection.detail, totalBytes+int64(length),
-				&SnapshotMemoryBudgetExceededError{
-					Accumulated: charged + chunkCharge,
-					Budget:      rejection.budget,
-				})
-			return
-		}
-
-		buf := make([]byte, length)
-		if _, err := io.ReadFull(stream, buf); err != nil {
-			// Read failed. This chunk was deducted from budget but
-			// not yet added to charged, so restore it inline.
-			sr.releaseChunkMemory(peerKey, chunkCharge)
-			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk body read failed", totalBytes, err)
-			return
-		}
-
-		var chunk proto.SnapshotChunk
-		used, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto)
-		if err != nil {
-			// Unmarshal failed. Same as above: restore inline since
-			// this chunk is not yet tracked in charged.
-			sr.releaseChunkMemory(peerKey, chunkCharge)
-			sr.rejectSnapshot(hdr, snapshotRejectMalformed, "chunk unmarshal failed", totalBytes, err)
-			return
-		}
-		if netFaultEnabled {
-			// The decoder ignores bytes past the chunk, so a frame is
-			// decoded the same with or without the stream trailer an
-			// integration sender stamps; the trailer is read only when
-			// the frame carries one.
-			nfStream = netFaultChunkStream(buf, used)
-		}
-
-		// Validate chunk fields (including consistency with the stream
-		// header used for epoch pinning) to prevent oversized allocations
-		// and cross-cluster data corruption.
-		if err := sr.validateChunk(&chunk, hdr); err != nil {
-			sr.releaseChunkMemory(peerKey, chunkCharge)
-			sr.rejectSnapshot(hdr, snapshotRejectMalformed, "chunk validation failed", totalBytes, err)
-			return
-		}
-
-		chunks = append(chunks, chunk)
-		totalBytes += int64(length)
-		charged += chunkCharge
-
-		// Guard against unbounded memory growth from a single snapshot
-		// receive. The per-chunk atomic budget check above protects
-		// against global overcommit, but this check ensures a single
-		// receive does not consume the entire budget.
-		if charged > sr.maxMemory {
-			sr.rejectSnapshot(hdr, snapshotRejectMemory, "per-receive memory budget exceeded", totalBytes,
-				&SnapshotMemoryBudgetExceededError{
-					Accumulated: charged,
-					Budget:      sr.maxMemory,
-				})
-			return
-		}
-
-		// The final expected chunk arrived and passed validation: report
-		// the reception now (integration builds only), before its
-		// rate-limit sleep and before the handler, either of which can run
-		// past a rejoin. The leak check judges this report;
-		// SnapshotDelivered below counts recoveries.
-		if uint64(len(chunks)) == hdr.ChunkCount {
-			netFaultSnapshotReception(hdr.From, hdr.ReplicaID, nfStream)
-		}
-
-		// Apply rate limiting: sleep proportional to chunk size, capped so a
-		// pathologically small configured rate cannot sleep for days while
-		// holding the concurrency semaphore and memory budget.
-		if sr.bytesPerSec > 0 {
-			chunkDuration := rateLimitChunkSleep(length, sr.bytesPerSec)
-			if chunkDuration > time.Microsecond {
-				rateLimitTimer.Reset(chunkDuration)
-				select {
-				case <-stopC:
-					// Shutdown during the rate-limit sleep: flow into the
-					// truncated-transfer path below so the discard is logged
-					// and reported like every other incomplete transfer.
-					rateLimitTimer.Stop()
-					truncated = true
-				case <-rateLimitTimer.C:
-				}
-			}
-		}
-		if truncated {
-			break
-		}
+	end := receiveGoesOn
+	for i := uint64(0); i < hdr.ChunkCount && end == receiveGoesOn; i++ {
+		end = r.receiveFrame()
+	}
+	if end == receiveRejected {
+		return
 	}
 
 	// Only commit a snapshot when the transfer is COMPLETE: every expected
@@ -875,91 +884,321 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// log, fire the rejection listener, and do NOT call HandleSnapshot.
 	//
 	// hdr.ChunkCount == 0 is named explicitly: the count comparison alone
-	// (0 != 0) is false, so an empty transfer would otherwise fall through to
-	// a silent return with no log and no listener callback.
-	//
-	// None of the paths that reach here called rejectSnapshot (each of those
-	// returns at once), so the transfer is counted here exactly once: as
-	// shutdown when the transport is stopping, otherwise as malformed when
-	// the header declared no chunks, and otherwise as an I/O failure (early
-	// EOF or a failed read deadline).
-	if truncated || hdr.ChunkCount == 0 || uint64(len(chunks)) != hdr.ChunkCount {
-		reason := readFailureReason(stopC)
-		if reason != snapshotRejectShutdown && hdr.ChunkCount == 0 {
+	// (0 != 0) is false, so an empty transfer would otherwise reach the
+	// handler without a chunk.
+	if end == receiveTruncated || hdr.ChunkCount == 0 || uint64(r.chunks.Len()) != hdr.ChunkCount {
+		r.discardIncomplete()
+		return
+	}
+	r.deliver(peer)
+}
+
+// chunkReceive is the state of one transfer while receiveChunks runs it.
+type chunkReceive struct {
+	sr     *snapshotReceiver
+	stream chunkReader
+	hdr    *SnapshotHeader
+	stopC  <-chan struct{}
+
+	start          time.Time
+	limit          time.Duration
+	rateLimitTimer *time.Timer
+
+	memory transferMemory
+	reader *proto.SnapshotChunkReader
+	chunks *SnapshotChunks
+
+	// nfStream is the stream identity an integration build's sender stamps
+	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
+	nfStream uint64
+	// totalBytes counts WIRE bytes for the bytes-received metric, and recent
+	// those of the last minute for the throughput floor.
+	totalBytes int64
+	recent     recentBytes
+	// zeroFrames counts consecutive zero-length chunk frames, which no
+	// legitimate sender produces.
+	zeroFrames int
+}
+
+// receiveEnd is how a step of a transfer leaves it.
+type receiveEnd int
+
+const (
+	receiveGoesOn receiveEnd = iota
+	// receiveTruncated is a transfer that ended before all expected chunks
+	// arrived (early EOF or stop). It must NOT be committed as a snapshot: a
+	// partial snapshot persisted as the latest snapshot is usable for recovery
+	// and would corrupt state.
+	receiveTruncated
+	// receiveRejected is a transfer that rejectSnapshot has reported already.
+	receiveRejected
+)
+
+// reject reports the transfer as discarded.
+func (r *chunkReceive) reject(reason snapshotRejectReason, detail string, err error) receiveEnd {
+	r.sr.rejectSnapshot(r.hdr, reason, detail, r.totalBytes, err)
+	return receiveRejected
+}
+
+// receiveFrame receives the next frame and the chunk in it.
+func (r *chunkReceive) receiveFrame() receiveEnd {
+	if end := r.checkLiveness(); end != receiveGoesOn {
+		return end
+	}
+	length, end := r.readFrameHeader()
+	if end != receiveGoesOn {
+		return end
+	}
+	if length == 0 {
+		return r.countZeroFrame()
+	}
+	r.zeroFrames = 0
+	if end := r.readChunk(length); end != receiveGoesOn {
+		return end
+	}
+	return r.limitRate(length)
+}
+
+// checkLiveness bounds the transfer as a whole. The per-frame deadline is reset
+// for every frame, so without these a peer can trickle one frame header per
+// deadline and hold its concurrency slot for years.
+func (r *chunkReceive) checkLiveness() receiveEnd {
+	elapsed := time.Since(r.start)
+	if r.limit > 0 && elapsed > r.limit {
+		return r.reject(snapshotRejectLiveness, "transfer exceeded maximum duration",
+			&SnapshotTransferTimeoutError{
+				Elapsed:       elapsed,
+				Limit:         r.limit,
+				ReceivedBytes: r.totalBytes,
+			})
+	}
+	window, least := min(elapsed, snapshotProgressWindow), r.sr.minBytesPerSec
+	if least > 0 && elapsed > r.sr.progressGracePeriod &&
+		r.recent.total(elapsed) < int64(window/time.Second)*least {
+		return r.reject(snapshotRejectLiveness, "transfer below minimum throughput",
+			&SnapshotProgressStalledError{
+				Elapsed:        window,
+				ReceivedBytes:  r.recent.total(elapsed),
+				MinBytesPerSec: least,
+			})
+	}
+	return receiveGoesOn
+}
+
+// readFrameHeader reads the header of the next frame, unless the transport
+// stops, and returns the length of what follows it.
+func (r *chunkReceive) readFrameHeader() (uint32, receiveEnd) {
+	select {
+	case <-r.stopC:
+		return 0, receiveTruncated
+	default:
+	}
+	if err := r.stream.SetReadDeadline(time.Now().Add(config.SnapshotChunkReadTimeout)); err != nil {
+		return 0, receiveTruncated
+	}
+
+	length, flags, err := readFrameHeaderWindow(r.stream, r.sr.wire)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, receiveTruncated
+		}
+		// The header was read in full when its validation fails (bad
+		// magic, version, flags or length): that is a malformed frame
+		// from the peer, also while the transport is stopping.
+		reason := readFailureReason(r.stopC)
+		if isProtocolViolation(err) {
 			reason = snapshotRejectMalformed
 		}
-		// The rejection is reported before its diagnostic, which is
-		// contained (see rejectStream).
-		sr.notifyRejected(config.SnapshotInfo{
-			ShardID:   hdr.ShardID,
-			ReplicaID: hdr.ReplicaID,
-			Index:     hdr.Index,
-			From:      hdr.From,
-		})
-		received := len(chunks)
+		return 0, r.reject(reason, "chunk frame read failed", err)
+	}
+	// Chunk frames are always written with FlagNone; a compressed one
+	// would be parsed as raw chunk bytes, so it is malformed.
+	if flags&FlagCompressed != 0 {
+		return 0, r.reject(snapshotRejectMalformed, "compressed chunk frame",
+			errors.New("transport: snapshot chunk frame sets FlagCompressed"))
+	}
+	return length, receiveGoesOn
+}
+
+// countZeroFrame counts a frame without a chunk.
+func (r *chunkReceive) countZeroFrame() receiveEnd {
+	r.zeroFrames++
+	if r.zeroFrames > maxConsecutiveZeroLengthFrames {
+		return r.reject(snapshotRejectLiveness, "zero-length chunk frame flood",
+			&SnapshotZeroLengthFrameFloodError{
+				Count: r.zeroFrames,
+				Max:   maxConsecutiveZeroLengthFrames,
+			})
+	}
+	return receiveGoesOn
+}
+
+// readChunk reads the chunk of a frame of length bytes and keeps it.
+func (r *chunkReceive) readChunk(length uint32) receiveEnd {
+	// The records are kept until the transfer completes. Leaving them out of the
+	// account would let a flood of minimum-size chunks hold multiples of the
+	// accounted memory. The first block is the slot's reserve.
+	if r.chunks.Len() > 0 && r.chunks.nextStartsBlock() {
+		if err := r.memory.reserveBlock(); err != nil {
+			return r.rejectChunk(length, err)
+		}
+	}
+	chunk, trailer, err := r.reader.ReadChunk(int(length))
+	if err != nil {
+		return r.rejectChunk(length, err)
+	}
+	if netFaultEnabled {
+		// The bytes past the chunk are not part of it, so a frame is
+		// read the same with or without the stream trailer an
+		// integration sender stamps; the trailer is read only when
+		// the frame carries one.
+		r.nfStream = netFaultChunkStream(trailer, 0)
+	}
+
+	// Validate chunk fields (including consistency with the stream
+	// header used for epoch pinning) to prevent cross-cluster data
+	// corruption.
+	if err := r.sr.validateChunk(&chunk, r.hdr); err != nil {
+		return r.reject(snapshotRejectMalformed, "chunk validation failed", err)
+	}
+
+	r.chunks.Append(chunk)
+	r.memory.allowData(int64(len(chunk.Data)))
+	r.totalBytes += int64(length)
+	r.recent.add(time.Since(r.start), int64(length))
+
+	// The final expected chunk arrived and passed validation: report
+	// the reception now (integration builds only), before its
+	// rate-limit sleep and before the handler, either of which can run
+	// past a rejoin. The leak check judges this report;
+	// SnapshotDelivered below counts recoveries.
+	if uint64(r.chunks.Len()) == r.hdr.ChunkCount {
+		netFaultSnapshotReception(r.hdr.From, r.hdr.ReplicaID, r.nfStream)
+	}
+	return receiveGoesOn
+}
+
+// rejectChunk ends a transfer because a chunk, whose frame has length bytes,
+// was not read: for the memory it was refused, for a failure of its stream, or
+// because the decoder refused it.
+func (r *chunkReceive) rejectChunk(length uint32, err error) receiveEnd {
+	var refused *memoryRefusedError
+	var failed *proto.SnapshotChunkReadError
+	switch {
+	case errors.As(err, &refused):
+		r.sr.rejectSnapshot(r.hdr, snapshotRejectMemory, refused.detail, r.totalBytes+int64(length), refused.err)
+		return receiveRejected
+	case errors.As(err, &failed):
+		return r.reject(readFailureReason(r.stopC), "chunk body read failed", failed.Err)
+	default:
+		return r.reject(snapshotRejectMalformed, "chunk unmarshal failed", err)
+	}
+}
+
+// limitRate sleeps in proportion to the length of a frame, capped so a
+// pathologically small configured rate cannot sleep for days while holding the
+// concurrency semaphore and memory budget.
+func (r *chunkReceive) limitRate(length uint32) receiveEnd {
+	if r.sr.bytesPerSec <= 0 {
+		return receiveGoesOn
+	}
+	d := rateLimitChunkSleep(length, r.sr.bytesPerSec)
+	if d <= time.Microsecond {
+		return receiveGoesOn
+	}
+	r.rateLimitTimer.Reset(d)
+	select {
+	case <-r.stopC:
+		// Shutdown during the rate-limit sleep: the transfer is truncated, so
+		// the discard is logged and reported like every other incomplete one.
+		r.rateLimitTimer.Stop()
+		return receiveTruncated
+	case <-r.rateLimitTimer.C:
+		return receiveGoesOn
+	}
+}
+
+// discardIncomplete reports a transfer that ended before its last chunk.
+//
+// None of the paths that lead here called rejectSnapshot, so the transfer is
+// counted here exactly once: as shutdown when the transport is stopping,
+// otherwise as malformed when the header declared no chunks, and otherwise as
+// an I/O failure (early EOF or a failed read deadline).
+func (r *chunkReceive) discardIncomplete() {
+	hdr, received := r.hdr, r.chunks.Len()
+	reason := readFailureReason(r.stopC)
+	if reason != snapshotRejectShutdown && hdr.ChunkCount == 0 {
+		reason = snapshotRejectMalformed
+	}
+	// The rejection is reported before its diagnostic, which is
+	// contained (see rejectStream).
+	r.sr.notifyRejected(config.SnapshotInfo{
+		ShardID:   hdr.ShardID,
+		ReplicaID: hdr.ReplicaID,
+		Index:     hdr.Index,
+		From:      hdr.From,
+	})
+	supervise.LogContained(func() {
+		slog.Warn("snapshot receive incomplete, discarding partial transfer",
+			"shard", hdr.ShardID,
+			"replica", hdr.ReplicaID,
+			"index", hdr.Index,
+			"received_chunks", received,
+			"expected_chunks", hdr.ChunkCount,
+		)
+	})
+	if r.sr.metrics != nil {
+		r.sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(reason))
+	}
+}
+
+// deliver hands a complete snapshot to the handler.
+func (r *chunkReceive) deliver(peer PeerAuth) {
+	sr, hdr, n := r.sr, r.hdr, r.chunks.Len()
+	if err := sr.handler.HandleSnapshot(r.chunks, peer); err != nil {
+		// The transfer completed but the handler returned an error: a
+		// refused chunk set, a refusal (paused or stopped shard, sender
+		// not a member, identity mismatch, superseded install), a
+		// failure to store the snapshot, or a recovery that could not be
+		// queued after the snapshot was recorded. It is logged and counted as
+		// io_error, but OnSnapshotRejected is not fired: that event fires only
+		// for a transfer that did not complete. A nil return (a duplicate or
+		// declined snapshot) is not a failure and is not counted.
 		supervise.LogContained(func() {
-			slog.Warn("snapshot receive incomplete, discarding partial transfer",
-				"shard", hdr.ShardID,
-				"replica", hdr.ReplicaID,
-				"index", hdr.Index,
-				"received_chunks", received,
-				"expected_chunks", hdr.ChunkCount,
-			)
+			slog.Warn("snapshot handler failed",
+				"shard", hdr.ShardID, "replica", hdr.ReplicaID, "chunks", n, "error", err)
 		})
 		if sr.metrics != nil {
-			sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(reason))
+			sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(snapshotRejectIO))
 		}
 		return
 	}
-
-	if len(chunks) > 0 {
-		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
-			// The transfer completed but the handler returned an error: a
-			// refused chunk set, a refusal (paused or stopped shard, sender
-			// not a member, identity mismatch, superseded install), a
-			// failure to store the snapshot, or a recovery that could not be
-			// queued after the snapshot was recorded. It is logged and counted as io_error, but
-			// OnSnapshotRejected is not fired: that event fires only for a
-			// transfer that did not complete. A nil return (a duplicate or declined snapshot)
-			// is not a failure and is not counted.
-			n := len(chunks)
-			supervise.LogContained(func() {
-				slog.Warn("snapshot handler failed",
-					"shard", hdr.ShardID, "replica", hdr.ReplicaID, "chunks", n, "error", err)
-			})
-			if sr.metrics != nil {
-				sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(snapshotRejectIO))
-			}
-		} else {
-			// Report the stream only once the handler accepted its
-			// snapshot, so a transfer the handler rejected is never
-			// counted as delivered (integration builds only). A test ties
-			// a recovery to the stream that supplied it by the snapshot
-			// itself, not by the order of this report and the recovery.
-			if netFaultEnabled {
-				netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, nfStream)
-			}
-			// The snapshot is handed off; its report is diagnostics,
-			// contained, then OnSnapshotReceived and the metric, each
-			// isolated so neither can end this receive goroutine.
-			n := len(chunks)
-			supervise.LogContained(func() {
-				slog.Info("snapshot received",
-					"shard", hdr.ShardID, "replica", hdr.ReplicaID, "index", hdr.Index, "chunks", n)
-			})
-			info := config.SnapshotInfo{ShardID: hdr.ShardID, ReplicaID: hdr.ReplicaID, Index: hdr.Index, From: hdr.From}
-			var notify, observe func()
-			if l := sr.listener; l != nil && l.OnSnapshotReceived != nil {
-				cb := l.OnSnapshotReceived
-				notify = func() { cb(info) }
-			}
-			if m := sr.metrics; m != nil {
-				elapsed := time.Since(recvStart)
-				observe = func() { m.IncSnapshotsReceived(hdr.ShardID, totalBytes, elapsed) }
-			}
-			deliverEvent(notify, observe)
-		}
+	// Report the stream only once the handler accepted its
+	// snapshot, so a transfer the handler rejected is never
+	// counted as delivered (integration builds only). A test ties
+	// a recovery to the stream that supplied it by the snapshot
+	// itself, not by the order of this report and the recovery.
+	if netFaultEnabled {
+		netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, r.nfStream)
 	}
+	// The snapshot is handed off; its report is diagnostics,
+	// contained, then OnSnapshotReceived and the metric, each
+	// isolated so neither can end this receive goroutine.
+	supervise.LogContained(func() {
+		slog.Info("snapshot received",
+			"shard", hdr.ShardID, "replica", hdr.ReplicaID, "index", hdr.Index, "chunks", n)
+	})
+	info := config.SnapshotInfo{ShardID: hdr.ShardID, ReplicaID: hdr.ReplicaID, Index: hdr.Index, From: hdr.From}
+	var notify, observe func()
+	if l := sr.listener; l != nil && l.OnSnapshotReceived != nil {
+		cb := l.OnSnapshotReceived
+		notify = func() { cb(info) }
+	}
+	if m := sr.metrics; m != nil {
+		elapsed, received := time.Since(r.start), r.totalBytes
+		observe = func() { m.IncSnapshotsReceived(hdr.ShardID, received, elapsed) }
+	}
+	deliverEvent(notify, observe)
 }
 
 // rejectSnapshot records a discarded inbound snapshot transfer: the
@@ -1221,16 +1460,18 @@ func (sr *snapshotReceiver) validateChunk(chunk *proto.SnapshotChunk, hdr *Snaps
 // maxAdmissibleChunkCount returns the largest declared ChunkCount this
 // receiver can admit: the fixed protocol ceiling, lowered to what the
 // configured memory budget could actually hold. The fixed ceiling alone is not
-// a memory bound — a peer declaring it and sending minimum-size chunks holds
-// ChunkCount * minSnapshotChunkResidentBytes, which for a small budget is
-// orders of magnitude past it — so the transfer is refused at the header
-// instead of after the memory has been committed.
+// a memory bound — a peer declaring it and sending chunks without data holds a
+// record for each, which for a small budget is orders of magnitude past it — so
+// the transfer is refused at the header instead of after the memory has been
+// committed.
+//
+// What the memory holds is the sum the chunks are charged to: the first block of
+// records, which is the slot's reserve, and as many more as fit the budget (see
+// transferMemory).
 func (sr *snapshotReceiver) maxAdmissibleChunkCount() uint64 {
 	limit := uint64(defaultMaxSnapshotChunkCount)
 	if sr.maxMemory > 0 {
-		if budgeted := uint64(sr.maxMemory / minSnapshotChunkResidentBytes); budgeted < limit {
-			limit = budgeted
-		}
+		limit = min(limit, uint64(snapshotBlockChunks*(1+sr.maxMemory/snapshotBlockBytes)))
 	}
 	return limit
 }

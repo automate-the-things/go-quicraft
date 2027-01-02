@@ -239,7 +239,8 @@ and is refused as `*SnapshotArtifactError`.
  TRANSFER
    leader: open snapshot.dat, checking DataLen/DataHash as it reads
         [encrypted: decrypt into an anonymous scratch]
-        ─▶ 2 MiB chunks over QUIC (mTLS); the final chunk is withheld until
+        ─▶ chunks over QUIC (mTLS), of 2 MiB, or sized and paced by
+           MaxSnapshotSendRate when it is set; the final chunk is withheld until
            the check passes ─▶ follower
    follower: reassemble ─▶ re-encrypt under the RECEIVER'S barrier
         ─▶ staged snapshot.dat + snapshot.meta, fsync ─▶ publish the directory

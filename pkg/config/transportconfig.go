@@ -51,6 +51,30 @@ const (
 	// availability. 64 KB/s is the slowest rate that keeps per-chunk sleeps
 	// bounded to a sane range for typical multi-megabyte chunks.
 	MinMaxSnapshotReceiveRate int64 = 64 * 1024 // 64 KB/s
+
+	// MaxConcurrentSnapshotSends is how many snapshot transfers of one host
+	// run at once, at most, when MaxSnapshotSendRate is set. They share the
+	// rate evenly. Each of their frames has 15 seconds, half of
+	// SnapshotChunkReadTimeout, so fewer run at once when a large membership
+	// makes the frames larger than the rate passes in about two seconds. A
+	// further transfer waits for its turn before it opens its stream. With no
+	// rate set there is no such limit.
+	MaxConcurrentSnapshotSends = 8
+
+	// MinSnapshotSendChunkSize and MaxSnapshotSendChunkSize bound the frame
+	// of one snapshot chunk when MaxSnapshotSendRate is set: between them it
+	// is what the rate passes in one second. Every chunk repeats the path and
+	// the membership of the snapshot, and a frame is at least twice as large
+	// as these. It is also large enough that a receiver takes the number of
+	// chunks, which makes a snapshot above 32 GiB need larger ones at the least
+	// rate. With no rate set the data of every chunk but the last is
+	// MaxSnapshotSendChunkSize.
+	MinSnapshotSendChunkSize = 64 * 1024       // 64 KB
+	MaxSnapshotSendChunkSize = 2 * 1024 * 1024 // 2 MB
+
+	// SnapshotChunkReadTimeout is how long a receiver of a snapshot waits for
+	// one chunk before it ends the transfer.
+	SnapshotChunkReadTimeout = 30 * time.Second
 )
 
 // MTLSConfig holds the PEM-encoded certificate material for mutual TLS
@@ -204,6 +228,25 @@ type TransportConfig struct {
 	// longer transfer.
 	MaxSnapshotReceiveRate int64
 
+	// MaxSnapshotSendRate is what this host sends in snapshots, in bytes per
+	// second, over all transfers that run at once. The transfers share it
+	// evenly. At most MaxConcurrentSnapshotSends run at once, and fewer with
+	// a large membership; a further one waits for its turn. Votes, heartbeats
+	// and log entries are neither counted nor delayed. Zero, the default, is
+	// no limit. A rate must be at least MinMaxSnapshotReceiveRate (64 KB/s).
+	//
+	// Every chunk repeats the path and the membership of the snapshot. A
+	// snapshot for which these are so large that the rate does not pass one
+	// frame in 15 seconds is not sent; the log names the rate it needs. At
+	// 64 KB/s that is a frame of more than 960 KiB, which takes a path and a
+	// membership of more than 480 KiB, about 1800 members with addresses of
+	// 256 bytes.
+	//
+	// Set it only when every host that receives snapshots from this one runs
+	// a release that has this field: an older receiver allows a transfer less
+	// time than a low rate needs.
+	MaxSnapshotSendRate int64
+
 	// MaxConcurrentSnapshotReceives is the maximum number of concurrent
 	// inbound snapshot streams. Default: 4.
 	MaxConcurrentSnapshotReceives int
@@ -221,7 +264,16 @@ type TransportConfig struct {
 	// up; the receiver logs "per-peer receive memory budget exhausted". Size
 	// the budget to at least the largest snapshot (Config.MaxSnapshotSize,
 	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
-	// plus a small per-chunk overhead.
+	// plus the encoded length of its membership and of the path and record of
+	// each of its files, which are kept once.
+	//
+	// Beside the budget each transfer can use an allowance and a reserve. The
+	// allowance is one sixty-fourth of the data of the same transfer and takes
+	// the fixed records of its chunks; records beyond it count against the
+	// budget. The reserve is a fixed 4.79 MiB for each of
+	// MaxConcurrentSnapshotReceives: the window a frame is read through, what
+	// the largest membership takes in memory beyond its encoded length, and
+	// the first records. No transfer can use up either of another.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
 	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus
@@ -455,6 +507,17 @@ func (tc *TransportConfig) validateLimits() error {
 	if tc.MaxSnapshotReceiveRate > 0 && tc.MaxSnapshotReceiveRate < MinMaxSnapshotReceiveRate {
 		return newValidationError("TransportConfig.MaxSnapshotReceiveRate",
 			"must be 0 (use default) or >= 64 KB/s")
+	}
+	if tc.MaxSnapshotSendRate < 0 {
+		return newValidationError("TransportConfig.MaxSnapshotSendRate",
+			"must be >= 0")
+	}
+	// Below the least rate a frame takes longer than its receiver waits for
+	// it when MaxConcurrentSnapshotSends transfers share the rate, so no
+	// snapshot would ever arrive.
+	if tc.MaxSnapshotSendRate > 0 && tc.MaxSnapshotSendRate < MinMaxSnapshotReceiveRate {
+		return newValidationError("TransportConfig.MaxSnapshotSendRate",
+			"must be 0 (no limit) or >= 64 KB/s")
 	}
 	if tc.MaxConcurrentSnapshotReceives < 1 {
 		return newValidationError("TransportConfig.MaxConcurrentSnapshotReceives",

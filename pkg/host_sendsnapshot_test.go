@@ -24,11 +24,13 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -121,14 +123,28 @@ var _ transport.Metrics = (*recordingTransportMetrics)(nil)
 // no network, no peer, no timing dependency.
 func newTestTransport(t *testing.T, metrics transport.Metrics) *transport.QUICTransport {
 	t.Helper()
+	return newTestTransportAtRate(t, metrics, 0)
+}
+
+// newTestTransportAtRate is newTestTransport with a snapshot send rate.
+func newTestTransportAtRate(t *testing.T, metrics transport.Metrics, sendRate int64) *transport.QUICTransport {
+	t.Helper()
+	return newTestTransportOf(t, metrics, sendRate, registry.NewRegistry())
+}
+
+// newTestTransportOf is newTestTransportAtRate with the replicas of reg.
+func newTestTransportOf(t *testing.T, metrics transport.Metrics, sendRate int64, reg *registry.Registry) *transport.QUICTransport {
+	t.Helper()
 	cfg := transport.Config{
 		ListenAddress:    "127.0.0.1:0",
 		AdvertiseAddress: "127.0.0.1:0",
 		DeploymentID:     1,
 		MTLSConfig:       testMTLSConfig(t),
 		Metrics:          metrics,
+
+		MaxSnapshotSendRate: sendRate,
 	}
-	tr, err := transport.NewQUICTransport(cfg, nil, registry.NewRegistry())
+	tr, err := transport.NewQUICTransport(cfg, nil, reg)
 	if err != nil {
 		t.Fatalf("NewQUICTransport: %v", err)
 	}
@@ -374,6 +390,185 @@ func TestTransportSender_BarrierFor(t *testing.T) {
 // ---------------------------------------------------------------------------
 // doSendSnapshot
 // ---------------------------------------------------------------------------
+
+// streamedChunks streams the snapshot of msg in the chunks a host with a send
+// rate sends, and checks that the header declares the chunks that follow and
+// that they carry the snapshot.
+func streamedChunks(t *testing.T, rate int64, msg proto.Message) []proto.SnapshotChunk {
+	t.Helper()
+	data, err := os.ReadFile(msg.Snapshot.Filepath)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	src, err := openVerifiedSnapshotFile(osSnapshotFS{}, msg.Snapshot.Filepath)
+	if err != nil {
+		t.Fatalf("open snapshot: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
+	size := newTestTransportAtRate(t, nil, rate).SnapshotSendChunkSize(&repeated, msg.Snapshot.FileSize)
+	header, produce := outboundSnapshot(src, msg, uint64(size), func() error { return nil })
+	var chunks []proto.SnapshotChunk
+	var got []byte
+	if err := produce(func(c proto.SnapshotChunk) error {
+		if c.ChunkID != uint64(len(chunks)) || c.ChunkCount != header.ChunkCount {
+			t.Fatalf("chunk %d of %d sent as chunk %d of %d", c.ChunkID, c.ChunkCount, len(chunks), header.ChunkCount)
+		}
+		got = append(got, c.Data...)
+		c.Data = bytes.Clone(c.Data)
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if uint64(len(chunks)) != header.ChunkCount {
+		t.Fatalf("%d chunks sent, the header declares %d", len(chunks), header.ChunkCount)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("the chunks do not carry the snapshot")
+	}
+	return chunks
+}
+
+// randomSnapshotMsg writes a snapshot of size random bytes and returns the
+// message that sends it.
+func randomSnapshotMsg(t *testing.T, size int) proto.Message {
+	t.Helper()
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatalf("read random bytes: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "snapshot.dat")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	return testInstallSnapshotMsg(t, path, 0, 1)
+}
+
+// longMembership is a membership of n members with the longest addresses.
+func longMembership(n int) proto.Membership {
+	m := proto.Membership{Addresses: make(map[uint64]string)}
+	for id := uint64(1); id <= uint64(n); id++ {
+		m.Addresses[id] = fmt.Sprintf("%0*d", proto.MaxAddressLength, id)
+	}
+	return m
+}
+
+// TestSnapshotStream_ChunkSizeWithAndWithoutARate streams one snapshot on hosts
+// with different send rates: a chunk carries 2 MiB with no rate, and with one
+// its whole frame is what the rate passes in a second.
+func TestSnapshotStream_ChunkSizeWithAndWithoutARate(t *testing.T) {
+	msg := randomSnapshotMsg(t, 5<<20+123)
+	noData := msg
+	noData.Snapshot.Filepath, noData.Snapshot.FileSize = "", 0
+
+	for _, tt := range []struct {
+		name  string
+		rate  int64
+		data  int // of a chunk, with no rate
+		frame int // with a rate
+	}{
+		{name: "no rate", data: 2 << 20},
+		{name: "least rate", rate: 64 << 10, frame: 64 << 10},
+		{name: "between", rate: 1_000_000, frame: 1_000_000},
+		{name: "fast", rate: 100 << 20, frame: 2 << 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chunks := streamedChunks(t, tt.rate, msg)
+			if len(chunks) < 2 {
+				t.Fatalf("%d chunks sent, want more than one", len(chunks))
+			}
+			for _, c := range chunks[:len(chunks)-1] {
+				if tt.rate == 0 && len(c.Data) != tt.data {
+					t.Fatalf("chunk %d carries %d bytes, want %d", c.ChunkID, len(c.Data), tt.data)
+				}
+				if frame := c.Size() + transport.FrameHeaderSize; tt.rate != 0 && frame != tt.frame {
+					t.Fatalf("the frame of chunk %d is %d bytes, want %d", c.ChunkID, frame, tt.frame)
+				}
+			}
+
+			header, produce := outboundSnapshot(nil, noData, 64<<10, nil)
+			sent := 0
+			if err := produce(func(proto.SnapshotChunk) error { sent++; return nil }); err != nil {
+				t.Fatalf("stream with no data file: %v", err)
+			}
+			if header.ChunkCount != 1 || sent != 1 {
+				t.Fatalf("a snapshot with no data file: %d chunks declared, %d sent, want 1", header.ChunkCount, sent)
+			}
+		})
+	}
+}
+
+// TestSnapshotStream_HalfOfAFrameIsData streams a snapshot whose membership,
+// repeated in every chunk, is larger than what the least rate passes in a
+// second, and one whose membership passes 2 MiB. With any rate at least half of each frame is data.
+func TestSnapshotStream_HalfOfAFrameIsData(t *testing.T) {
+	msg := randomSnapshotMsg(t, 5<<20+123)
+	for _, members := range []int{400, 10_000} {
+		msg.Snapshot.Membership = longMembership(members)
+		for _, rate := range []int64{64 << 10, 200_000, 1_000_000, 100 << 20} {
+			chunks := streamedChunks(t, rate, msg)
+			for _, c := range chunks[:len(chunks)-1] {
+				if frame := c.Size() + transport.FrameHeaderSize; 2*len(c.Data) < frame {
+					t.Fatalf("at %d B/s with %d members chunk %d carries %d bytes of data in a frame of %d",
+						rate, members, c.ChunkID, len(c.Data), frame)
+				}
+			}
+		}
+	}
+}
+
+// TestDoSendSnapshot_RateTooLowIsLogged sends a snapshot with a membership the
+// send rate of the host is too low for. The log names the rate it needs, the
+// transfer is counted, and the leader is told it was rejected.
+func TestDoSendSnapshot_RateTooLowIsLogged(t *testing.T) {
+	f := newSnapshotSendFixture(t, nil)
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	f.sender.transport = newTestTransportOf(t, f.metrics, 64<<10, reg)
+	var log bytes.Buffer
+	f.sender.logger = slog.New(slog.NewTextHandler(&log, nil))
+
+	msg := randomSnapshotMsg(t, 100)
+	msg.Snapshot.Membership = longMembership(2000)
+	sendSnapshotSync(f.sender, msg)
+
+	f.expectSnapshotStatus(t, true, 1)
+	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
+	frame := 2 * (repeated.Size() + transport.FrameHeaderSize)
+	if want := fmt.Sprintf("set at least %d B/s", (frame+14)/15); !strings.Contains(log.String(), want) {
+		t.Errorf("the log does not say %q", want)
+	}
+	want := droppedMessage{shardID: 1, to: 2, reason: "snapshot_send_rate"}
+	if drops := f.metrics.drops(); len(drops) != 1 || drops[0] != want {
+		t.Errorf("counted %+v, want %+v", drops, want)
+	}
+}
+
+// TestDoSendSnapshot_RateTooLowForTheSize sends a snapshot of 1 TiB, a file
+// with nothing on the disk, at the least rate. A receiver admits about a million
+// chunks, and the rate is too low for chunks that large, so the sender has to
+// tell the transport the size of the file.
+func TestDoSendSnapshot_RateTooLowForTheSize(t *testing.T) {
+	f := newSnapshotSendFixture(t, nil)
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	f.sender.transport = newTestTransportOf(t, f.metrics, 64<<10, reg)
+
+	msg := randomSnapshotMsg(t, 100)
+	msg.Snapshot.FileSize = 1 << 40
+	if err := os.Truncate(msg.Snapshot.Filepath, 1<<40); err != nil {
+		t.Fatalf("size the snapshot: %v", err)
+	}
+	sendSnapshotSync(f.sender, msg)
+
+	f.expectSnapshotStatus(t, true, 1)
+	want := droppedMessage{shardID: 1, to: 2, reason: "snapshot_send_rate"}
+	if drops := f.metrics.drops(); len(drops) != 1 || drops[0] != want {
+		t.Errorf("counted %+v, want %+v", drops, want)
+	}
+}
 
 // TestDoSendSnapshot_PlaintextSendFailureRejects verifies that when the
 // transport cannot deliver the snapshot the leader is told the transfer was

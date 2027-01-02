@@ -181,7 +181,7 @@ func (s *benchSink) HandleMessage(batch proto.MessageBatch, _ PeerAuth) error {
 // AuthorizeSnapshot admits every transfer: this fake exercises the paths after admission.
 func (*benchSink) AuthorizeSnapshot(uint64, uint64, uint64, uint64, PeerAuth) error { return nil }
 
-func (s *benchSink) HandleSnapshot([]proto.SnapshotChunk, PeerAuth) error {
+func (s *benchSink) HandleSnapshot(*SnapshotChunks, PeerAuth) error {
 	return nil
 }
 

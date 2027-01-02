@@ -102,12 +102,16 @@ func (h *testHandler) HandleMessage(batch proto.MessageBatch, _ PeerAuth) error 
 // AuthorizeSnapshot admits every transfer: this fake exercises the paths after admission.
 func (*testHandler) AuthorizeSnapshot(uint64, uint64, uint64, uint64, PeerAuth) error { return nil }
 
-func (h *testHandler) HandleSnapshot(chunks []proto.SnapshotChunk, _ PeerAuth) error {
+func (h *testHandler) HandleSnapshot(chunks *SnapshotChunks, _ PeerAuth) error {
 	if h.snapshotErr != nil {
 		return h.snapshotErr
 	}
+	kept := make([]proto.SnapshotChunk, chunks.Len())
+	for i := range kept {
+		kept[i] = *chunks.At(i)
+	}
 	h.mu.Lock()
-	h.snapshots = append(h.snapshots, chunks)
+	h.snapshots = append(h.snapshots, kept)
 	h.mu.Unlock()
 	h.snapshotCount.Add(1)
 	select {
@@ -3377,7 +3381,7 @@ type rejectingSnapshotHandler struct {
 	called chan struct{}
 }
 
-func (h *rejectingSnapshotHandler) HandleSnapshot([]proto.SnapshotChunk, PeerAuth) error {
+func (h *rejectingSnapshotHandler) HandleSnapshot(*SnapshotChunks, PeerAuth) error {
 	h.calls.Add(1)
 	select {
 	case h.called <- struct{}{}:
@@ -3990,7 +3994,7 @@ type spanningSnapshotHandler struct {
 	release chan struct{}
 }
 
-func (h *spanningSnapshotHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer PeerAuth) error {
+func (h *spanningSnapshotHandler) HandleSnapshot(chunks *SnapshotChunks, peer PeerAuth) error {
 	select {
 	case h.entered <- struct{}{}:
 	default:

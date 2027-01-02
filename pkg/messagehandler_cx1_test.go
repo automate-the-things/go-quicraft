@@ -128,7 +128,7 @@ func TestHandleSnapshot_DeliversReceiverAtRestEpoch(t *testing.T) {
 		},
 	}
 
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot: %v", err)
 	}
 

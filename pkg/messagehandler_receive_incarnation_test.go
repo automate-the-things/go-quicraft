@@ -97,7 +97,7 @@ func TestReceiveIncarnation_RepeatedInstallNeverReachesAnotherReplica(t *testing
 	old := eng.GetNode(shardID)
 
 	chunks := verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)
-	if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("first HandleSnapshot: %v", err)
 	}
 	if _, err := h.logdb.GetSnapshot(shardID, localReplicaID); err != nil {
@@ -110,7 +110,7 @@ func TestReceiveIncarnation_RepeatedInstallNeverReachesAnotherReplica(t *testing
 	handler := &hostMessageHandler{engine: &swapOnAnyInstall{engineDeliverer: eng, eng: eng, newNode: fresh}, host: h}
 	// The result is not under test: the old node is gone, so the install may
 	// be reported undelivered or the recovery refused.
-	_ = handler.HandleSnapshot(chunks, authorizeAllSenders)
+	_ = handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 
 	// The step worker steps the fresh node's inbox within a few ticks; an
 	// adoption that has not happened by the deadline did not happen.
@@ -183,7 +183,7 @@ func TestReceiveIncarnation_StopAtStageCreationLeavesNoReplicaDirectory(t *testi
 	}}
 
 	if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(
-		verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders); err == nil {
+		receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders); err == nil {
 		t.Fatal("HandleSnapshot succeeded on a shard stopped during the receive")
 	}
 	select {
@@ -250,7 +250,7 @@ func TestReceiveIncarnation_StopDuringSlowWriteDoesNotWait(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(
-			verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900), authorizeAllSenders)
+			receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900)), authorizeAllSenders)
 	}()
 	select {
 	case <-bfs.entered:
@@ -320,7 +320,7 @@ func TestReceiveIncarnation_InFlightGuardNamesTheNode(t *testing.T) {
 	handler := &hostMessageHandler{engine: eng, host: h}
 	done := make(chan error, 1)
 	go func() {
-		done <- handler.HandleSnapshot(chunks, authorizeAllSenders)
+		done <- handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	}()
 	select {
 	case <-bfs.entered:
@@ -336,7 +336,7 @@ func TestReceiveIncarnation_InFlightGuardNamesTheNode(t *testing.T) {
 
 	// The result is not under test: the recovery of a node no step worker
 	// has started may be refused. The record is.
-	_ = handler.HandleSnapshot(chunks, authorizeAllSenders)
+	_ = handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	ss, err := h.logdb.GetSnapshot(shardID, localReplicaID)
 	if err != nil {
 		t.Fatalf("the snapshot sent to the new incarnation was not recorded while the old receive wrote: %v", err)
@@ -401,7 +401,7 @@ func TestReceiveIncarnation_StopEndsTheInstallDelivery(t *testing.T) {
 			node := eng.GetNode(shardID)
 			chunks := verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)
 			if tc.recorded {
-				if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+				if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 					t.Fatalf("first HandleSnapshot: %v", err)
 				}
 			}
@@ -410,7 +410,7 @@ func TestReceiveIncarnation_StopEndsTheInstallDelivery(t *testing.T) {
 			installDefaultLogger(t, recordingLogHandler{records: records})
 			d := &stopOnInstall{engineDeliverer: eng}
 			handler := &hostMessageHandler{engine: d, host: h}
-			err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+			err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 
 			var recvErr *SnapshotReceiveError
 			if !errors.As(err, &recvErr) || recvErr.Op != "deliver_install" || !errors.Is(err, ErrShardNotReady) {
@@ -531,7 +531,7 @@ func TestReceiveIncarnation_RemovalDuringSlowWriteLeavesNothing(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(
-			verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900), authorizeAllSenders)
+			receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900)), authorizeAllSenders)
 	}()
 	select {
 	case <-bfs.entered:
