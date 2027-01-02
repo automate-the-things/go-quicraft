@@ -99,7 +99,12 @@ func TestSendSnapshot_StopInsideOnSnapshotSent(t *testing.T) {
 			stopped := make(chan error, 1)
 			listener := &config.EventListener{OnSnapshotSent: func(config.SnapshotInfo) {
 				go func() { stopped <- sender.Stop() }()
-				<-sender.stopC
+				select {
+				case <-sender.stopC:
+				case <-time.After(bound):
+					t.Error("Stop did not close stopC while OnSnapshotSent ran")
+					return
+				}
 				// Stop closes the connections once the send has returned, which
 				// may lose bytes still under way: the receiver comes first.
 				select {
@@ -111,8 +116,11 @@ func TestSendSnapshot_StopInsideOnSnapshotSent(t *testing.T) {
 					t.Error("the write watcher of the send outlived the stop")
 				}
 			}}
-			t1, _, cleanup := transportPairWith(t, 42, newTestHandler(), receiver, func(c *Config) { c.EventListener = listener })
-			defer cleanup()
+			t1, t2, _ := transportPairWith(t, 42, newTestHandler(), receiver, func(c *Config) { c.EventListener = listener })
+			defer func() {
+				stopWithin(t.Context(), t, t1, "sender")
+				stopWithin(t.Context(), t, t2, "receiver")
+			}()
 			sender = t1
 			var ended error
 			closed := false
