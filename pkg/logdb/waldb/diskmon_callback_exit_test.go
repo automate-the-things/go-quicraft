@@ -67,6 +67,9 @@ func checkCallbackExit(t *testing.T, exit func(), first func(sample func())) {
 	if err := dm.MaybeCheck(); err != nil {
 		t.Fatalf("MaybeCheck at 10%% = %v, want nil", err)
 	}
+	if want := []string{"full 95", "published 95", "recovery 10", "published 10"}; !slices.Equal(events, want) {
+		t.Fatalf("callbacks after the sample at 10%% = %q, want %q", events, want)
+	}
 	usage.used = 96
 	if err := dm.MaybeCheck(); !errors.Is(err, ErrDiskFull) {
 		t.Fatalf("MaybeCheck at 96%% = %v, want ErrDiskFull", err)
