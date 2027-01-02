@@ -387,7 +387,9 @@ func ecdhShare(t *testing.T, group tls.CurveID, share []byte) (tls.CurveID, []by
 //
 // The production client dials one address both times. Its first connection has
 // ended by then, as when the peer there has restarted. While a connection is
-// open, a dial to its address returns it and there is no second handshake.
+// open, a dial to its address returns it and there is no second handshake. With
+// identity pinning, which this transport does not have, that holds only when the
+// peer of the open connection presented the identity the dial asks for.
 //
 // The groups are the hybrid this build prefers and the ECDH group in it, the two
 // a dial sends a share for. A server's hybrid share holds an ML-KEM ciphertext
