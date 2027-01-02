@@ -17,7 +17,9 @@ package transport
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,7 +90,9 @@ func TestPeerProof_OwnProofSizeBounds(t *testing.T) {
 // TestPeerProof_SilentPeerTimesOut checks that each end of the first version
 // gives a peer that sends no whole proof the time-out reason when its bound
 // ends, whether no stream, an idle stream or part of a frame header came, and
-// never calls Verify.
+// never calls Verify. Where part of a header is sent, the peer's write of it
+// has returned without an error by then, and what ended the exchange is the
+// read of the header, on its deadline.
 func TestPeerProof_SilentPeerTimesOut(t *testing.T) {
 	// idle leaves the exchange's stream alone: a dialer opens none, and an
 	// acceptor does not take the one it is offered.
@@ -97,29 +101,51 @@ func TestPeerProof_SilentPeerTimesOut(t *testing.T) {
 		return nil
 	}
 	silent := func(*quic.Stream) error { return nil }
-	partHeader := func(s *quic.Stream) error {
-		_, err := s.Write(peerProofFrameBytes(FlagPeerProof, 2, nil)[:FrameHeaderSize-1])
-		return err
-	}
 	for _, tc := range []struct {
 		name   string
 		dialer bool
-		peer   exchangeSide
+		peer   exchangeSide // nil for a peer that sends part of a header
 	}{
 		{"dialer/stream not taken", true, idle},
 		{"dialer/stream without bytes", true, rawPeer(false, silent)},
-		{"dialer/part of a header", true, rawPeer(false, partHeader)},
+		{"dialer/part of a header", true, nil},
 		{"acceptor/no stream", false, idle},
-		{"acceptor/part of a header", false, rawPeer(true, partHeader)},
+		{"acceptor/part of a header", false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			own := newSizedProver(64)
+			peer := tc.peer
+			wrote := make(chan error, 1)
+			if peer == nil {
+				peer = rawPeer(!tc.dialer, func(s *quic.Stream) error {
+					_, err := s.Write(peerProofFrameBytes(FlagPeerProof, 2, nil)[:FrameHeaderSize-1])
+					wrote <- err
+					return err
+				})
+			}
+			// partErr is the result of the peer's write as it stands when
+			// this end's exchange ends, before its connection is closed.
+			partErr := errors.New("the peer had not written")
 			side := func(ctx context.Context, conn *quic.Conn) error {
 				ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 				defer cancel()
-				return hooked(own, tc.dialer)(ctx, conn)
+				err := hooked(own, tc.dialer)(ctx, conn)
+				select {
+				case partErr = <-wrote:
+				default:
+				}
+				return err
 			}
-			wantReason(t, sideName(tc.dialer), runSide(t, tc.dialer, side, tc.peer), PeerVerificationTimedOut)
+			err := runSide(t, tc.dialer, side, peer)
+			wantReason(t, sideName(tc.dialer), err, PeerVerificationTimedOut)
+			if tc.peer == nil {
+				if partErr != nil {
+					t.Fatalf("the peer's write of part of a header: %v, want nil before the time-out", partErr)
+				}
+				if !errors.Is(err, errPeerProofMissing) || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("the exchange ended with %v, want the read of the header to end on its deadline", err)
+				}
+			}
 			if got := own.verified.Load(); got != -1 {
 				t.Fatalf("Verify was called with %d bytes without a proof from the peer", got)
 			}

@@ -66,9 +66,16 @@ takes the new form depends on the strategy and the `StatePersister`:
 | Barrier | `HKDFVersion` after the first unseal |
 |---|---|
 | the strategy gives it a software epoch key, with a `StatePersister` | `HKDFV3`, written by that unseal |
+| the same, but the sealed root key records no algorithm | `HKDFV2`, as stored |
 | the same without a `StatePersister` | `HKDFV2`, as stored |
 | delegated: a hardware strategy encrypts for it | `HKDFV2`, as stored |
 | the plaintext marker of the strategy `none` | `HKDFV2`, always |
+
+A sealed root key that records no algorithm keeps its form through rotations and
+purges too. The unseal succeeds with a wrong `Algorithm`, and only reading data
+shows the mistake. The sealed root key does not record the wrong value, so set
+the right one and load it again. What the barrier encrypted in between opens only
+under the wrong one.
 
 A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
 keep a verified backup if you may have to go back.
@@ -387,8 +394,11 @@ log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
 `ReadIndex`.
 
-A sealed replica refuses a snapshot transfer: it stores nothing of it, and the
-leader sends the snapshot again later. A replica that had already received and
+A sealed replica refuses a snapshot transfer that would write a new snapshot: it
+stores nothing of it, and the leader sends the snapshot again later. It accepts
+a transfer whose index is not above the snapshot it already recorded, because it
+uses the recorded snapshot and writes no new one. Neither case needs any action
+from you. A replica that had already received and
 recorded an encrypted snapshot when its barrier was sealed, but had not yet
 restored it, applies nothing above it until the unseal, then restores it by
 itself. That wait uses up none of the five recovery attempts, which still limit

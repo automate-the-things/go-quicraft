@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -796,6 +797,16 @@ type heldWriteFixture struct {
 
 func newHeldWriteFixture(t *testing.T, f *sealedRedriveFixture) *heldWriteFixture {
 	t.Helper()
+	h, item := newPendingWriteFixture(t, f)
+	h.write(t, item)
+	h.requireHeld(t)
+	return h
+}
+
+// newPendingWriteFixture returns the fixture with the log write extracted by
+// the step worker and not yet given to the commit worker.
+func newPendingWriteFixture(t *testing.T, f *sealedRedriveFixture) (*heldWriteFixture, *commitItem) {
+	t.Helper()
 	h := &heldWriteFixture{
 		sealedRedriveFixture: f,
 		hold:                 newSealHoldFixture(t, 1),
@@ -819,9 +830,7 @@ func newHeldWriteFixture(t *testing.T, f *sealedRedriveFixture) *heldWriteFixtur
 	}) {
 		t.Fatal("fixture: inbox rejected the Replicate")
 	}
-	h.write(t, f.step(t))
-	h.requireHeld(t)
-	return h
+	return h, f.step(t)
 }
 
 func (h *heldWriteFixture) setDue(at time.Time) {
@@ -833,12 +842,18 @@ func (h *heldWriteFixture) setDue(at time.Time) {
 // write gives item to the commit worker, which writes it to the log.
 func (h *heldWriteFixture) write(t *testing.T, item *commitItem) {
 	t.Helper()
+	h.admit(t, item)
+	h.hold.cw.processBatch()
+}
+
+// admit gives item to the commit worker, whose next processBatch writes it.
+func (h *heldWriteFixture) admit(t *testing.T, item *commitItem) {
+	t.Helper()
 	if n := len(item.update.EntriesToSave); n != 1 || item.update.EntriesToSave[0].Index != h.entry {
 		t.Fatalf("the update saves %d entries, want the one at index %d", n, h.entry)
 	}
 	h.hold.cw.admit(item)
 	h.hold.cw.batchUnpersisted = true
-	h.hold.cw.processBatch()
 }
 
 // requireHeld fails the test unless the write is still held and nothing of the
@@ -1011,4 +1026,76 @@ func TestRecoveryRedrive_HeldWriteReleasedDuringRecovery(t *testing.T) {
 		t.Fatal("the recovery decrypted nothing")
 	}
 	f.requireRecovered(t)
+}
+
+// blockingSaveLogDB keeps every SaveState from returning until release is
+// closed. entered receives once the save has started.
+type blockingSaveLogDB struct {
+	logdb.LogDB
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (db *blockingSaveLogDB) SaveState(updates []logdb.Update) error {
+	db.entered <- struct{}{}
+	<-db.release
+	return db.LogDB.SaveState(updates)
+}
+
+// TestRecoveryRedrive_WaitsForWriteInProgress: a recovery that is due is not
+// queued while a log write of the shard is in progress, and is queued by the
+// next cycle once the barrier has refused that write and it is held.
+func TestRecoveryRedrive_WaitsForWriteInProgress(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempt(t)
+	h, item := newPendingWriteFixture(t, f)
+	db := &blockingSaveLogDB{
+		LogDB:   h.hold.ldb,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	h.hold.cw.logdb = db
+	h.admit(t, item)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.hold.cw.processBatch()
+	}()
+	finishSave := sync.OnceFunc(func() {
+		close(db.release)
+		<-done
+	})
+	t.Cleanup(finishSave)
+	select {
+	case <-db.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit worker never started the save")
+	}
+
+	h.setDue(time.Time{})
+	h.sw.processReady()
+	if !h.node.commitPending.Load() || h.node.sealHeld.Load() {
+		t.Fatalf("commitPending = %v, sealHeld = %v; want the write in progress and not held",
+			h.node.commitPending.Load(), h.node.sealHeld.Load())
+	}
+	if n := len(h.pool.requestC); n != 0 || h.node.snapshotting.Load() {
+		t.Fatalf("%d recoveries queued, snapshot slot held = %v while the log write is in progress, want none",
+			n, h.node.snapshotting.Load())
+	}
+	if !h.node.redrive.due(time.Now()) {
+		t.Fatal("the recovery is no longer due after the cycle beside the write")
+	}
+
+	finishSave()
+	h.requireHeld(t)
+	h.sw.processReady()
+	if n := len(h.pool.requestC); n != 1 {
+		t.Fatalf("%d recoveries queued once the log write is held, want 1", n)
+	}
+	h.attempt(t)
+	h.requireWaiting(t, 0, 1)
+	h.requireHeld(t)
 }

@@ -488,7 +488,8 @@ func TestCaughtUpLeader_NothingIsAcceptedAfterTheDeadline(t *testing.T) {
 
 // TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice checks that engineView
 // reports the leader and the term the raft peer has, while the host's own view
-// still shows the term before the election. It also checks what that is for: an
+// still shows the term before the election, with another leader or with none.
+// It also checks what that is for: an
 // attempt of caughtUpLeader that began in the older term is not accepted, and
 // the next one, in the engine's term, is.
 func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
@@ -506,21 +507,24 @@ func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
 		t.Fatalf("the engine reports leader %d in term %d, want replica %d", leaderID, term, autoSnapReplicaID)
 	}
 
-	h.updateNodeLeader(autoSnapShardID, autoSnapReplicaID, term-1)
-	cached, err := h.ShardInfo(autoSnapShardID)
-	if err != nil {
-		t.Fatalf("ShardInfo: %v", err)
-	}
-	if cached.Term != term-1 {
-		t.Fatalf("the host's view shows term %d, want the older term %d", cached.Term, term-1)
-	}
-	v, err := engineView(h, autoSnapShardID)
-	if err != nil {
-		t.Fatalf("engineView: %v", err)
-	}
-	if v.LeaderID != leaderID || v.Term != term || !v.IsLeader {
-		t.Errorf("engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
-			v.LeaderID, v.Term, v.IsLeader, leaderID, term)
+	for _, oldLeader := range []uint64{autoSnapReplicaID + 1, 0} {
+		h.updateNodeLeader(autoSnapShardID, oldLeader, term-1)
+		cached, err := h.ShardInfo(autoSnapShardID)
+		if err != nil {
+			t.Fatalf("ShardInfo: %v", err)
+		}
+		if cached.LeaderID != oldLeader || cached.Term != term-1 || cached.IsLeader {
+			t.Fatalf("the host's view = leader %d, term %d, IsLeader %v; want the older leader %d, term %d, IsLeader false",
+				cached.LeaderID, cached.Term, cached.IsLeader, oldLeader, term-1)
+		}
+		v, err := engineView(h, autoSnapShardID)
+		if err != nil {
+			t.Fatalf("engineView: %v", err)
+		}
+		if v.LeaderID != leaderID || v.Term != term || !v.IsLeader {
+			t.Fatalf("host's view with leader %d: engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
+				oldLeader, v.LeaderID, v.Term, v.IsLeader, leaderID, term)
+		}
 	}
 
 	reads := 0
