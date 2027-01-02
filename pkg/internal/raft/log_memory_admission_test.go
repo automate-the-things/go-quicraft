@@ -554,6 +554,14 @@ func TestQuiesce_DroppedReleaseReportIsRepeated(t *testing.T) {
 				t.Errorf("the follower repeated its report %d times in the next interval, want once", repeats)
 			}
 
+			// Read before any proposal is stepped: a forwarded proposal
+			// refreshes the limiter, a local one reads only this cached state.
+			// Both cases are at the same tick, the last one at which the report
+			// of the full log counts: only the repeat can release the leader.
+			if got := leaderR.rl.IsLimited(); got != tc.dropRepeat {
+				t.Fatalf("leader limited before any proposal = %v, want %v", got, tc.dropRepeat)
+			}
+
 			last := leaderR.log.lastIndex()
 			err := leaderR.step(forwardedPropose(leaderR, proto.Entry{Cmd: []byte("forwarded")}))
 			if tc.dropRepeat {
