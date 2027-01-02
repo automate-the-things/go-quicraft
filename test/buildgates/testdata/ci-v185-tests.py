@@ -44,6 +44,8 @@ and run under bash with their inputs set.
       class writable, and seeds an empty pr or mq volume from main's
       read-only; a merge_group run never mounts a pr volume, so it never
       restores what a pull request wrote.
+  L1  LOCAL: the stage container takes at most IN_IMAGE_CPUS_MAX CPUs and
+      runs under CI_CGROUP_PARENT.
   C3  a held local tag: a pr job may use it; a main or mq job uses it only
       when main's published digest is that image, and otherwise untags it
       and pulls or builds.
@@ -697,6 +699,60 @@ if INTC:   # v1.86.0: data script_paths
     check(rc != 0, "C2 an unknown class is refused")
 check(CLASS.index("'main'") < CLASS.index("merge_group") < CLASS.index("'mq'") < CLASS.index("'pr'"),
       "C2 push and schedule are main, merge_group is mq, every other event pr")
+
+# ---- L1 the stage's host bounds ----------------------------------------------
+# LOCAL: in-toolchain-image.sh v10. The stage takes at most IN_IMAGE_CPUS_MAX
+# CPUs (default 8), never more than the daemon has, and is created under
+# CI_CGROUP_PARENT (default ci.slice).
+
+
+def run_bounds(nproc="64", ncpu="", **kw):
+    """The exit status, the docker create line and stderr of a stage on a
+    host with nproc CPUs and no quota whose daemon reports ncpu CPUs."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "bin"))
+        os.makedirs(os.path.join(d, "src"))
+        docker = DOCKER_RUN.replace('case "$1" in', f'case "$1" in info) echo "{ncpu}" ;;', 1)
+        for name, text in (("docker", docker), ("nproc", f"#!/bin/sh\necho {nproc}\n")):
+            with open(os.path.join(d, "bin", name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(d, "bin", name), 0o755)
+        # The machine that runs this test may have a quota: read none.
+        script = os.path.join(d, "stage.sh")
+        with open(script, "w") as f:
+            f.write(open(INTC).read().replace("/sys/fs/cgroup/cpu.max", os.path.join(d, "no-cpu.max")))
+        env = {"PATH": os.path.join(d, "bin") + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"), "STUB_DIR": d,
+               "CI_STACK_PREFIX": "r-ci-", "IN_IMAGE_NETWORK": "none", "IN_IMAGE_MEMORY": "4g", **kw}
+        r = subprocess.run(["bash", script, "img:1", "true"], cwd=os.path.join(d, "src"), env=env, capture_output=True, text=True)
+        log = open(os.path.join(d, "log")).read().splitlines() if os.path.exists(os.path.join(d, "log")) else []
+        return r.returncode, next((l for l in log if l.startswith("docker create")), ""), r.stderr
+
+
+if INTC:
+    for what, nproc, ncpu, kw, want in [
+        ("no quota on a 64-CPU host", "64", "", {}, 8),
+        ("no quota on a 2-CPU host", "2", "", {}, 2),
+        ("IN_IMAGE_CPUS over the cap", "64", "64", {"IN_IMAGE_CPUS": "32"}, 8),
+        ("IN_IMAGE_CPUS under the cap", "64", "64", {"IN_IMAGE_CPUS": "4"}, 4),
+        ("a raised cap", "64", "64", {"IN_IMAGE_CPUS_MAX": "16"}, 16),
+        ("a daemon with fewer CPUs than the cap", "64", "6", {}, 6),
+        ("a daemon with fewer CPUs than a raised cap", "64", "12", {"IN_IMAGE_CPUS_MAX": "16"}, 12),
+    ]:
+        rc, create, err = run_bounds(nproc, ncpu, **kw)
+        check(rc == 0 and f"--cpus {want} --env GOMAXPROCS={want} --env GOFLAGS=-p={want} " in create,
+              f"L1 {what}: not {want} CPUs ({rc}): {create} {err}")
+    for what, kw, want in [
+        ("the default", {}, "--cgroup-parent ci.slice "),
+        ("a nested path", {"CI_CGROUP_PARENT": "/ci/builds"}, "--cgroup-parent /ci/builds "),
+        ("an empty value", {"CI_CGROUP_PARENT": ""}, None),
+    ]:
+        rc, create, err = run_bounds(**kw)
+        got = want in create if want else "--cgroup-parent" not in create
+        check(rc == 0 and create and got, f"L1 cgroup parent, {what} ({rc}): {create} {err}")
+    for kw in ({"IN_IMAGE_CPUS": "0"}, {"IN_IMAGE_CPUS": "08"}, {"IN_IMAGE_CPUS_MAX": "0"}, {"IN_IMAGE_CPUS_MAX": "x"},
+               {"CI_CGROUP_PARENT": "../x"}, {"CI_CGROUP_PARENT": "-x"}, {"CI_CGROUP_PARENT": "a//b"}):
+        rc, create, err = run_bounds(**kw)
+        check(rc == 2 and not create and next(iter(kw)) in err, f"L1 {kw} is not refused ({rc}): {create} {err}")
 
 # ---- C3 the local-tag shortcut ----------------------------------------------
 if CACHE:   # v1.86.0: data script_paths (a recipe repository tests its recipes itself)
