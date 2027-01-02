@@ -327,12 +327,22 @@ type groupIdentity struct {
 	size  int
 }
 
-// enter puts identity on the path. It reports false when it is there already.
+// enter puts identity on the path. It reports false when it is there already. Only
+// a pointer, a channel and a groupIdentity tell one value from every other one. Two
+// values of another type may be equal and differ in their logged form, as 0.0 and
+// -0.0 do, and so may pointers to two variables of a type without a size. These
+// have the limit on calls only.
 func (w *formWriter) enter(identity any) bool {
-	// Comparable looks at the value too: an interface inside it may hold one
-	// that cannot be compared. Such a value has the limit on calls only.
-	if !reflect.ValueOf(identity).Comparable() {
-		return true
+	if _, ok := identity.(groupIdentity); !ok {
+		switch t := reflect.TypeOf(identity); t.Kind() {
+		case reflect.Chan:
+		case reflect.Pointer:
+			if t.Elem().Size() == 0 {
+				return true
+			}
+		default:
+			return true
+		}
 	}
 	if _, ok := w.path[identity]; ok {
 		return false
