@@ -17,6 +17,10 @@ package proposer
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -351,7 +355,8 @@ func TestReadRefusal(t *testing.T) {
 // TestProposalRefusal is the home of the edges of the rule of Try: the
 // not-leader rejection and ErrTransferInProgress in, everything else out. An
 // ErrTransferInProgress inside an error that reports a possibly applied command
-// is out, while a not-leader rejection in that form (post-delivery) is in.
+// is out, also when the error holds a not-leader rejection as well, while a
+// not-leader rejection alone in that form (post-delivery) is in.
 // ErrReadIndexNotReady is out because no proposal is refused with it.
 func TestProposalRefusal(t *testing.T) {
 	for _, tc := range []struct {
@@ -367,6 +372,11 @@ func TestProposalRefusal(t *testing.T) {
 		{"wrapped transfer in progress", fmt.Errorf("propose: %w", quicraft.ErrTransferInProgress), true},
 		{"transfer in progress, possibly applied", possiblyAppliedTransfer(), false},
 		{"wrapped transfer in progress, possibly applied", fmt.Errorf("propose: %w", possiblyAppliedTransfer()), false},
+		{"transfer in progress and not leader", errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader), true},
+		{"transfer in progress and not leader, possibly applied", &quicraft.MaybeAppliedError{
+			Err: errors.Join(quicraft.ErrTransferInProgress, quicraft.ErrNotLeader),
+		}, false},
+		{"transfer in progress, possibly applied, and not leader", errors.Join(possiblyAppliedTransfer(), preflightNotLeader()), false},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
 		{"timeout", quicraft.ErrTimeout, false},
 		{"system busy", quicraft.ErrSystemBusy, false},
@@ -480,6 +490,57 @@ func TestTransferRefusal_EndsAtTheBudget(t *testing.T) {
 	}
 }
 
+// TestTransferRefusal_BudgetIsTakenAfterTheLeaderIsResolved: the time a resolver
+// takes counts against the budget. An attempt gets what is left after the
+// resolver returned, and none starts when the resolver returned with less than
+// minAttempt left.
+//
+// The test sets the time, which moves only while the resolver runs. The budget
+// is an hour so that the real timer of drive cannot end the loop first.
+func TestTransferRefusal_BudgetIsTakenAfterTheLeaderIsResolved(t *testing.T) {
+	const budget = time.Hour
+	resolutions := []time.Duration{
+		20 * time.Minute,
+		40*time.Minute - minAttempt,
+		time.Nanosecond, // crosses the cutoff
+	}
+	want := []time.Duration{40 * time.Minute, minAttempt}
+	for _, loop := range transferLoops {
+		t.Run(loop.name, func(t *testing.T) {
+			clock := time.Now()
+			swap(t, &now, func() time.Time { return clock })
+
+			var resolves int
+			resolve := func(uint64) *quicraft.Host {
+				if resolves < len(resolutions) {
+					clock = clock.Add(resolutions[resolves])
+				}
+				resolves++
+				return host
+			}
+			errTooMany := errors.New("an attempt started after the cutoff")
+			var got []time.Duration
+			_, err := loop.run(resolve, 1, budget,
+				func(_ *quicraft.Host, left time.Duration) (string, error) {
+					got = append(got, left)
+					if len(got) > len(want) {
+						return "", errTooMany
+					}
+					return "", quicraft.ErrTransferInProgress
+				})
+			if !errors.Is(err, quicraft.ErrTransferInProgress) {
+				t.Errorf("the loop returned %v, want ErrTransferInProgress", err)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("the attempts got the budgets %v, want %v", got, want)
+			}
+			if resolves != len(resolutions) {
+				t.Errorf("resolver asked %d time(s), want %d", resolves, len(resolutions))
+			}
+		})
+	}
+}
+
 // swap sets *target to value until the test ends. The tests of this package do
 // not run in parallel, so no other test sees the value.
 func swap[T any](t *testing.T, target *T, value T) {
@@ -539,5 +600,71 @@ func TestExportedProposals_RetryATransferRefusal(t *testing.T) {
 				t.Errorf("%d attempt(s), want one to the old leader and one to the new", len(asked))
 			}
 		})
+	}
+}
+
+// refusePossiblyApplied makes every attempt of the exported functions fail with
+// err until the test ends, and returns the number of attempts.
+func refusePossiblyApplied(t *testing.T, err error) *int {
+	t.Helper()
+	attempts := new(int)
+	swap(t, &proposeOnce, func(
+		*quicraft.Host, uint64, []byte, time.Duration,
+	) (quicraft.RequestResult, error) {
+		*attempts++
+		return quicraft.RequestResult{}, err
+	})
+	return attempts
+}
+
+// TestTry_ReturnsAPossiblyAppliedTransferError: a second submission could apply
+// the command twice, so Try submits it once and returns the error it got.
+func TestTry_ReturnsAPossiblyAppliedTransferError(t *testing.T) {
+	want := possiblyAppliedTransfer()
+	attempts := refusePossiblyApplied(t, want)
+	_, err := Try(Pinned(host), 7, []byte("cmd"), 2*minAttempt)
+	// want is a pointer, so errors.Is finds that very error; equal texts show
+	// that nothing was wrapped around it.
+	if !errors.Is(err, want) || err.Error() != want.Error() {
+		t.Errorf("Try returned %v, want the error of the attempt itself, %v", err, want)
+	}
+	if *attempts != 1 {
+		t.Errorf("Try submitted the command %d time(s), want 1", *attempts)
+	}
+}
+
+// toLeaderChildEnv is set in the process in which ToLeader fails its test.
+const toLeaderChildEnv = "PROPOSER_TO_LEADER_CHILD"
+
+// TestToLeader_FailsOnAPossiblyAppliedTransferError is the same rule for
+// ToLeader, which ends the test instead of returning the error. That test runs
+// in a process of its own, so that its failure can be the expected result.
+func TestToLeader_FailsOnAPossiblyAppliedTransferError(t *testing.T) {
+	if os.Getenv(toLeaderChildEnv) != "" {
+		attempts := refusePossiblyApplied(t, possiblyAppliedTransfer())
+		t.Cleanup(func() { t.Logf("submissions: %d.", *attempts) })
+		ToLeader(t, Pinned(host), 7, []byte("cmd"), 2*minAttempt)
+		t.Log("ToLeader returned")
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0],
+		"-test.run=^TestToLeader_FailsOnAPossiblyAppliedTransferError$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), toLeaderChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("the child ended with %v, want a failed test; output:\n%s", err, out)
+	}
+	for _, want := range []string{
+		"propose to the leader of shard 7 failed within " + (2 * minAttempt).String() +
+			": " + possiblyAppliedTransfer().Error(),
+		"submissions: 1.",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the output of the child does not hold %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "ToLeader returned") {
+		t.Errorf("ToLeader returned after the failure:\n%s", out)
 	}
 }
