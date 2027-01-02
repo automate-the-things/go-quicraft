@@ -45,9 +45,12 @@ type ForwardedEntry struct {
 	// against the node identity of the connection.
 	ReplicaID uint64
 
-	// Role is the sender's role in the configuration this replica has. A
-	// replica that lags can have an older role than the leader has, and
-	// ReplicaRoleUnknown for a member it does not know yet.
+	// Role is the sender's role in the configuration this replica has applied,
+	// when that configuration names the sender with the node identity of Peer.
+	// It is ReplicaRoleUnknown otherwise: for a member this replica does not
+	// know yet, and for one that was removed, or whose replica ID went to
+	// another identity, while the message was taken in. A replica that lags
+	// can have an older role than the leader has.
 	Role ReplicaRole
 
 	// Peer is the leaf certificate the transport verified on the connection
@@ -104,8 +107,21 @@ func forwardedEntryKind(e *proto.Entry) (EntryKind, bool) {
 	}
 }
 
-// forwarderRole returns the role ms gives replicaID.
-func forwarderRole(ms proto.Membership, replicaID uint64, _ string) ReplicaRole {
+// forwarderRole returns the role ms gives replicaID when ms records identity,
+// the authenticated one of the sender's connection, for it. In every other case
+// it is ReplicaRoleUnknown: the sender was bound a moment before ms was read,
+// and a change committed in between can have given the replica ID to a member
+// with another identity. By what bound the sender (senderBinding):
+//
+//   - The committed configuration: the role there, unless the member was
+//     removed or replaced since.
+//   - A pending change, or the operator anchor: the committed configuration did
+//     not name the replica ID, so unknown, unless it names it with this same
+//     identity by now.
+func forwarderRole(ms proto.Membership, replicaID uint64, identity string) ReplicaRole {
+	if identity == "" || ms.Identities[replicaID] != identity {
+		return ReplicaRoleUnknown
+	}
 	if _, ok := ms.Addresses[replicaID]; ok {
 		return ReplicaRoleVoter
 	}

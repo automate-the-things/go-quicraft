@@ -641,9 +641,13 @@ does not trust every member alike sets `WithMemberAdmission`.
 - `Kind` is `EntryKindCommand`, `EntryKindSession` (a client session registered
   or closed) or `EntryKindMembershipChange`, whose `Command` is an encoded
   `proto.ConfigChange`. Refuse a kind the check does not know.
-- `Role` is the sender's role in the configuration this replica has applied. A
-  replica that lags may still see an observer that was promoted, or
-  `ReplicaRoleUnknown`; the proposer tries again.
+- `Role` is the sender's role in the configuration this replica has applied, and
+  only when that configuration names the sender with the node identity of `Peer`:
+  role and certificate are always those of one member. It is
+  `ReplicaRoleUnknown` for a sender known only from a pending change or from
+  `Config.MemberIdentities`, and for one that was removed or replaced while its
+  message was taken in. A replica that lags may also still see an observer that
+  was promoted; the proposer tries again.
 - `Command` is what the member proposed. The leader compresses an entry only
   after it accepted it. A forwarded entry that carries the compression flag,
   another reserved bit or a type only a replica writes is taken out unasked and
