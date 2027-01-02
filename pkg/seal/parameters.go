@@ -265,6 +265,33 @@ func (p *Parameters) equal(q *Parameters) bool {
 	return p.StateMAC == q.StateMAC && slices.Equal(p.Epochs, q.Epochs)
 }
 
+// sameFor reports whether p and q name the same state MAC and, for every known
+// epoch, the same algorithms. Where an entry starts is not compared. The entries of
+// both must be in ascending order.
+func (p *Parameters) sameFor(known []uint64, q *Parameters) bool {
+	if p == nil || q == nil || p.StateMAC != q.StateMAC || len(p.Epochs) == 0 || len(q.Epochs) == 0 {
+		return false
+	}
+	i, j := 0, 0
+	for _, epoch := range slices.Sorted(slices.Values(known)) {
+		i, j = entryFor(p.Epochs, i, epoch), entryFor(q.Epochs, j, epoch)
+		x, y := p.Epochs[i], q.Epochs[j]
+		if x.From > epoch || y.From > epoch || x.AEAD != y.AEAD || x.KDF != y.KDF {
+			return false
+		}
+	}
+	return true
+}
+
+// entryFor returns the index of the entry that holds for epoch, searching up
+// from entry i.
+func entryFor(entries []EpochParameters, i int, epoch uint64) int {
+	for i+1 < len(entries) && entries[i+1].From <= epoch {
+		i++
+	}
+	return i
+}
+
 // sameParameters reports whether loaded names the algorithms claimed names.
 // loaded may be the earlier form of claimed: an unseal writes the record
 // together with its claim, so the state from before the claim has none.

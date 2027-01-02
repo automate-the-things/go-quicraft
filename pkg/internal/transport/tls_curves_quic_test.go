@@ -18,8 +18,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
+	"io"
+	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -73,6 +77,147 @@ func acceptAndHold(tb testing.TB, ln *quic.Listener, accepted func(*quic.Conn)) 
 		_ = ln.Close()
 		close(ended)
 		wg.Wait()
+	})
+}
+
+// pipePacketConn carries the packets of one QUIC endpoint over one end of a
+// net.Pipe: each write is one packet, and both ends share the pipe's address.
+// As on a UDP socket, a write never waits for the peer to read.
+type pipePacketConn struct {
+	net.Conn
+	out chan []byte
+}
+
+// newPipePacketConn sends the packets written to it on end until the test ends.
+func newPipePacketConn(t *testing.T, end net.Conn) *pipePacketConn {
+	c := &pipePacketConn{Conn: end, out: make(chan []byte, 128)}
+	ctx := t.Context()
+	go func() {
+		for {
+			select {
+			case p := <-c.out:
+				if _, err := end.Write(p); err != nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return c
+}
+
+func (c *pipePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.RemoteAddr(), err
+}
+
+// WriteTo queues a copy of p, and drops it when the queue is full.
+func (c *pipePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case c.out <- bytes.Clone(p):
+	default:
+	}
+	return len(p), nil
+}
+
+// sendAll writes msg to stream and ends its send side.
+func sendAll(t *testing.T, stream *quic.Stream, msg string) {
+	t.Helper()
+	if _, err := stream.Write([]byte(msg)); err != nil {
+		t.Fatalf("write %q: %v", msg, err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("end the stream after %q: %v", msg, err)
+	}
+}
+
+// wantAll reads stream to its end and checks that it carried exactly want.
+func wantAll(t *testing.T, stream *quic.Stream, want string) {
+	t.Helper()
+	got, err := io.ReadAll(stream)
+	if err != nil || string(got) != want {
+		t.Fatalf("read %q, %v, want %q", got, err, want)
+	}
+}
+
+// TestAcceptAndHold_KeepsConnectionOpen checks that an accepted connection
+// serves a stream after the accepted callback has returned, and ends only when
+// its client closes it. It runs in a synctest bubble, so synctest.Wait returns
+// only once the helper has nothing left to do for the connection: a helper that
+// closes it has done so before the round trip begins. The packets go over a
+// net.Pipe because a goroutine that waits on a socket never counts as blocked.
+func TestAcceptAndHold_KeepsConnectionOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
+		if err != nil {
+			t.Fatalf("buildMTLSTLS: %v", err)
+		}
+		clientCfg := pair.client.Clone()
+		clientCfg.ServerName = "127.0.0.1"
+		quicCfg := &quic.Config{HandshakeIdleTimeout: handshakeDeadline}
+
+		clientEnd, serverEnd := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientEnd.Close()
+			_ = serverEnd.Close()
+		})
+		ln, err := quic.Listen(newPipePacketConn(t, serverEnd), pair.server, quicCfg)
+		if err != nil {
+			t.Fatalf("quic.Listen: %v", err)
+		}
+		accepted := make(chan *quic.Conn, 1)
+		acceptAndHold(t, ln, func(conn *quic.Conn) { accepted <- conn })
+
+		ctx, cancel := context.WithTimeout(t.Context(), handshakeDeadline)
+		defer cancel()
+		client, err := quic.Dial(ctx, newPipePacketConn(t, clientEnd), clientEnd.RemoteAddr(), clientCfg, quicCfg)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = client.CloseWithError(0, "") }()
+		var server *quic.Conn
+		select {
+		case server = <-accepted:
+		case <-ctx.Done():
+			t.Fatal("server never accepted the connection")
+		}
+		synctest.Wait()
+
+		deadline, _ := ctx.Deadline()
+		out, err := client.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("open a stream on the held connection: %v", err)
+		}
+		if err = out.SetDeadline(deadline); err != nil {
+			t.Fatalf("client stream deadline: %v", err)
+		}
+		sendAll(t, out, "ping")
+		in, err := server.AcceptStream(ctx)
+		if err != nil {
+			t.Fatalf("accept the stream on the held connection: %v", err)
+		}
+		if err = in.SetDeadline(deadline); err != nil {
+			t.Fatalf("server stream deadline: %v", err)
+		}
+		wantAll(t, in, "ping")
+		sendAll(t, in, "pong")
+		wantAll(t, out, "pong")
+
+		const clientDone quic.ApplicationErrorCode = 7
+		if err = client.CloseWithError(clientDone, ""); err != nil {
+			t.Fatalf("close the client: %v", err)
+		}
+		select {
+		case <-server.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("server connection outlived its client")
+		}
+		var closed *quic.ApplicationError
+		if cause := context.Cause(server.Context()); !errors.As(cause, &closed) ||
+			!closed.Remote || closed.ErrorCode != clientDone {
+			t.Errorf("server connection ended with %v, want the client's close", cause)
+		}
 	})
 }
 

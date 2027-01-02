@@ -61,9 +61,9 @@ func TestBuildMTLSTLSPairValid(t *testing.T) {
 	if pair.client.InsecureSkipVerify {
 		t.Fatal("client should NOT have InsecureSkipVerify in mTLS mode")
 	}
-	// Without a revocation checker no VerifyConnection callback is installed.
-	if pair.server.VerifyConnection != nil || pair.client.VerifyConnection != nil {
-		t.Fatal("VerifyConnection should be nil on both configs without a checker")
+	// The callback judges the verified chains also without a revocation checker.
+	if pair.server.VerifyConnection == nil || pair.client.VerifyConnection == nil {
+		t.Fatal("VerifyConnection should be installed on both configs without a checker")
 	}
 	for _, tc := range []struct {
 		name string
