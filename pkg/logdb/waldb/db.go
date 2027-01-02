@@ -399,6 +399,11 @@ type DB struct {
 // them back.
 var errWriteDidNotReturn = errors.New("waldb: a write ended without returning; its records may be on disk")
 
+// errDirFlushDidNotReturn is the cause of the stop after a directory flush
+// that ended by a panic or by runtime.Goexit: the kernel may have dropped the
+// dirty directory state, as after a failed flush.
+var errDirFlushDidNotReturn = errors.New("waldb: a directory flush ended without returning; its changes may not be durable")
+
 // poison marks the DB fail-stopped after an fsync failure, or after a write
 // that did not return. Idempotent; the first call logs the cause at Error
 // level. The flag is set before the log call, which may not return.
@@ -4025,11 +4030,18 @@ func syncDirAfterUnlink(filesystem FS, dir string, poison func(error)) (flushFai
 			err = &DirSyncError{Dir: dir, Err: errors.Join(syncErr, closeErr)}
 		}
 	}()
+	flushReturned := false
+	defer func() {
+		if !flushReturned && poison != nil {
+			poison(&DirSyncError{Dir: dir, Err: errDirFlushDidNotReturn})
+		}
+	}()
 	if ms, ok := d.(FileMetadataSyncer); ok {
 		syncErr = ms.SyncMetadata()
 	} else {
 		syncErr = d.Sync()
 	}
+	flushReturned = true
 	if syncErr == nil {
 		return false, nil
 	}
