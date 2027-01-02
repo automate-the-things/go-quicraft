@@ -2355,6 +2355,29 @@ func (p *Peer) IsObserver() bool {
 	return snap.isObserverOr(p.replicaID, p.cfg.IsObserver)
 }
 
+// MemberRole returns the role the committed membership gives replicaID, or
+// RoleUnknown when it does not mention the replica. It allocates nothing,
+// unlike GetMembership, because the receive path asks it per message.
+//
+// Safe for concurrent access from any goroutine. Reads an atomic pointer to an
+// immutable membership snapshot.
+func (p *Peer) MemberRole(replicaID uint64) Role {
+	snap := p.membershipSnap.Load()
+	if snap == nil {
+		return RoleUnknown
+	}
+	if _, ok := snap.addresses[replicaID]; ok {
+		return RoleVoter
+	}
+	if _, ok := snap.observers[replicaID]; ok {
+		return RoleObserver
+	}
+	if _, ok := snap.witnesses[replicaID]; ok {
+		return RoleWitness
+	}
+	return RoleUnknown
+}
+
 // IsWitness returns true if this peer is configured as a witness.
 func (p *Peer) IsWitness() bool {
 	return p.cfg.IsWitness
@@ -2784,11 +2807,12 @@ func (p *Peer) RemoteProgress() []RemoteProgress {
 	return out
 }
 
-// Role is a remote's membership role as reported by RemoteProgress. The set is
-// closed: RoleVoter, RoleObserver and RoleWitness.
+// Role is a replica's membership role. RemoteProgress reports RoleVoter,
+// RoleObserver or RoleWitness and no other value; MemberRole can also return
+// RoleUnknown.
 type Role string
 
-// Membership roles reported by RemoteProgress.
+// Membership roles.
 const (
 	// RoleVoter is a full voting member.
 	RoleVoter Role = "voter"
@@ -2796,6 +2820,8 @@ const (
 	RoleObserver Role = "observer"
 	// RoleWitness is a voting member that carries no payload.
 	RoleWitness Role = "witness"
+	// RoleUnknown is the role of a replica the membership does not mention.
+	RoleUnknown Role = "unknown"
 )
 
 // RemoteProgress is one follower's replication position as the leader

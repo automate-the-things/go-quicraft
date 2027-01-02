@@ -144,6 +144,7 @@ func TestHandleMessage_DropWarningsAreRateLimited(t *testing.T) {
 		t.Fatalf("HandleMessage: %v", err)
 	}
 
+	awaitContainedDiagnostics(t)
 	if lines := strings.Count(logs.String(), "rejected misrouted message"); lines != 1 {
 		t.Fatalf("%d warning lines for %d dropped messages, want 1", lines, n)
 	}
