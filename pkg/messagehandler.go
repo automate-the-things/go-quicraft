@@ -58,6 +58,9 @@ type hostMessageHandler struct {
 	// admitEntry is MemberAdmission.Entry; nil admits every forwarded entry.
 	admitEntry func(ForwardedEntry) error
 
+	// admitLeader is MemberAdmission.Leader; nil admits every sender.
+	admitLeader func(LeadershipClaim) error
+
 	// dropLogStamp and dropsSinceLog rate-limit the per-message
 	// authorization warnings (see warnDrop).
 	dropLogStamp  atomic.Int64
@@ -861,6 +864,11 @@ const (
 	// (WithMemberAdmission) refused it, or a check is set and the entry is of
 	// a type no member may forward. The sender is an authenticated member.
 	dropRefusedEntry = "refused_entry"
+
+	// dropRefusedLeader counts a message, or a snapshot, whose sender the
+	// embedder's check does not let act as a candidate or as the leader
+	// (MemberAdmission.Leader).
+	dropRefusedLeader = "refused_leader"
 )
 
 // unauthorizedDropDescriptions gives each reason the sentence an operator reads
@@ -874,6 +882,7 @@ var unauthorizedDropDescriptions = map[string]string{
 	dropIdentityMismatch: "the connection's authenticated node identity is not the one committed membership assigns this replica",
 	dropMissingIdentity:  "committed membership records no node identity for this replica; a member is authorized by its identity and by nothing else",
 	dropRefusedEntry:     "this host's member admission check does not let the sender forward it",
+	dropRefusedLeader:    "this host's member admission check does not let the sender lead or raise the term",
 }
 
 // dropLogInterval bounds how often a per-message authorization drop is
