@@ -158,7 +158,11 @@ and those of go-quicraft differ.
 - The production client dials the same address both times. The first connection
   has ended before the second dial, which opens a connection of its own. While a
   connection to an address is open, a dial to it returns that connection, and no
-  second handshake takes place.
+  second handshake takes place. With identity pinning, that holds only when the
+  peer of the open connection presented the identity the dial asks for.
+  Otherwise the dial is refused while the identity that peer presented is still
+  bound to a replica at the address. When it is not, the open connection is
+  closed and the dial opens a new one.
 
 #### Packet limits
 

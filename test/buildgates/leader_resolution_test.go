@@ -457,7 +457,8 @@ func formatDirectCalls(calls []directCall) string {
 //
 // Route the proposal through proposeToLeader (or tryProposeToLeader off the
 // test goroutine), which resolves the leader at the point of use and retries
-// the not-leader rejection.
+// the not-leader rejection and the refusal of a leader that is handing the shard
+// to another replica (ErrTransferInProgress).
 //
 // If the call is deliberate — the test is ABOUT the replica it addresses, such
 // as a deposed incumbent that must NOT commit, or a follower whose forwarding
@@ -478,7 +479,7 @@ func TestIntegrationProposalsResolveTheLeader(t *testing.T) {
 		"Observing a leader does not pin it. Route these through "+
 		"proposeToLeader (or tryProposeToLeader off the test goroutine), which "+
 		"resolves the leader when the call is made and retries the not-leader "+
-		"rejection.\n\n"+
+		"rejection and the refusal during a leadership transfer.\n\n"+
 		"If a call is deliberately aimed at one specific replica — a deposed "+
 		"incumbent that must NOT commit, a follower whose forwarding is the "+
 		"assertion — put %q and the reason on the line above it.",
@@ -712,8 +713,10 @@ func pendingSiteFor(c directCall, table []pendingSite, seen []int) int {
 // Route the read through the suite's helper — readFromLeader /
 // readIndexFromLeader, or the error-returning tryReadFromLeader off the test
 // goroutine — which resolves the leader at the point of use and retries ONLY
-// the not-leader rejection. Re-issuing a refused read is always safe: a read
-// that was refused was never answered.
+// the not-leader rejection, the refusal of a leader that is handing the shard to
+// another replica (ErrTransferInProgress) and that of a leader which has not yet
+// committed in its term (ErrReadIndexNotReady). Re-issuing a refused read is
+// always safe: a read that was refused was never answered.
 //
 // If the addressed replica IS the subject — a deposed incumbent whose refusal
 // is the assertion, a follower whose forwarding is what is under test, the
@@ -739,7 +742,9 @@ func TestIntegrationReadsResolveTheLeader(t *testing.T) {
 		"same terms. Observing a leader does not pin it. Route these "+
 		"through the suite's readFromLeader / readIndexFromLeader (or "+
 		"tryReadFromLeader off the test goroutine), which resolves the leader "+
-		"when the call is made and retries the not-leader rejection.\n\n"+
+		"when the call is made and retries the not-leader rejection, the "+
+		"refusal during a leadership transfer and that of a leader not yet "+
+		"ready to read.\n\n"+
 		"If a read is deliberately aimed at one specific replica — a deposed "+
 		"incumbent that must refuse it, a follower whose forwarding is the "+
 		"assertion — put %q and the reason on the line above it. A StaleRead or "+
