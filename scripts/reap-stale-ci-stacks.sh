@@ -3,7 +3,7 @@
 #
 #   usage: scripts/reap-stale-ci-stacks.sh <prefix> [min-age-seconds]
 #
-# v9.3. An integration job's `if: always()` teardown runs only while the job process lives. When the host
+# v9.4. An integration job's `if: always()` teardown runs only while the job process lives. When the host
 # or its Docker daemon dies mid-job, the job is gone and so is its teardown: the
 # compose stack stays behind, exited, with its networks and volumes. Nothing
 # else removes them, so the first step of every integration job runs this.
@@ -171,7 +171,11 @@ image_lock() {
       head -c 1024 /dev/zero | dk import - "$base" >/dev/null 2>&1
     lock_id=$(dk create --pull never --name "$lock" "$base" true 2>/dev/null) && return 0
     lock_id=
+    # The holder may remove the lock between the two calls. The inspect then
+    # prints an empty line, and `date -d ""` is today's midnight: without an id
+    # and a creation time there is no stale lock, and the next round tries again.
     if read -r held at < <(dk inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+      [ -n "$held" ] && [ -n "$at" ] &&
       t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
       # Only a removal that worked goes round at once; a failed one says
       # why, once, and waits like any other round.
