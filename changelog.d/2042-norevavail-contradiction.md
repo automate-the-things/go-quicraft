@@ -20,5 +20,6 @@
   intermediate certificate. When it lists `X509v3 No Revocation Available` (an
   older OpenSSL prints `2.5.29.56`), it must not also list `CA:TRUE`,
   `X509v3 CRL Distribution Points`, `X509v3 Freshest CRL` or an `OCSP` entry
-  under `Authority Information Access`. Re-issue a certificate that does, on the
-  same key (#2042).
+  under `Authority Information Access`, nor an `Authority Information Access`
+  extension that `openssl` prints empty or cannot read. Re-issue a certificate
+  that does, on the same key (#2042).

@@ -439,6 +439,12 @@ func TestKillRestart_ElectionTimeoutFitsBothModes(t *testing.T) {
 				t.Errorf("%d election timeouts of up to %v do not fit into the %v wait",
 					minElections, longest, killChildWait)
 			}
+			// SetDefaults turns a heartbeat of 0 into 1, which is the value
+			// wanted with fsync, so the conversion is checked before it.
+			if _, heartbeat := killRestartTicks(tc.walSync); heartbeat != tc.wantHeartbeat {
+				t.Errorf("killRestartTicks gives a heartbeat of %d ticks of %dms, want %d",
+					heartbeat, rtt, tc.wantHeartbeat)
+			}
 			if cfg.HeartbeatRTT != tc.wantHeartbeat {
 				t.Errorf("heartbeat interval is %d ticks of %dms, want %d",
 					cfg.HeartbeatRTT, rtt, tc.wantHeartbeat)
