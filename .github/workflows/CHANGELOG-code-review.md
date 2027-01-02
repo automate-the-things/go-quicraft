@@ -6,6 +6,18 @@ with the workflow and sits beside it, in the template and in a repository's
 repository that runs them copies it with the workflow.
 
 ```text
+# v5.26.3 (2027-01-01): A FEW CHANGED LINES IN A VERY LONG FILE CAN GET A
+# VERDICT. The prompts asked for each changed file to be read in full, so a
+# file of several thousand lines could stay on the "unread" list in every pass
+# and the round ended with no verdict. (1) Every prompt now says once what
+# "read" means: the file's whole difference, and the code around each change
+# that is needed to judge it, not every line of a long file. (2) The prompt of
+# a further pass carries the differences of its files, as data, up to 200000
+# bytes in all. A file whose difference does not fit, or is not UTF-8 text, is
+# named as not attached and never cut. A difference that git cannot make ends
+# the step. A file still unread after the last pass ends the round with no
+# verdict, as before. Comments were shortened to keep the file under its size
+# limit; they state the same rules.
 # v5.26.2 (2026-12-30): FOUR DEFECTS, three in how a waiting review ends; needs
 # code-review-claude.yml v1.3.15. (1) same_patch(): when a rejection of another
 # head stands and the diff of this head cannot be read (no answer, another

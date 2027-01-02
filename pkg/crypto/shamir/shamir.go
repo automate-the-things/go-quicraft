@@ -99,6 +99,24 @@ func testOnlyRandReader(r io.Reader) func() {
 	return func() { randReader = prev }
 }
 
+// onDecodeBuffer, when set, is handed each buffer CombineBytes makes to decode
+// a share into, so a test can read the buffer after the return and see that it
+// was wiped. It is nil in production, where nothing keeps a decode buffer, and
+// is set ONLY through testOnlyDecodeBuffers, which panics outside a test
+// binary.
+var onDecodeBuffer func([]byte)
+
+// testOnlyDecodeBuffers sets onDecodeBuffer and returns a function restoring
+// the previous one. It PANICS outside a test binary, like testOnlyRandReader.
+func testOnlyDecodeBuffers(fn func([]byte)) func() {
+	if !testing.Testing() {
+		panic("shamir.testOnlyDecodeBuffers: test-only decode buffer hook called outside a test binary")
+	}
+	prev := onDecodeBuffer
+	onDecodeBuffer = fn
+	return func() { onDecodeBuffer = prev }
+}
+
 // validateSplitParams checks the scheme parameters every generation path
 // shares. It is the single copy of those rules, used by SplitBytes and by
 // SplitProtected, so the plain and protected generation paths cannot drift
@@ -332,6 +350,9 @@ func CombineBytes(values [][]byte, threshold int) ([]byte, error) {
 	for i, val := range values {
 		raw := make([]byte, base64.StdEncoding.DecodedLen(len(val)))
 		decoded = append(decoded, raw)
+		if onDecodeBuffer != nil {
+			onDecodeBuffer(raw)
+		}
 		n, err := base64.StdEncoding.Decode(raw, val)
 		if err != nil {
 			return nil, &CombineError{Reason: fmt.Sprintf("failed to decode share %d: %v", i, err)}

@@ -77,6 +77,9 @@ Also open, outside that milestone:
 - **maintenance** — standing row: dependency updates and CI configuration; it gates no release — [#1202](../../issues/1202) — open
 - **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — open
 - **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — open
+- **member-admission** — an embedder's optional checks decide what a member may propose through another host and which members may lead; additive, nothing released changes; consumer go-qrdb — [#2360](../../issues/2360), [plan](docs/plans/2360.md) — open
+- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
+- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028), [plan](docs/plans/2028.md) — open
 
 Further open work on rows named above:
 
@@ -90,10 +93,9 @@ No SPEC feature is next.
 
 ## Later
 
-- **member-admission** — an embedder's optional checks decide what a member may propose through another host and which members may lead; additive, nothing released changes; consumer go-qrdb — [#2360](../../issues/2360), [plan](docs/plans/2360.md) — open
+- **long-link-evidence** — runs of a group over three sites, and the election and heartbeat times for a link's round trip; test work, nothing released changes; consumer go-qrdb — [#2436](../../issues/2436), [plan](docs/plans/2436.md) — open
 - **snapshot-send-rate** — a limit on what a host sends in snapshots; additive, nothing released changes; consumer go-qrdb — [#2420](../../issues/2420), [plan](docs/plans/2420.md) — open
-- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
-- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028), [plan](docs/plans/2028.md) — open
+- **dial-by-identity** — a member is dialled by the identity membership records, without a host name in its certificate; off by default, nothing released changes; consumer go-qrdb — [#2442](../../issues/2442), [plan](docs/plans/2442.md) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 

@@ -29,30 +29,72 @@ You also need:
   systemd set `LimitMEMLOCK=` in the unit's `[Service]` section; with Docker pass
   `--ulimit memlock=BYTES:BYTES`. Restart the process afterwards: a running
   process keeps its old limit.
-- A decision about the algorithm. Read the next section before writing any
-  code; it is the mistake that is expensive to undo.
 
-## Pin the algorithm
+## Choose the algorithm
 
-`DefaultBarrierConfig` picks the algorithm from the local CPU: AES-256-GCM with
-AES-NI (or in FIPS mode), ChaCha20-Poly1305 without it. That default is only appropriate for data
-that never outlives the host that wrote it.
+`DefaultBarrierConfig` leaves `Algorithm` unset. A new barrier then uses
+AES-256-GCM on every machine, and `Initialize` records it in
+`SealedRootKey.Algorithm`. A barrier that loads a sealed root key uses the
+recorded algorithm, so a data directory stays readable on another host.
 
-`Decrypt` selects the cipher by epoch, not from the ciphertext header, and
-under HKDFV2 the algorithm is baked into key derivation. So a data directory
-restored onto a machine that picks another algorithm cannot be read there:
-`SetSealedRootKey` refuses the blob with `*AlgorithmMismatchError`, and a blob
-that records no algorithm loads and then fails every read with
-`ErrDecryptionFailed`.
+To encrypt new data with another algorithm, set it before `Initialize`:
 
 ```go
 cfg := seal.DefaultBarrierConfig(deploymentID)
-cfg.Algorithm = seal.AlgAES256GCM   // pin it
+cfg.Algorithm = seal.AlgChaCha20Poly1305
 ```
 
-`Initialize` records the choice in `SealedRootKey.Algorithm`, and
-`SetSealedRootKey` refuses a mismatch with an error naming both algorithms, so
-if you do hit this, the failure tells you which one would work.
+`seal.SymmetricAlgorithmByName("ChaCha20-Poly1305")` finds the same value from a
+name in a settings file.
+
+The algorithm is part of the key derivation, so it cannot change for existing
+data: `SetSealedRootKey` refuses a set `Algorithm` that differs from the recorded
+one with `*AlgorithmMismatchError`, which names both. A sealed root key that
+records no algorithm loads only with `Algorithm` set to the one its data was
+written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
+marker of the strategy `none` holds no key and loads either way.
+
+The sealed root key also names the algorithms of every epoch and of the MAC over
+it, in `SealedRootKey.Parameters`. The barrier writes that record itself, and a
+name the build does not have is refused with `*UnsupportedParameterError` before
+any key is used. If your code copies a sealed root key field by field, copy
+`Parameters` too.
+
+A directory written by v1.0.0-rc.2 opens as it is. Whether its sealed root key
+takes the new form depends on the strategy and the `StatePersister`:
+
+| Barrier | `HKDFVersion` after the first unseal |
+|---|---|
+| the strategy gives it a software epoch key, with a `StatePersister` | `HKDFV3`, written by that unseal |
+| the same, but the sealed root key records no algorithm | `HKDFV2`, as stored |
+| the same without a `StatePersister` | `HKDFV2`, as stored |
+| delegated: a hardware strategy encrypts for it | `HKDFV2`, as stored |
+| the plaintext marker of the strategy `none` | `HKDFV2`, always |
+
+A sealed root key that records no algorithm keeps its form through rotations and
+purges too. The unseal succeeds with a wrong `Algorithm`, and only reading data
+shows the mistake. The sealed root key does not record the wrong value, so set
+the right one and load it again. What the barrier encrypted in between opens only
+under the wrong one.
+
+A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
+keep a verified backup if you may have to go back.
+
+`barrier.Algorithm()` returns the software barrier's algorithm.
+`barrier.Config().Algorithm` is what you set, and stays unset when you set
+nothing.
+
+`Algorithm()` returns a value even when the barrier does not encrypt with it.
+Before you report it as active, check the mode of the unsealed barrier:
+
+| `IsHardwareMode()` | `IsPlaintextMode()` | What the barrier writes |
+|---|---|---|
+| false | false | ciphertext under `Algorithm()` |
+| true | false | the output of a delegated encryptor, which chooses its own cipher; the barrier does not know which |
+| true | true | plaintext (strategy `none`) |
+
+Both are false while the barrier is sealed, whatever the strategy, so ask after
+`Initialize` or `Unseal`.
 
 ## Minimal correct setup
 
@@ -120,7 +162,6 @@ func main() {
 	ctx := context.Background()
 
 	cfg := seal.DefaultBarrierConfig(deploymentID)
-	cfg.Algorithm = seal.AlgAES256GCM
 	cfg.StatePersister = persistSealedState
 	cfg.RequireContextAAD = true
 	// cfg.MinEpoch = protectedCurrentEpoch // see "Set MinEpoch" below
@@ -351,12 +392,21 @@ After `Unseal` returns nil, the same calls work again with no restart, so
 `ErrBarrierSealed` is safe to retry once the barrier is unsealed. A shard whose
 log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
-`ReadIndex`. A replica that received an encrypted snapshot while sealed applies
-nothing above it until the unseal, then restores it by itself. That wait uses up
-none of the five recovery attempts, which still limit every other refusal, such
-as a full disk or a snapshot file lost or damaged, also while the barrier is
-sealed. A shard halted by any other write fault (`ErrShardFailed`) still
-needs `StopShard` and then `StartShard`. That is not enough after the default
+`ReadIndex`.
+
+A sealed replica refuses a snapshot transfer that would write a new snapshot: it
+stores nothing of it, and the leader sends the snapshot again later. It accepts
+a transfer whose index is not above the snapshot it already recorded, because it
+uses the recorded snapshot and writes no new one. Neither case needs any action
+from you. A replica that had already received and
+recorded an encrypted snapshot when its barrier was sealed, but had not yet
+restored it, applies nothing above it until the unseal, then restores it by
+itself. That wait uses up none of the five recovery attempts, which still limit
+every other refusal, such as a full disk or a snapshot file lost or damaged,
+also while the barrier is sealed.
+
+A shard halted by any other write fault (`ErrShardFailed`) still needs
+`StopShard` and then `StartShard`. That is not enough after the default
 write-ahead log fails an fsync: it then refuses every write with
 `ErrDBPoisoned` until the host is closed and a new one reopens the log.
 
@@ -414,7 +464,8 @@ barrier until the next rotation reports a higher epoch. The hook's contract is
 in [engineering.md](engineering.md#5-persistence).
 
 A barrier that is unsealed takes no blob its loaded root key does not verify,
-nor one that changes the epoch, salt or HKDF version: `SetSealedRootKey` returns
+nor one that changes the epoch, the salt or the algorithms of an epoch it still
+names: `SetSealedRootKey` returns
 `ErrLiveReloadKeyChange` and changes nothing. To load another blob, quiesce the
 shards the barrier serves, `Seal` it, then
 `SetSealedRootKey` and `Unseal`, and resume the shards
@@ -647,7 +698,7 @@ GOFIPS140=latest go build -tags fips ./...
 
 Set `cfg.RequireFIPS = true` as well. Without it, "FIPS was not requested" and
 "FIPS was requested but this binary has no module" are indistinguishable, and
-the second fails open onto Argon2id and possibly ChaCha20-Poly1305.
+the second fails open onto Argon2id and accepts ChaCha20-Poly1305.
 `RequireFIPS` turns that silent downgrade into a refusal at `NewBarrier`.
 
 Know the boundary: **`-tags fips` makes go-quicraft FIPS at rest and on the
@@ -671,8 +722,8 @@ build. `Barrier.Seal()` does not rewrap anything.
    `RootKeyProtected`. Wrap it with `SealRootKeyProtected` of a strategy from
    `NewSoftwareStrategyFIPS`, then destroy it.
 2. Copy the barrier's state from `SealedRootKeyData()` into the new blob:
-   `Version`, `Epoch`, `KnownEpochs`, `Salt`, `HKDFVersion`, `Algorithm` and
-   `LoadGeneration`.
+   `Version`, `Epoch`, `KnownEpochs`, `Salt`, `HKDFVersion`, `Algorithm`,
+   `Parameters` and `LoadGeneration`.
 3. Call `StampSealedStateMAC` on the new blob last, and persist it.
 4. Confirm that it unseals before you deploy the FIPS build.
 
@@ -769,7 +820,8 @@ above.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that
-changes the epoch, salt or HKDF version. Nothing changed. `Seal` the barrier,
+changes the epoch, the salt or the algorithms of an epoch it still names, or has
+an HKDF version this build does not read. Nothing changed. `Seal` the barrier,
 load the blob, then `Unseal`. If the blob is not genuine, that `Unseal` fails
 and the barrier stays sealed, so check where the blob came from first.
 

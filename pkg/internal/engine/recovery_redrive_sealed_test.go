@@ -22,12 +22,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
@@ -739,4 +741,361 @@ func TestRecoveryRedrive_DamagedArtifactStillExhausts(t *testing.T) {
 	f.requireWaiting(t, maxRecoveryAttempts-1, 0)
 	f.attempt(t)
 	f.requireExhausted(t, nil)
+}
+
+// TestRecoveryRedrive_FirstRetryAfterUnsealVerifies: the first attempt after
+// the unseal checks the artifact although the last verification is recent and
+// the file attributes are unchanged. Damaged metadata is an ordinary
+// corruption, found before the state machine is touched.
+func TestRecoveryRedrive_FirstRetryAfterUnsealVerifies(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempts(t, 2)
+	f.requireWaiting(t, 0, 1)
+
+	path := filepath.Join(f.recorded(nil).Filepath, snapshotMetadataFile)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta[len(meta)-1] ^= 0xFF
+	writeAt(t, path, meta, before.ModTime())
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameFileState(before, after) {
+		t.Fatal("fixture: the damage changed the attributes of the metadata file")
+	}
+	// Still sealed and within the interval: the damage is not seen yet.
+	f.attempt(t)
+	f.requireWaiting(t, 0, 1)
+
+	f.setSealed(barrier, false)
+	f.attempt(t)
+	f.requireWaiting(t, 1, 1)
+	f.requireCause(t, ErrSnapshotCorrupt)
+	if got := f.ss.state.Load(); got != 0 {
+		t.Fatalf("the state machine was restored to %d from a damaged artifact", got)
+	}
+}
+
+// heldWriteFixture is a sealedRedriveFixture whose recovery waits for the
+// unseal while a log write of the same shard is held at the same barrier. The
+// step worker reaches the recovery through processReady only.
+type heldWriteFixture struct {
+	*sealedRedriveFixture
+	hold   *sealHoldFixture
+	sender *testSender
+	entry  uint64 // index of the entry the held write carries
+}
+
+func newHeldWriteFixture(t *testing.T, f *sealedRedriveFixture) *heldWriteFixture {
+	t.Helper()
+	h, item := newPendingWriteFixture(t, f)
+	h.write(t, item)
+	h.requireHeld(t)
+	return h
+}
+
+// newPendingWriteFixture returns the fixture with the log write extracted by
+// the step worker and not yet given to the commit worker.
+func newPendingWriteFixture(t *testing.T, f *sealedRedriveFixture) (*heldWriteFixture, *commitItem) {
+	t.Helper()
+	h := &heldWriteFixture{
+		sealedRedriveFixture: f,
+		hold:                 newSealHoldFixture(t, 1),
+		sender:               newTestSender(),
+		entry:                redriveSnapshotIndex + 2,
+	}
+	h.hold.cw.sender = h.sender
+	h.hold.cw.workSignal = f.ws
+	// Not due yet, so the cycle that extracts the write queues no recovery.
+	h.setDue(time.Now().Add(time.Hour))
+	if !f.node.Deliver(proto.Message{
+		Type:     proto.Replicate,
+		From:     2,
+		To:       1,
+		ShardID:  1,
+		Term:     adoptSnapTerm,
+		LogIndex: h.entry - 1,
+		LogTerm:  adoptSnapTerm,
+		Commit:   h.entry - 1,
+		Entries:  []proto.Entry{{Index: h.entry, Term: adoptSnapTerm, Cmd: []byte("held")}},
+	}) {
+		t.Fatal("fixture: inbox rejected the Replicate")
+	}
+	return h, f.step(t)
+}
+
+func (h *heldWriteFixture) setDue(at time.Time) {
+	h.node.redrive.mu.Lock()
+	h.node.redrive.dueAt = at
+	h.node.redrive.mu.Unlock()
+}
+
+// write gives item to the commit worker, which writes it to the log.
+func (h *heldWriteFixture) write(t *testing.T, item *commitItem) {
+	t.Helper()
+	h.admit(t, item)
+	h.hold.cw.processBatch()
+}
+
+// admit gives item to the commit worker, whose next processBatch writes it.
+func (h *heldWriteFixture) admit(t *testing.T, item *commitItem) {
+	t.Helper()
+	if n := len(item.update.EntriesToSave); n != 1 || item.update.EntriesToSave[0].Index != h.entry {
+		t.Fatalf("the update saves %d entries, want the one at index %d", n, h.entry)
+	}
+	h.hold.cw.admit(item)
+	h.hold.cw.batchUnpersisted = true
+}
+
+// requireHeld fails the test unless the write is still held and nothing of the
+// shard was saved, sent, or handed on for commit or apply.
+func (h *heldWriteFixture) requireHeld(t *testing.T) {
+	t.Helper()
+	if !h.node.sealHeld.Load() || !h.node.commitPending.Load() {
+		t.Fatalf("sealHeld = %v, commitPending = %v; want the write held",
+			h.node.sealHeld.Load(), h.node.commitPending.Load())
+	}
+	if saved, sent := h.hold.ldb.savedShards()[1], h.sender.sentCount(); saved != 0 || sent != 0 {
+		t.Fatalf("%d updates saved and %d messages sent while the write is held, want none", saved, sent)
+	}
+	if c, a := len(h.commitC), len(h.hold.cw.applyC); c != 0 || a != 0 {
+		t.Fatalf("%d updates handed on for commit and %d for apply while the write is held, want none", c, a)
+	}
+}
+
+// cycle runs one step worker cycle with the re-drive due, and the recovery it
+// must queue.
+func (h *heldWriteFixture) cycle(t *testing.T) {
+	t.Helper()
+	h.setDue(time.Time{})
+	h.sw.processReady()
+	if len(h.pool.requestC) != 1 {
+		t.Fatal("the step worker queued no recovery while the log write is held")
+	}
+	h.attempt(t)
+}
+
+// release unseals the log and releases the held write as the commit worker's
+// run loop does.
+func (h *heldWriteFixture) release(t *testing.T) {
+	t.Helper()
+	h.hold.ldb.sealed.Store(false)
+	close(h.hold.unsealC)
+	h.hold.awaitWake(t)
+	if h.node.sealHeld.Load() || h.node.commitPending.Load() {
+		t.Fatal("the unseal did not release the held write")
+	}
+}
+
+// completeWrite writes the released update, which must carry no committed
+// entry, and requires it saved and answered. Nothing is applied, so the test
+// ends the update as the apply worker would.
+func (h *heldWriteFixture) completeWrite(t *testing.T) {
+	t.Helper()
+	item := h.step(t)
+	if n := len(item.update.CommittedEntries); n != 0 {
+		t.Fatalf("%d entries handed on for apply before the snapshot was restored", n)
+	}
+	h.write(t, item)
+	if h.hold.ldb.savedShards()[1] != 1 || h.sender.sentCount() == 0 {
+		t.Fatalf("after the unseal %d updates saved and %d messages sent, want the held write completed",
+			h.hold.ldb.savedShards()[1], h.sender.sentCount())
+	}
+	select {
+	case apply := <-h.hold.cw.applyC:
+		if n := len(apply.update.CommittedEntries); n != 0 {
+			t.Fatalf("%d entries reached the apply worker before the snapshot was restored", n)
+		}
+		h.node.commitPending.Store(false)
+	default:
+	}
+	if h.node.commitPending.Load() {
+		t.Fatal("the completed write still holds the pipeline")
+	}
+}
+
+// TestRecoveryRedrive_ArtifactCheckedDuringHeldWrite: a log write held at the
+// sealed barrier does not suspend the checks of the snapshot a recovery waits
+// to restore. A lost or damaged one is reported while the barrier is sealed,
+// the write stays held, and after the unseal both complete.
+func TestRecoveryRedrive_ArtifactCheckedDuringHeldWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, h *heldWriteFixture, path string)
+		cause  error
+	}{
+		{"removed", func(t *testing.T, _ *heldWriteFixture, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrSnapshotArtifactMissing},
+		{"damaged with its attributes kept", func(t *testing.T, h *heldWriteFixture, path string) {
+			writeAt(t, path, damagedSnapshotData(t, filepath.Dir(path)), modTime(t, path))
+			h.cycle(t)
+			h.requireWaiting(t, 0, 1)
+			h.node.redrive.mu.Lock()
+			wait := h.node.redrive.sealedWait
+			wait.verifiedAt = wait.verifiedAt.Add(-sealedWaitVerifyInterval)
+			h.node.redrive.mu.Unlock()
+		}, ErrSnapshotCorrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			barrier := newTestBarrier(3)
+			f := newSealedRedriveFixture(t, barrier, barrier, false)
+			f.setSealed(barrier, true)
+			f.attempt(t)
+			h := newHeldWriteFixture(t, f)
+			for range 2 * maxRecoveryAttempts {
+				h.cycle(t)
+				h.requireWaiting(t, 0, 1)
+			}
+			h.requireHeld(t)
+
+			path := filepath.Join(f.recorded(nil).Filepath, snapshotDataFile)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.damage(t, h, path)
+			h.cycle(t)
+			h.requireWaiting(t, 1, 1)
+			h.requireCause(t, tc.cause)
+			h.requireHeld(t)
+
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h.setDue(time.Now().Add(time.Hour))
+			f.setSealed(barrier, false)
+			h.release(t)
+			h.completeWrite(t)
+			f.attempt(t)
+			f.requireRecovered(t)
+		})
+	}
+}
+
+// hookDecryptBarrier runs onDecrypt once, before the first frame it decrypts.
+type hookDecryptBarrier struct {
+	*testBarrier
+	onDecrypt func()
+}
+
+func (b *hookDecryptBarrier) DecryptWithContext(dst, ciphertext, contextAAD []byte) ([]byte, error) {
+	if hook := b.onDecrypt; hook != nil {
+		b.onDecrypt = nil
+		hook()
+	}
+	return b.testBarrier.DecryptWithContext(dst, ciphertext, contextAAD)
+}
+
+// TestRecoveryRedrive_HeldWriteReleasedDuringRecovery: a recovery queued while
+// the log write is held goes on when the barrier is unsealed. The held write
+// completes in the middle of it, and hands on no committed entry until the
+// state machine is restored.
+func TestRecoveryRedrive_HeldWriteReleasedDuringRecovery(t *testing.T) {
+	inner := newTestBarrier(3)
+	barrier := &hookDecryptBarrier{testBarrier: inner}
+	f := newSealedRedriveFixture(t, inner, barrier, false)
+	f.setSealed(inner, true)
+	f.attempt(t)
+	h := newHeldWriteFixture(t, f)
+
+	f.setSealed(inner, false)
+	ran := false
+	barrier.onDecrypt = func() {
+		ran = true
+		h.requireHeld(t)
+		if !f.node.IsRecovering() {
+			t.Error("the recovery decrypts without its gate")
+		}
+		h.release(t)
+		h.completeWrite(t)
+	}
+	h.cycle(t)
+	if !ran {
+		t.Fatal("the recovery decrypted nothing")
+	}
+	f.requireRecovered(t)
+}
+
+// blockingSaveLogDB keeps every SaveState from returning until release is
+// closed. entered receives once the save has started.
+type blockingSaveLogDB struct {
+	logdb.LogDB
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (db *blockingSaveLogDB) SaveState(updates []logdb.Update) error {
+	db.entered <- struct{}{}
+	<-db.release
+	return db.LogDB.SaveState(updates)
+}
+
+// TestRecoveryRedrive_WaitsForWriteInProgress: a recovery that is due is not
+// queued while a log write of the shard is in progress, and is queued by the
+// next cycle once the barrier has refused that write and it is held.
+func TestRecoveryRedrive_WaitsForWriteInProgress(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempt(t)
+	h, item := newPendingWriteFixture(t, f)
+	db := &blockingSaveLogDB{
+		LogDB:   h.hold.ldb,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	h.hold.cw.logdb = db
+	h.admit(t, item)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.hold.cw.processBatch()
+	}()
+	finishSave := sync.OnceFunc(func() {
+		close(db.release)
+		<-done
+	})
+	t.Cleanup(finishSave)
+	select {
+	case <-db.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit worker never started the save")
+	}
+
+	h.setDue(time.Time{})
+	h.sw.processReady()
+	if !h.node.commitPending.Load() || h.node.sealHeld.Load() {
+		t.Fatalf("commitPending = %v, sealHeld = %v; want the write in progress and not held",
+			h.node.commitPending.Load(), h.node.sealHeld.Load())
+	}
+	if n := len(h.pool.requestC); n != 0 || h.node.snapshotting.Load() {
+		t.Fatalf("%d recoveries queued, snapshot slot held = %v while the log write is in progress, want none",
+			n, h.node.snapshotting.Load())
+	}
+	if !h.node.redrive.due(time.Now()) {
+		t.Fatal("the recovery is no longer due after the cycle beside the write")
+	}
+
+	finishSave()
+	h.requireHeld(t)
+	h.sw.processReady()
+	if n := len(h.pool.requestC); n != 1 {
+		t.Fatalf("%d recoveries queued once the log write is held, want 1", n)
+	}
+	h.attempt(t)
+	h.requireWaiting(t, 0, 1)
+	h.requireHeld(t)
 }

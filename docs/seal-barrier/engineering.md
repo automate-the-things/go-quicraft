@@ -61,6 +61,7 @@ func (b *Barrier) ShouldRotateKey() bool
 
 ```go
 func (b *Barrier) Config() BarrierConfig
+func (b *Barrier) Algorithm() SymmetricAlgorithm
 func (b *Barrier) IsInitialized() bool
 func (b *Barrier) IsSealed() bool
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -197,6 +198,7 @@ const AlgChaCha20Poly1305 SymmetricAlgorithm = 0x04
 const AlgXChaCha20Poly1305 SymmetricAlgorithm = 0x05
 
 func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm
+func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error)
 func HasAESNI() bool
 func FIPSEnabled() bool
 
@@ -210,7 +212,12 @@ func DeriveKey(passphrase, salt []byte, version KDFVersion, params KDFParams) ([
 func AllowWeakKDFParams() func()   // TEST HELPER; returns the restore func
 
 type HKDFVersion uint8
-const HKDFV2 HKDFVersion = 2
+const HKDFV2 HKDFVersion = 2   // no SealedRootKey.Parameters
+const HKDFV3 HKDFVersion = 3   // with SealedRootKey.Parameters
+
+type Parameters struct { Epochs []EpochParameters; StateMAC MACParameters }
+type EpochParameters struct { From uint64; AEAD, KDF string }
+type MACParameters struct { MAC, KDF string }
 
 const DefaultInvocationLimit int64 = 1 << 32
 const MaxKnownEpochs = 4096
@@ -265,9 +272,9 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 
 | Method | Precondition | Postcondition |
 |---|---|---|
-| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
+| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`Parameters`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
-| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established. With a `StatePersister`, a generation that has no successor is refused (`ErrInvalidSealedKey`) and nothing is written |
+| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established. With a `StatePersister`, a blob without `Parameters` is written with them in the same call as the claim. With a `StatePersister`, a generation that has no successor is refused (`ErrInvalidSealedKey`) and nothing is written |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
 | `Reset` | Sealed, not superseded, **an uncompleted first boot** (root key from this process's `Initialize`, no `SetSealedRootKey` since, epoch never advanced past 1), no epoch pinned in flight | Uninitialized: any remaining key enclave destroyed; in-memory sealed blob, salt, epoch, `KnownEpochs`, DEK/AEAD maps, load generation and backoff counters cleared; invocation counter reset and nonce tracker cleared. **Does not call `StatePersister`**; any persisted blob is the caller's to remove. `Initialize` may then run again and produces an unrelated root key and salt. |
 
@@ -336,8 +343,11 @@ the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
 error as always nil today. The destruction is synchronous; the warning, like that
-of a refused `ByteAccess` release, is logged on another goroutine, best effort,
-with the error itself under `error`.
+of a refused `ByteAccess` release, holds the error itself under `error`. In
+`Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` it is a
+record of the call: it is written after the lock is released and keeps its place
+among the other records. In `Rotate`, `Reset`, `RootKey` and the sealing
+strategies it is logged on another goroutine, best effort.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
@@ -393,11 +403,15 @@ Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, verified)`,
 where `verified` is the highest epoch a root key has verified in this process) →
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
-`HKDFVersion` equal to `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
-barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
-→ on an unsealed barrier only: the blob's `StateMAC` present and 32 bytes long,
-then verified under the loaded root key (`ErrLiveReloadKeyChange`) → the
-load-generation fence → `Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) →
+`HKDFVersion` `HKDFV3` or `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
+barrier the error also matches `ErrLiveReloadKeyChange`) → `Parameters`
+[the record an `HKDFV3` blob must have](#the-record-of-algorithms), and none in
+an `HKDFV2` blob → agreement with the configured `Algorithm`
+→ on an unsealed barrier only: the blob's `StateMAC` present and as long as the
+MAC it names, then verified under the loaded root key (`ErrLiveReloadKeyChange`) → the
+load-generation fence → `Epoch`, `Salt` and the algorithms of every epoch whose
+cipher the barrier holds and the blob still names unchanged
+(`ErrLiveReloadKeyChange`) →
 a blob below the claimed `LoadGeneration` refused by a superseded barrier
 (`*SupersededError`), otherwise re-stamped with the claim and written through the
 `StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
@@ -453,22 +467,88 @@ tell them apart; `IsPlaintextMode()` separates them.
 
 ### Algorithm is a property of the data
 
-`Decrypt` selects the AEAD by **epoch**, not from the header's `algID` byte, and
-under HKDFV2 the algorithm is an HKDF domain separator. A deployment therefore
-uses one algorithm for the life of its data, and nothing in the WAL or a
-snapshot names it in a form a reader can act on. `Initialize` records the choice
-in `SealedRootKey.Algorithm`; `SetSealedRootKey` rejects a mismatch with
-`*AlgorithmMismatchError` naming both. A zero `Algorithm` means "unrecorded" and
-loads under whatever the barrier is configured with.
+`Decrypt` selects the AEAD by **epoch**, never from the header's `algID` byte: a
+frame whose byte differs from the AEAD of its epoch is refused with
+`ErrDecryptionFailed`. The algorithm is also an HKDF domain separator. Nothing in
+the WAL or a snapshot names it in a form a reader can act on. `Initialize`
+records the choice in `SealedRootKey.Algorithm` and, by name and epoch, in
+`SealedRootKey.Parameters`. Today every epoch of a barrier has the same
+algorithms, because nothing changes them after `Initialize`.
 
-**Pin `BarrierConfig.Algorithm`.** The default reads the local CPU, which is a
-trap for any data directory that outlives the host that wrote it.
+**An unset `BarrierConfig.Algorithm` follows the data.** A new barrier uses
+AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
+that differs from the record is refused by `SetSealedRootKey` with
+`*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
+"unrecorded": an `HKDFV2` blob loads under the configured algorithm, and is
+refused with `ErrUnsupportedAlgorithm` when none is configured. An `HKDFV3` blob
+is refused, because its record names an algorithm. `StampSealedStateMAC` writes
+the barrier's algorithm into an `HKDFV2` blob that records none only when the
+barrier's own sealed root key records one.
+
+The marker of the strategy `none` never records an algorithm and is the one
+exception: it loads with none configured. `SealedRootKey.Strategy` is not
+authenticated at that point, so it gives the load and nothing more. `Unseal`
+asks the strategy it is given, and a sealed root key whose field was changed to
+`none` stays sealed.
+
+`Config()` returns the configuration as given, so an unset `Algorithm` reads as
+unset. `Algorithm()` returns the AEAD in force: that of the current epoch after
+`Initialize` or a load, and before both the one a new barrier takes.
+
+### The record of algorithms
+
+`SealedRootKey.Parameters` names what an epoch's key is used with and how it is
+derived, and how the blob itself is authenticated:
+
+```json
+"parameters": {
+  "epochs": [{"from": 1, "aead": "AES-256-GCM", "kdf": "HKDF-SHA-256"}],
+  "state_mac": {"mac": "HMAC-SHA-256", "kdf": "HKDF-SHA-256"}
+}
+```
+
+An entry of `epochs` holds from its epoch up to the next entry, so a rotation
+that keeps the algorithms adds none. A purge drops an entry no known epoch uses
+any more. In memory each epoch is derived and opened with its own entry.
+
+Names are matched exactly against closed lists in the build:
+
+| Field | Names |
+|---|---|
+| `aead` | `SymmetricAlgorithm.String()` of an algorithm of the build |
+| `kdf` | `HKDF-SHA-256` |
+| `mac` | `HMAC-SHA-256` |
+
+`SetSealedRootKey` checks the record before the strategy, the `AEADProvider` or
+a derivation is called:
+
+- a name outside the lists is an `*UnsupportedParameterError` with the kind and
+  the name; it matches `ErrUnsupportedAlgorithm`
+- an AEAD FIPS mode does not allow is `ErrAlgorithmNotFIPSApproved`
+- `ErrInvalidSealedParameters` is the answer to a record with no entry, with
+  entries not in ascending order, with a first entry above the lowest known
+  epoch, with two equal neighbours, with an entry that covers no known epoch, or
+  with a last entry that does not name the AEAD of `Algorithm`; when the build
+  or the mode does not allow `Algorithm` itself, the error also matches the one
+  for that
+- `ErrInvalidSealedParameters` is also the answer to an `HKDFV3` blob without a
+  record or with the strategy `none`, and to an `HKDFV2` blob with a record.
+  `HKDFVersion` alone decides which form is read
+- a configured algorithm is compared with a record that passed these checks, so
+  an unknown name is reported by that name, whatever `Algorithm` holds
+
+The record is plaintext, like every field beside `Ciphertext`, and is trusted
+only once `Unseal` has verified the `StateMAC`, which covers it: a blob with a
+changed name never verifies, and no epoch key is derived from it.
+
+The marker of the strategy `none` has no record: it holds no key, and it keeps
+`HKDFV2`.
 
 ### HKDF info layout
 
 | Version | Length | Layout |
 |---|---|---|
-| `HKDFV2` = 2 | 38 | `prefix:20 ‖ deploymentID:8 ‖ epoch:8 ‖ algID:1 ‖ keyLen:1` |
+| `HKDFV2` = 2, `HKDFV3` = 3 | 38 | `prefix:20 ‖ deploymentID:8 ‖ epoch:8 ‖ algID:1 ‖ keyLen:1` |
 
 `prefix` is the 20 ASCII bytes `quicraft/barrier/v1/`, a fixed string unrelated
 to `HKDFVersion`. `deploymentID` and `epoch` are big-endian.
@@ -479,9 +559,28 @@ DEK, and ChaCha20-Poly1305 and AES-256-GCM share a key outright, so the
 unauthenticated `algID` header byte could select a key that is a prefix of
 another. The suffix makes an algorithm change yield unrelated keys.
 
-`Initialize` always stamps `HKDFV2`. `SetSealedRootKey` rejects every other value
+The two versions differ in the sealed root key, not in the derivation: `HKDFV3`
+has the record of algorithms and `HKDFV2` has none. An epoch's key has the same
+bytes under both, so data written before the record existed stays readable.
+
+The write that claims the load generation turns `HKDFV2` into `HKDFV3`. Only an
+unseal that gives the barrier a software epoch key makes that claim, and it
+writes only with a `StatePersister`. A delegated unseal keeps the form it read.
+
+One rule, `writesCurrentFormLocked`, decides the form for every writer: the
+claim, a rotation, a purge and a live reload that carries the claim on. A blob in
+`HKDFV3` stays in it. An `HKDFV2` blob takes the new form only with a
+`StatePersister`, on a barrier that is not delegated, and when an `Algorithm` is
+recorded. An `Algorithm` of 0 is not proven by an unseal: the root key opens
+under any configured algorithm, and only a frame shows a wrong one. A record of
+the configured algorithm would then refuse the right one, so the blob keeps its
+form and its 0.
+
+A live reload of the claimed load generation in `HKDFV2` carries the claim on, as
+one of a lower generation does, so that the next write has the claimed form.
+
+`Initialize` stamps `HKDFV3`, except in the marker of the strategy `none`. `SetSealedRootKey` rejects a value that is neither
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
-version applies to every epoch of a barrier; there is no per-epoch mixing. The
 remedy for a refused blob is to restore the genuine sealed state, or to unseal
 it with the build that wrote it. Wipe and reseal only a format this build does
 not read, and only with a verified backup.
@@ -542,13 +641,15 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
 | `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
-| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or `HKDFVersion`; seal the barrier first |
-| `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
+| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of an epoch whose cipher the barrier holds and the blob still names; seal the barrier first |
+| `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
+| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier, or names one for which the barrier has neither a record nor a cipher |
+| `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
 | `ErrPlaintextTooLarge` | frame exceeds the algorithm's maximum message size |
 | `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently, and so does a live reload of a blob below the barrier's claim |
-| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not 32 bytes long, or one that does not verify |
+| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not as long as the MAC it names (32 bytes for HMAC-SHA-256), or one that does not verify |
 | `ErrSealedEpochRollback` | blob `Epoch` below the effective floor |
 | `ErrTooManyKnownEpochs` | `KnownEpochs` exceeds `MaxKnownEpochs` |
 | `ErrKnownEpochAboveCurrent` | `KnownEpochs` names an epoch above `Epoch` |
@@ -603,7 +704,8 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **Nonce reuse** returns the error and the ciphertext never reaches the caller.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
-- **A `StateMAC` that is missing or not 32 bytes long** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
+- **A `StateMAC` that is missing or has the wrong length** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
+  The length is that of the MAC the blob names: 32 bytes for HMAC-SHA-256.
   A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
   the tag; an unsealed one checks it before it adopts anything and refuses a
   blob without a tag of that length, before it opens the root key, with
@@ -620,7 +722,7 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 The one path that fails open without configuration: FIPS detection is
 environmental, so `FIPSEnabled() == false` means either "not requested" or
 "requested but this binary has no module", and the second quietly wraps the
-root key with Argon2id and may encrypt with ChaCha20-Poly1305. `RequireFIPS`
+root key with Argon2id and accepts ChaCha20-Poly1305. `RequireFIPS`
 turns that into a refusal. Set it if you need FIPS.
 
 ## 4. Configuration
@@ -630,7 +732,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `Algorithm` | `SymmetricAlgorithm` | `SelectOptimalAlgorithm(false)` via `DefaultBarrierConfig`; reads the local CPU | **Pin it.** See §2. |
+| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
@@ -699,16 +801,15 @@ backup.
 needs the module itself, so setting the `GOFIPS140` variable at run time does not
 satisfy it. `FIPSEnabled()` constrains the KDF
 (`DefaultKDFVersion` selects PBKDF2-SHA256, `DeriveKey` refuses Argon2id) and
-the data-path cipher (`SelectOptimalAlgorithm` returns AES-256-GCM
-unconditionally, `Validate` rejects the ChaCha20 family with
-`ErrAlgorithmNotFIPSApproved`).
+the data-path cipher (`Validate`, and `SetSealedRootKey` for a recorded
+algorithm, reject the ChaCha20 family with `ErrAlgorithmNotFIPSApproved`).
 
 A FIPS build (`-tags fips`) is the stronger form: the non-approved algorithms
 are not compiled in at all:
 
 | Removed | File | Effect |
 |---|---|---|
-| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm`; `SelectOptimalAlgorithm` falls back to AES-256-GCM on a CPU without AES-NI |
+| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm` |
 | Argon2id (and `x/crypto/argon2`) | `pkg/seal/kdf_argon2.go` | absent from `kdfDispatchers`; `DeriveKey(…, KDFArgon2id, …)` returns `ErrKDFUnsupportedVersion`; `DefaultKDFVersion` returns `KDFPbkdf2SHA256` whatever `GOFIPS140` says |
 
 The wire identifiers `AlgChaCha20Poly1305`, `AlgXChaCha20Poly1305` and
@@ -789,11 +890,12 @@ type SealedRootKey struct {
     Metadata    []byte              // strategy-specific; for StrategyPassphrase [0] is the KDF version
     KnownEpochs []uint64            // ascending, for DEK re-derivation
     KDFVersion  int                 // informational, NOT MACed; unseal reads Metadata[0]
-    HKDFVersion HKDFVersion         // HKDFV2; any other value is refused
-    Algorithm   SymmetricAlgorithm
+    HKDFVersion HKDFVersion         // HKDFV3, or HKDFV2 without Parameters
+    Algorithm   SymmetricAlgorithm  // the AEAD of the current epoch
+    Parameters  *Parameters         // the algorithms of every epoch and of StateMAC
 
     LoadGeneration uint64
-    StateMAC       []byte           // HMAC-SHA256 over the covered fields
+    StateMAC       []byte           // over the covered fields, Parameters included
 
     FailedAttempts     int64        // backoff, persisted on change, NOT MACed
     LastFailedUnixNano int64        // NOT MACed
@@ -1010,24 +1112,43 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 
 `Decrypt` failures are returned, not logged.
 
-`Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their records after
-the write lock is released, in order, before they return. `Rotate` and `Reset`
-write theirs on another goroutine, in order and best effort; so do the three
-calls above when embedder code panics in them. In all of them the handler may use
-the barrier, and its panic does not reach the caller. The exceptions are the two
-errors about the AAD support of a delegated encryptor (the failed probe, and
-`RequireContextAAD` on a barrier that cannot bind): `Unseal` writes them with the
-lock held, as `Initialize` and `Seal` write their setup and lifecycle records.
+`Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` write
+their records after the write lock is released, in order, before they return.
+`Rotate` and `Reset` write theirs on another goroutine, in order and best effort;
+so do the five calls above when embedder code panics in them, and `RootKey` for
+the warning about a refused release. In all of them the handler may use the
+barrier, and its panic does not reach the caller.
+
+A handler may call any method of the barrier, also one that writes records of its
+own. The records of `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
+`SetSealedRootKey` reach the handler before the nested call returns. A handler
+that holds a lock of its own during `Handle` must therefore not call one of these
+methods while it holds that lock.
+
+An error passed in as a value reaches the handler unchanged, so `ReplaceAttr` can
+recognise it by type, and no method of the error is called for a level that is
+not enabled. For the records marked "one at a time" below, a barrier writes one
+such record, or builds one text of a returned error, at a time, so two calls that
+hold the same error do not run its `Error` or `LogValue` method at once. A call
+that waits longer than a second for its turn, for example because the handler
+called the barrier from inside such a record, writes the record with the type of
+the error in place of the error. The barrier asks the handler `Enabled` once for
+such a record and gives the record to that handler.
+
+The turn ends when `Handle` returns. A handler that keeps such a record and
+formats it later must format the error before `Handle` returns, or serialise the
+later access to the error itself.
 
 How a record of these calls holds an error:
 
 | Field | Records |
 |---|---|
 | `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
-| `error`, the text, or the `slog.LogValuer` form of an error that has one | unseal backoff state was not persisted |
-| `open_error`, the same form | sealed root key was claimed by another loader |
-| `error`, the error itself | locked memory release was refused or ran without a wipe; sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
-| `panic`, the value itself | the verified epoch hook panicked while the panic of a tracker is passed on |
+| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form, with the members of a group resolved at any depth, and stays reachable with `errors.As`; the text of the cause is made once for the record, when the first output formats the error, and every output gets that text; `(logged form not resolved further)` stands for a member that leads back to itself through a pointer, a channel or a group, or that more than 100 nested `LogValue` calls lead to; a pointer to a type without a size, and a value of any other type, has the limit of 100 calls only; after the first such member the barrier makes at most 1000 more `LogValue` calls for that record); in the methods of the barrier, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `open_error`, the error itself, one at a time | sealed root key was claimed by another loader |
+| `error`, the error itself | locked memory release was refused or ran without a wipe, in a software sealing strategy |
+| `panic`, the value itself, one at a time | the verified epoch hook panicked while the panic of a tracker is passed on |
+| `cause`, the text of `ErrInvocationBudgetUnknown` | AEAD invocation budget for the current epoch is unrecoverable after restart |
 
 The caller gets most of the errors named by type, with their text. The errors of
 a tracker, and of the rotation `Unseal` forced, are not returned.

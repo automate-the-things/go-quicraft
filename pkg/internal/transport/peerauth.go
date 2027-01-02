@@ -20,12 +20,30 @@ package transport
 // exported authenticators of RFC 9261. The messages travel in the frame of
 // the first version (peerproof.go) under PeerAuthenticatorVersion. The
 // transport carries them and never reads them.
+//
+// The order, on the connection's first stream (Design 3 of the plan):
+//
+//	dialer                              acceptor
+//	Begin, Request
+//	                 request ->
+//	                                    Begin, Request
+//	                 <- request
+//	Authenticate
+//	                 authenticator ->
+//	                                    Verify, Authenticate
+//	                 <- authenticator
+//	Verify
+//
+// The acceptor checks the dialer before it makes anything the dialer could
+// use, so a refused dialer gets no authenticator.
 
 import (
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+
+	"github.com/quic-go/quic-go"
 )
 
 const (
@@ -45,6 +63,10 @@ const (
 // errPeerAuthNoLocalCertificate refuses a connection whose TLS state does not
 // name the certificate this end presented.
 var errPeerAuthNoLocalCertificate = errors.New("transport: the TLS state names no local certificate")
+
+// errPeerAuthNotBegun is the failure of a hook whose Begin returned neither an
+// authentication nor an error.
+var errPeerAuthNotBegun = errors.New("transport: the peer authenticator began no authentication")
 
 // PeerAuthenticator is the host's peer-verification hook of the second
 // version. Implementations must be safe for concurrent use and should return
@@ -103,4 +125,205 @@ func peerConnectionFor(remote string, state tls.ConnectionState, dialer bool) (P
 		}
 	}
 	return PeerConnection{Dialer: dialer, TLS: state}, nil
+}
+
+// authenticatePeerOutbound runs the dialer's side of the second version on
+// conn, whose handshake is complete. ctx bounds every wait, hook calls
+// included. A non-nil error is a *PeerVerificationError, or
+// errPeerProofConnLost when the connection itself ended during the exchange;
+// either way the caller hands out no stream on conn.
+func authenticatePeerOutbound(ctx context.Context, conn *quic.Conn, a PeerAuthenticator, w WireWindow) error {
+	x := &peerExchange{ctx: ctx, conn: conn, win: w}
+	pc, err := x.connection()
+	if err != nil {
+		return err
+	}
+	auth, request, err := x.begin(a, pc)
+	if err != nil {
+		return err
+	}
+	release, err := x.open()
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := x.send(MaxPeerRequestSize, request); err != nil {
+		return err
+	}
+	peerRequest, err := x.receive(MaxPeerRequestSize)
+	if err != nil {
+		return err
+	}
+	if err := x.authenticate(auth, peerRequest); err != nil {
+		return err
+	}
+	return x.finish(func() error { return x.verify(auth) })
+}
+
+// authenticatePeerInbound runs the acceptor's side of the second version on
+// conn. It waits for the handshake to complete before it sends anything or
+// calls the hook, and calls the hook only once the dialer's request has
+// arrived, so a peer of another version costs no hook call. It answers that
+// request only after the dialer's authenticator has passed. ctx and the error
+// are those of authenticatePeerOutbound; on an error the caller reads no other
+// stream of conn.
+func authenticatePeerInbound(ctx context.Context, conn *quic.Conn, a PeerAuthenticator, w WireWindow) error {
+	x := &peerExchange{ctx: ctx, conn: conn, inbound: true, win: w}
+	if err := x.handshake(); err != nil {
+		return err
+	}
+	pc, err := x.connection()
+	if err != nil {
+		return err
+	}
+	release, err := x.open()
+	if err != nil {
+		return err
+	}
+	defer release()
+	peerRequest, err := x.receive(MaxPeerRequestSize)
+	if err != nil {
+		return err
+	}
+	auth, request, err := x.begin(a, pc)
+	if err != nil {
+		return err
+	}
+	if err := x.send(MaxPeerRequestSize, request); err != nil {
+		return err
+	}
+	if err := x.verify(auth); err != nil {
+		return err
+	}
+	if err := x.authenticate(auth, peerRequest); err != nil {
+		return err
+	}
+	return x.finish(nil)
+}
+
+// send writes one frame of the second version carrying msg, 1 to limit bytes.
+func (x *peerExchange) send(limit uint32, msg []byte) error {
+	return x.sent(writePeerFrame(x.stream, x.win, PeerAuthenticatorVersion, limit, msg))
+}
+
+// receive reads one frame of the second version and returns its message, at
+// most limit bytes.
+func (x *peerExchange) receive(limit uint32) ([]byte, error) {
+	msg, err := readPeerFrame(x.stream, x.win, PeerAuthenticatorVersion, limit)
+	if err != nil {
+		return nil, x.fail(PeerVerificationNoProof, err)
+	}
+	return msg, nil
+}
+
+// connection returns what the hook is told about the connection.
+func (x *peerExchange) connection() (PeerConnection, error) {
+	pc, err := peerConnectionFor(x.conn.RemoteAddr().String(), x.conn.ConnectionState().TLS, !x.inbound)
+	if err != nil {
+		return PeerConnection{}, x.fail(PeerVerificationNoBinding, errors.Unwrap(err))
+	}
+	return pc, nil
+}
+
+// begin starts a's authentication of the connection pc describes and returns
+// it with the request this end sends.
+func (x *peerExchange) begin(a PeerAuthenticator, pc PeerConnection) (PeerAuthentication, []byte, error) {
+	var auth PeerAuthentication
+	if err := x.hook("begin", PeerVerificationProveFailed, func() (err error) {
+		if auth, err = a.Begin(x.ctx, pc); err == nil && auth == nil {
+			err = errPeerAuthNotBegun
+		}
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
+	request, err := x.message("request", func() ([]byte, error) { return auth.Request(x.ctx) })
+	if err != nil {
+		return nil, nil, err
+	}
+	return auth, request, nil
+}
+
+// authenticate answers the peer's request with this end's authenticator.
+func (x *peerExchange) authenticate(auth PeerAuthentication, request []byte) error {
+	authenticator, err := x.message("authenticate", func() ([]byte, error) { return auth.Authenticate(x.ctx, request) })
+	if err != nil {
+		return err
+	}
+	return x.send(MaxPeerAuthenticatorSize, authenticator)
+}
+
+// verify reads the peer's authenticator and has the hook check it.
+func (x *peerExchange) verify(auth PeerAuthentication) error {
+	authenticator, err := x.receive(MaxPeerAuthenticatorSize)
+	if err != nil {
+		return err
+	}
+	return x.hook("verify", PeerVerificationHookRefused, func() error { return auth.Verify(x.ctx, authenticator) })
+}
+
+// boundedPeerAuthenticator passes each call to a, and to the authentications
+// it begins, while it holds one of slots.
+type boundedPeerAuthenticator struct {
+	a     PeerAuthenticator
+	slots peerHookSlots
+}
+
+// boundPeerAuthenticator returns a bounded at n outstanding calls, those of
+// its authentications included, or nil for a nil a.
+func boundPeerAuthenticator(a PeerAuthenticator, n int) PeerAuthenticator {
+	if a == nil {
+		return nil
+	}
+	return &boundedPeerAuthenticator{a: a, slots: make(peerHookSlots, n)}
+}
+
+// Begin calls a.Begin while holding a slot.
+func (b *boundedPeerAuthenticator) Begin(ctx context.Context, conn PeerConnection) (PeerAuthentication, error) {
+	if err := b.slots.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.slots.release()
+	auth, err := b.a.Begin(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if auth == nil {
+		return nil, errPeerAuthNotBegun
+	}
+	return &boundedPeerAuthentication{auth: auth, slots: b.slots}, nil
+}
+
+// boundedPeerAuthentication is one authentication of a
+// boundedPeerAuthenticator, whose slots it shares.
+type boundedPeerAuthentication struct {
+	auth  PeerAuthentication
+	slots peerHookSlots
+}
+
+// Request calls auth.Request while holding a slot.
+func (b *boundedPeerAuthentication) Request(ctx context.Context) ([]byte, error) {
+	if err := b.slots.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.slots.release()
+	return b.auth.Request(ctx)
+}
+
+// Authenticate calls auth.Authenticate while holding a slot.
+func (b *boundedPeerAuthentication) Authenticate(ctx context.Context, request []byte) ([]byte, error) {
+	if err := b.slots.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.slots.release()
+	return b.auth.Authenticate(ctx, request)
+}
+
+// Verify calls auth.Verify while holding a slot.
+func (b *boundedPeerAuthentication) Verify(ctx context.Context, authenticator []byte) error {
+	if err := b.slots.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.slots.release()
+	return b.auth.Verify(ctx, authenticator)
 }

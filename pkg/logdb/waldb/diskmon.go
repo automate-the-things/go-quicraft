@@ -305,18 +305,22 @@ func (dm *DiskMonitor) drain() {
 	dm.notifyMu.Unlock()
 }
 
-// runCallback runs fn and, should it panic, clears the draining mark so the
-// monitor's later callbacks are not silently dropped.
+// runCallback runs fn and, should it end by a panic or by runtime.Goexit,
+// clears the draining mark on the way out: drain's loop is gone then, and with
+// the mark left set the monitor's later callbacks would be queued and never
+// run. The callbacks still queued stay queued for the next drain. A panic is
+// not recovered, so it reaches the caller that took the sample.
 func (dm *DiskMonitor) runCallback(fn func()) {
+	returned := false
 	defer func() {
-		if r := recover(); r != nil {
+		if !returned {
 			dm.notifyMu.Lock()
 			dm.draining = false
 			dm.notifyMu.Unlock()
-			panic(r)
 		}
 	}()
 	fn()
+	returned = true
 }
 
 // enqueue queues the callbacks of one sample. It is called under mu, so the

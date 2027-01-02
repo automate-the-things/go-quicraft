@@ -416,6 +416,17 @@ func rotateWithLogs(t *testing.T, b *Barrier) (rotateOutcome, string) {
 // handler. It returns as rotateWithHandler does.
 func callWithHandler(t *testing.T, h slog.Handler, call func() (uint64, error)) rotateOutcome {
 	t.Helper()
+	return callWithHandlerAt(t, h, call, func() {})
+}
+
+// callWithHandlerAt is callWithHandler that runs atReturn, on the goroutine of
+// call, at the moment call returns: before the text of its error is asked for and
+// before the contained diagnostics are waited for.
+func callWithHandlerAt(t *testing.T, h slog.Handler, call func() (uint64, error), atReturn func()) rotateOutcome {
+	t.Helper()
+	// A Rotate or Reset that prepared the barrier writes its records on another
+	// goroutine; h must not get them.
+	drainContained(t)
 	prev := slog.Default()
 	// SetDefault also points the log package at the new handler, and setting the
 	// previous logger again does not undo that.
@@ -434,25 +445,32 @@ func callWithHandler(t *testing.T, h slog.Handler, call func() (uint64, error)) 
 			out.panicked = recover()
 			ended <- out
 		}()
-		if out.epoch, out.err = call(); out.err != nil {
+		out.epoch, out.err = call()
+		atReturn()
+		if out.err != nil {
 			out.text = out.err.Error()
 		}
 	}()
-	const wait = 10 * time.Second
 	var out rotateOutcome
 	select {
 	case out = <-ended:
-	case <-time.After(wait):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the call did not end while the log handler ran")
 	}
+	drainContained(t)
+	return out
+}
+
+// drainContained returns once every record queued so far is written.
+func drainContained(t *testing.T) {
+	t.Helper()
 	drained := make(chan struct{})
 	supervise.LogContained(func() { close(drained) })
 	select {
 	case <-drained:
-	case <-time.After(wait):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the contained diagnostics were not handled")
 	}
-	return out
 }
 
 // TestLogHandlerCannotChangeHowARotationEnds pins that the diagnostic of a
@@ -704,7 +722,7 @@ func TestHookFailureIsFormattedByTheCaller(t *testing.T) {
 
 // rotateWithHookError returns how Rotate ends on a new barrier whose verified
 // epoch hook returns errHook, and that barrier.
-func rotateWithHookError(t *testing.T, errHook error) (*Barrier, rotateOutcome) {
+func rotateWithHookError(t *testing.T, errHook error, atReturn func()) (*Barrier, rotateOutcome) {
 	t.Helper()
 	s := testStrategy(t)
 	t.Cleanup(func() { _ = s.Close() })
@@ -714,7 +732,9 @@ func rotateWithHookError(t *testing.T, errHook error) (*Barrier, rotateOutcome) 
 	if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	out, _ := rotateWithLogs(t, b)
+	out := callWithHandlerAt(t, slog.DiscardHandler, func() (uint64, error) {
+		return b.Rotate(context.Background())
+	}, atReturn)
 	return b, out
 }
 
@@ -723,7 +743,11 @@ func rotateWithHookError(t *testing.T, errHook error) (*Barrier, rotateOutcome) 
 // that error.
 func TestHookErrorIsReadByManyGoroutines(t *testing.T) {
 	errHook := &lazyError{}
-	_, out := rotateWithHookError(t, errHook)
+	formatted := 0
+	_, out := rotateWithHookError(t, errHook, func() { formatted = errHook.calls })
+	if formatted != 1 {
+		t.Fatalf("the hook's error was formatted %d time(s) when Rotate returned, want 1", formatted)
+	}
 	if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
 		t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
 	}
@@ -767,7 +791,7 @@ func TestHookErrorThatPanicsKeepsTheRotation(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			errHook := &panickingError{c.value}
-			b, out := rotateWithHookError(t, errHook)
+			b, out := rotateWithHookError(t, errHook, func() {})
 			var got *panickingError
 			if out.panicked != nil || out.epoch != 2 || !errors.As(out.err, &got) || got != errHook {
 				t.Fatalf("Rotate ended with epoch %d and panic %v, want epoch 2 with the hook's error", out.epoch, out.panicked)
@@ -1233,7 +1257,7 @@ func TestReloadOfAnotherHKDFVersionNamesTheKeyChange(t *testing.T) {
 
 	reload := func(b *Barrier, blob *SealedRootKey, wantKeyChange bool) {
 		t.Helper()
-		for _, v := range []HKDFVersion{0, 1, currentHKDFVersion + 1} {
+		for _, v := range []HKDFVersion{0, 1, sealedRootKeyVersion + 1} {
 			before := viewForReload(b)
 			changed := cloneSealedRootKey(blob)
 			changed.HKDFVersion = v
