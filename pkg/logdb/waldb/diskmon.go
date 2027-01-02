@@ -319,28 +319,37 @@ func (dm *DiskMonitor) runPending() {
 // After a Goexit the callbacks still queued run here, on the ending goroutine:
 // no later sample may come to run them.
 //
-// A panic clears the draining mark, or the monitor's later callbacks would be
-// queued and never run, and goes on with its own value to the caller that runs
-// the drain. That need not be the caller whose sample queued fn: a sample that
-// finds a drain at work queues its callbacks and returns. The callbacks still
-// queued stay queued for the next drain.
+// A panic, with any value, clears the draining mark, or the monitor's later
+// callbacks would be queued and never run, and goes on with its own value to
+// the caller that runs the drain. That need not be the caller whose sample
+// queued fn: a sample that finds a drain at work queues its callbacks and
+// returns. The callbacks still queued stay queued for the next drain.
 func (dm *DiskMonitor) runCallback(fn func()) {
-	returned := false
+	var value any
+	returned, panicked := false, false
 	defer func() {
-		if returned {
-			return
-		}
-		// recover returns nil for a Goexit, and never for a panic.
-		if r := recover(); r != nil {
+		switch {
+		case returned:
+		case panicked || value != nil:
+			// A value without panicked is a panic raised while a Goexit was
+			// already ending the goroutine.
 			dm.notifyMu.Lock()
 			dm.draining = false
 			dm.notifyMu.Unlock()
-			panic(r)
+			panic(value)
+		default:
+			dm.runPending()
 		}
-		dm.runPending()
 	}()
-	fn()
-	returned = true
+	func() {
+		defer func() { value = recover() }()
+		fn()
+		returned = true
+	}()
+	// The call above returns after a recovered panic and never after a Goexit.
+	// The value cannot tell them apart: with GODEBUG=panicnil=1 recover
+	// returns nil for panic(nil) too.
+	panicked = !returned
 }
 
 // enqueue queues the callbacks of one sample. It is called under mu, so the
