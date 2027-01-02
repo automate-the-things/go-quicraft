@@ -482,7 +482,8 @@ that differs from the record is refused by `SetSealedRootKey` with
 "unrecorded": an `HKDFV2` blob loads under the configured algorithm, and is
 refused with `ErrUnsupportedAlgorithm` when none is configured. An `HKDFV3` blob
 is refused, because its record names an algorithm. `StampSealedStateMAC` writes
-the barrier's algorithm into an `HKDFV2` blob that records none.
+the barrier's algorithm into an `HKDFV2` blob that records none only when the
+barrier's own sealed root key records one.
 
 The marker of the strategy `none` never records an algorithm and is the one
 exception: it loads with none configured. `SealedRootKey.Strategy` is not
@@ -565,6 +566,18 @@ bytes under both, so data written before the record existed stays readable.
 The write that claims the load generation turns `HKDFV2` into `HKDFV3`. Only an
 unseal that gives the barrier a software epoch key makes that claim, and it
 writes only with a `StatePersister`. A delegated unseal keeps the form it read.
+
+One rule, `writesCurrentFormLocked`, decides the form for every writer: the
+claim, a rotation, a purge and a live reload that carries the claim on. A blob in
+`HKDFV3` stays in it. An `HKDFV2` blob takes the new form only with a
+`StatePersister`, on a barrier that is not delegated, and when an `Algorithm` is
+recorded. An `Algorithm` of 0 is not proven by an unseal: the root key opens
+under any configured algorithm, and only a frame shows a wrong one. A record of
+the configured algorithm would then refuse the right one, so the blob keeps its
+form and its 0.
+
+A live reload of the claimed load generation in `HKDFV2` carries the claim on, as
+one of a lower generation does, so that the next write has the claimed form.
 
 `Initialize` stamps `HKDFV3`, except in the marker of the strategy `none`. `SetSealedRootKey` rejects a value that is neither
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
@@ -1131,7 +1144,7 @@ How a record of these calls holds an error:
 | Field | Records |
 |---|---|
 | `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
-| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form, with the members of a group resolved, and stays reachable with `errors.As`; `(logged form not resolved further)` stands for a member that leads back to itself or that more than 100 nested `LogValue` calls lead to; after the first such member the barrier makes at most 1000 more `LogValue` calls for that record); in the methods of the barrier, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `error`, the error itself, one at a time | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (an `*AADBindingProbeError`; a cause with a `slog.LogValuer` form shows that form, with the members of a group resolved at any depth, and stays reachable with `errors.As`; the text of the cause is made once for the record, when the first output formats the error, and every output gets that text; `(logged form not resolved further)` stands for a member that leads back to itself through a pointer, a channel or a group, or that more than 100 nested `LogValue` calls lead to; a pointer to a type without a size, and a value of any other type, has the limit of 100 calls only; after the first such member the barrier makes at most 1000 more `LogValue` calls for that record); in the methods of the barrier, locked memory release was refused or ran without a wipe, and sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
 | `open_error`, the error itself, one at a time | sealed root key was claimed by another loader |
 | `error`, the error itself | locked memory release was refused or ran without a wipe, in a software sealing strategy |
 | `panic`, the value itself, one at a time | the verified epoch hook panicked while the panic of a tracker is passed on |

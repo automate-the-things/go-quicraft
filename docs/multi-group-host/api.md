@@ -1756,9 +1756,10 @@ call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
 `not leader` elsewhere, including on a paused replica, on a failed one and on
 one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
-the same state structured. On a failed replica `DiagRaftState` keeps the last
-state published before the failure. A failed replica publishes nothing more, so
-when none was published before, it stays at `(diagnostics warming up)`.
+the same state structured. On a failed replica, `DiagRaftState` returns the last
+snapshot the step worker published. That snapshot can come from a tick already
+in flight when the failure latch tripped. Until a snapshot has been published,
+it returns `(diagnostics warming up)`.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While

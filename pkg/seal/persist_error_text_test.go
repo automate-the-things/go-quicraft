@@ -510,16 +510,43 @@ func TestDisabledLevelCallsNoMethodOfTheError(t *testing.T) {
 
 // firstAskedHandler admits a record of level only at the first question for that
 // level, and keeps the records of the level it is given. Other levels are off.
-// Before it admits the record it makes another handler the process's one, which
-// counts the records of level that reach it in elsewhere.
+// Before it admits the record it makes a laterHandler the process's one.
 type firstAskedHandler struct {
 	level slog.Level
 
-	mu        sync.Mutex
-	asked     int
-	records   []slog.Record
-	elsewhere int
+	mu      sync.Mutex
+	asked   int
+	records []slog.Record
+	// elsewhere counts the records of level that reach the laterHandler, and
+	// askedElsewhere the questions for level it gets.
+	elsewhere      int
+	askedElsewhere int
 }
+
+// laterHandler is the handler that first installs. It admits every record and
+// counts in first.
+type laterHandler struct{ first *firstAskedHandler }
+
+func (h laterHandler) Enabled(_ context.Context, level slog.Level) bool {
+	if level == h.first.level {
+		h.first.mu.Lock()
+		defer h.first.mu.Unlock()
+		h.first.askedElsewhere++
+	}
+	return true
+}
+
+func (h laterHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == h.first.level {
+		h.first.mu.Lock()
+		defer h.first.mu.Unlock()
+		h.first.elsewhere++
+	}
+	return nil
+}
+
+func (h laterHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h laterHandler) WithGroup(string) slog.Handler      { return h }
 
 func (h *firstAskedHandler) Enabled(_ context.Context, level slog.Level) bool {
 	if level != h.level {
@@ -531,11 +558,7 @@ func (h *firstAskedHandler) Enabled(_ context.Context, level slog.Level) bool {
 	h.mu.Unlock()
 	if first {
 		// callWithHandler sets the handler of before the call again.
-		slog.SetDefault(slog.New(levelHandler{Handler: slog.DiscardHandler, level: h.level, onRecord: func(slog.Record) {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			h.elsewhere++
-		}}))
+		slog.SetDefault(slog.New(laterHandler{h}))
 	}
 	return first
 }
@@ -551,7 +574,7 @@ func (h *firstAskedHandler) Handle(_ context.Context, r slog.Record) error {
 }
 
 // wantOne checks that h was asked once and got one record, that the handler
-// installed meanwhile got none, that the record has the level of h and message,
+// installed meanwhile was not asked and got none, that the record has the level of h and message,
 // and that source, a function of this package, is its source position.
 func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
 	t.Helper()
@@ -560,8 +583,9 @@ func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
 	if h.asked != 1 || len(h.records) != 1 {
 		t.Fatalf("the handler was asked %d time(s) and got %d record(s), want 1 and 1", h.asked, len(h.records))
 	}
-	if h.elsewhere != 0 {
-		t.Errorf("the handler installed after the question got %d record(s), want none", h.elsewhere)
+	if h.askedElsewhere != 0 || h.elsewhere != 0 {
+		t.Errorf("the handler installed after the question was asked %d time(s) and got %d record(s), want neither",
+			h.askedElsewhere, h.elsewhere)
 	}
 	r := h.records[0]
 	if r.Level != h.level || !strings.Contains(r.Message, message) || r.Time.IsZero() {
