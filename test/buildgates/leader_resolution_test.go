@@ -715,8 +715,8 @@ func pendingSiteFor(c directCall, table []pendingSite, seen []int) int {
 // goroutine — which resolves the leader at the point of use and retries ONLY
 // the not-leader rejection, the refusal of a leader that is handing the shard to
 // another replica (ErrTransferInProgress) and that of a leader which has not yet
-// committed in its term (ErrReadIndexNotReady). Re-issuing a refused read is always safe: a read
-// that was refused was never answered.
+// committed in its term (ErrReadIndexNotReady). Re-issuing a refused read is
+// always safe: a read that was refused was never answered.
 //
 // If the addressed replica IS the subject — a deposed incumbent whose refusal
 // is the assertion, a follower whose forwarding is what is under test, the
