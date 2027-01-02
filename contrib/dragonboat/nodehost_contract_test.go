@@ -144,10 +144,16 @@ func contractStepOverran(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// fatalReporter is the part of testing.TB contractStartupStep uses.
+type fatalReporter interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
 // contractStartupStep fails the test when the startup deadline of ctx passed
 // during step. NewNodeHost and StartReplica take no context, so a step that
 // overran is found when it returns.
-func contractStartupStep(ctx context.Context, t *testing.T, step string) {
+func contractStartupStep(ctx context.Context, t fatalReporter, step string) {
 	t.Helper()
 	if err := contractStepOverran(ctx, time.Now()); err != nil {
 		t.Fatalf("cluster startup passed its deadline during %s: %v", step, err)
@@ -164,6 +170,14 @@ type pendingDeadlineContext struct {
 func (c pendingDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
 
 func (pendingDeadlineContext) Err() error { return nil }
+
+// fatalRecorder counts the fatal failures reported to it. Its Fatalf returns,
+// unlike that of a test.
+type fatalRecorder struct{ fatals int }
+
+func (*fatalRecorder) Helper() {}
+
+func (r *fatalRecorder) Fatalf(string, ...any) { r.fatals++ }
 
 // TestContractStartupStep_LateStepIsRefused: the startup check refuses a step
 // that returns at or after the deadline, also while the context does not
@@ -188,6 +202,23 @@ func TestContractStartupStep_LateStepIsRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := contractStepOverran(tc.ctx, tc.now); (err != nil) != tc.refused {
 				t.Fatalf("contractStepOverran = %v, want an error: %t", err, tc.refused)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		deadline time.Time
+		fatals   int
+	}{
+		{"the helper, before the deadline", time.Now().Add(time.Hour), 0},
+		{"the helper, after the deadline", time.Now().Add(-time.Hour), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec fatalRecorder
+			contractStartupStep(pendingDeadlineContext{context.Background(), tc.deadline}, &rec, "a step")
+			if rec.fatals != tc.fatals {
+				t.Fatalf("contractStartupStep reported %d fatal failures, want %d", rec.fatals, tc.fatals)
 			}
 		})
 	}
