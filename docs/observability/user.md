@@ -155,6 +155,11 @@ shard.
 authenticated member forwarded an entry your check refuses. Alert on it if no
 member should send one; the WARN line names the member and its role.
 
+`reason="refused_leader"` also appears only there: your check does not let the
+member lead, and it sent a message of a candidate or a leader, one with a higher
+term, or a snapshot. If the shard has no leader at the same time, the check is
+wrong: it refuses a member that must lead.
+
 ## React to events in code
 
 ```go

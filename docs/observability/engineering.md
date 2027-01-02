@@ -114,7 +114,8 @@ with `waldb.WithMetrics`.
     sender was authorized, because the shard the header names is unverified.
   - `IncUnauthorizedMessageDropped`: `removed_replica`, `removed_identity`,
     `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`,
-    `refused_entry` (one count for each entry, not for each message).
+    `refused_entry` (one count for each entry, not for each message),
+    `refused_leader`.
     `address_mismatch` and `shared_address` are retired and not reallocated.
 - **`LogMemoryMetrics` is optional.** `NewHost` calls `SetLogMemorySource`
   when the LogDB implements `logdb.LogMemoryReporter`, and closing that host

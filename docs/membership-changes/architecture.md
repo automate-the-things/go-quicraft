@@ -167,6 +167,13 @@ key does not.
   check as any other message: the connection must present the identity that the
   committed configuration, a config change pending in this replica's own log, or
   `Config.MemberIdentities` holds for the sender.
+- **Any authenticated member can ask for votes, an observer included.** A voter
+  cannot refuse by role: it may lag behind the change that promoted the
+  candidate, and refusing would leave the shard without a leader. An embedder
+  that trusts its members differently says who may lead with
+  `WithMemberAdmission`. The check stands at the receive gate, outside Raft, so
+  a refused member's term, entries and snapshot never reach it. The price is
+  availability: a check that refuses every electable member stops the shard.
 - **Membership travels inside snapshots**, so importing a snapshot changes who
   this replica believes the cluster is. That is why `ImportSnapshot` is an
   explicit offline operation; see

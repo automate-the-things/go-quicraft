@@ -279,6 +279,35 @@ policy is replicated state and changes only through this call, so every
 replica agrees on which config changes are legal. The new policy must already
 hold for the current membership; reshape the membership first, then tighten.
 
+## Choose which members may lead
+
+By default every authenticated member of a shard can become its leader if it
+wins the votes. To refuse some, give every host of the shard the same check:
+
+```go
+admission := quicraft.MemberAdmission{
+    Leader: func(c quicraft.LeadershipClaim) error {
+        if !mayLead(c.Peer) { // your rule, from the certificate
+            return errors.New("this member may not lead")
+        }
+        return nil
+    },
+}
+host, err := quicraft.NewHost(cfg, quicraft.WithMemberAdmission(admission))
+```
+
+- **It runs on the receive path, for each heartbeat too.** Answer from memory.
+  Do not wait, do no I/O and do not call the host: a slow check holds up the
+  messages behind it.
+- **A wrong check can leave a shard without a leader.** Admit every voter, and
+  admit an observer before you promote it.
+- **Answer from the certificate or from fixed configuration**, not from `Role`
+  alone. A replica that lags still sees the role from before a promotion.
+
+An error, a panic or a `runtime.Goexit` in the check refuses. What is refused is
+counted under `refused_leader`. Details are in
+[`engineering.md`](engineering.md#which-members-may-lead).
+
 ## Check who is in the shard
 
 ```go
@@ -297,6 +326,11 @@ m, err := host.SyncGetShardMembership(ctx, shardID)
 this read on a running single-node shard.
 
 ## Troubleshooting
+
+**A shard has no leader and `refused_leader` rises.** The `Leader` check of
+`WithMemberAdmission` refuses a member that must lead. The rate-limited warning
+names the member, its role and the check's error. Correct the check on every
+host; the shard elects a leader at the next campaign.
 
 **`*StaleConfigChangeError`**: another change landed between your read and
 your write. Re-read `ConfigChangeID` and retry.

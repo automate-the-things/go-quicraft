@@ -140,7 +140,8 @@ type SecurityMetrics interface {
 	//
 	// reason comes from a closed set defined by the message handler:
 	// "removed_replica", "removed_identity", "misrouted", "unknown_member",
-	// "identity_mismatch", "missing_identity". The split is
+	// "identity_mismatch", "missing_identity", "refused_entry",
+	// "refused_leader". The split is
 	// operational, not cosmetic — one aggregate counter cannot tell a rolling
 	// membership change from an attack:
 	//
@@ -157,6 +158,11 @@ type SecurityMetrics interface {
 	//     replica the configuration names. Admission requires one on every
 	//     host with a transport, so this is a configuration written by a
 	//     build that did not; the remedy is wipe and re-bootstrap.
+	//   - "refused_entry" is an entry a member forwarded and the host's
+	//     MemberAdmission.Entry check refused, counted once for each entry.
+	//   - "refused_leader" is a message or a snapshot the host's
+	//     MemberAdmission.Leader check refused. A steady count beside a shard
+	//     without a leader means that the check refuses a member that must lead.
 	//   - "address_mismatch" and "shared_address" are retired label values
 	//     and are not reallocated.
 	IncUnauthorizedMessageDropped(shardID, from uint64, reason string)

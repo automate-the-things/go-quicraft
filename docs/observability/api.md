@@ -54,7 +54,7 @@ methods it cares about.
 |---|---|---|
 | `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` | `shardID` and `to` are 0 for `protocol_violation` |
 | `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting` | `shardID` is 0 when rejected before the sender was authorized |
-| `IncUnauthorizedMessageDropped` | `removed_replica`, `removed_identity`, `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`, `refused_entry` | none |
+| `IncUnauthorizedMessageDropped` | `removed_replica`, `removed_identity`, `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`, `refused_entry`, `refused_leader` | none |
 
 `identity_mismatch` and `removed_identity` are never routine. `unknown_member`
 is the benign config-change window. The meaning of each security reason is in
