@@ -971,7 +971,14 @@ highest-numbered segment anywhere. Tests only.
    begin or finish, so the batch does not return at the next open. One case is
    left: when the rollback of a shard whose segment the batch rotated is
    interrupted, `Close` empties the active segment only, and the next open may
-   replay the batch's records at the end of the segments below it.
+   replay a prefix of the batch from the segments below it.
+
+   That rollback works from the highest segment to the lowest: it empties the
+   active segment and then each one between it and the segment of the checkpoint,
+   every cut with its own fsync, then unlinks the emptied ones and fsyncs the
+   directory, and cuts the segment of the checkpoint last. At every point the
+   log on disk is the one before the batch, followed by a prefix of the batch or
+   by nothing. There is never a hole.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
    absence would skip recovery, start segment IDs at 0, and let the first write

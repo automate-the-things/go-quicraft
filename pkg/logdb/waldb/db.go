@@ -4494,9 +4494,10 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 // later shards from being rolled back here, and Close then makes their cuts.
 // One case stays open: when the interrupted rollback is that of a shard whose
 // segment the batch rotated, Close only empties the active segment, and the
-// next open may replay the batch's records at the end of the segments below it.
-// Close cannot tell whether a directory flush of that rollback had failed, and
-// a cut of the lower segment after one could leave a hole in the log.
+// next open may replay records of the batch from the segments below it, always
+// a prefix of the batch without a hole (see rollbackShard). Close cannot tell
+// how far that rollback came or whether one of its flushes had failed, and a cut
+// of the lower segment after a failed one could leave a hole in the log.
 //
 // The batch's staged epochs are discarded along with the records they belong
 // to — that is the whole point of deferring them to the commit point — EXCEPT
@@ -4595,13 +4596,13 @@ func (db *DB) commitPendingEpochs(pending *[DefaultShardCount]pendingMemUpdates)
 // Rotation case: a write hit ErrSegmentFull mid-batch and rotateSegment
 // installed one or more new segments (the old ones were sync+closed with
 // batch data). DiscardPending with the old checkpoint offsets would truncate
-// the WRONG (new) segment. Instead we work HIGH TO LOW: (1) delete any
-// intermediate segments created entirely from batch data, (2) empty the
-// current active segment, (3) fsync the directory, and only then (4) truncate
-// the checkpoint segment back to its pre-batch durable boundary. This
-// guarantees recovery replays only the pre-batch prefix, and — because the low
-// segment is cut last — that a crash at any point in between leaves a valid
-// prefix rather than a hole. See the ordering note in the body.
+// the WRONG (new) segment. Instead we work HIGH TO LOW: (1) empty the current
+// active segment, (2) empty the intermediate segments, which hold only batch
+// data, from the highest to the lowest, (3) unlink them in the same order and
+// fsync the directory, and only then (4) truncate the checkpoint segment back
+// to its pre-batch durable boundary. Every cut is durable before the next one
+// begins, so a crash at any point in between leaves the pre-batch log followed
+// by a prefix of the batch, or by nothing. See the ordering note in the body.
 func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 	// Begun: close must not run it a second time (see rollbackBatch).
 	ds.pendingRollback = shardCheckpoint{}
@@ -4635,41 +4636,22 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 		return ds.activeSegment.DiscardPending(cp.fileOffset, cp.blockOffset, cp.recordCount)
 	}
 
-	// Rotation occurred. The rollback runs HIGH TO LOW — intermediates deleted,
-	// active segment emptied, directory fsynced, and only then the checkpoint
-	// segment truncated — so that every crash state in between is a valid
-	// prefix of the pre-batch log.
-	//
-	// The reverse order is not: truncating the checkpoint segment first leaves
-	// it ending cleanly at a record boundary with the higher segments still
-	// holding their (fsynced, CRC-valid) batch records, so a crash there is
-	// followed by a recovery that replays the checkpoint segment in full and
-	// then every segment above it — resurrecting the batch records the caller
-	// was told had FAILED, with a hole where the truncated ones were. Crashing
-	// under the order below can only leave batch records in the checkpoint
-	// segment's own tail, which is an ordinary interrupted write and is exactly
-	// what a crash one instruction earlier would have left anyway.
+	// Rotation occurred. The rollback runs HIGH TO LOW, because recovery
+	// accepts a gap in the segment IDs and an empty segment below another one,
+	// and replays whatever is left: batch records in a segment above one that
+	// was already emptied, unlinked or cut would replay with a hole below them.
+	// Each segment is therefore emptied, with its own fsync, before the one
+	// below it is touched. The unlinks come after the last of these, so it does
+	// not matter which of them a crash keeps. Until the checkpoint segment is
+	// cut, batch records can only be left as a prefix of the batch, which is an
+	// ordinary interrupted write.
 	cleanEnd := cp.fileOffset + int64(cp.blockOffset)
-
-	// Delete intermediate segments that contain only batch data.
-	for id := cp.segID + 1; id < ds.activeSegmentID; id++ {
-		name := filepath.Join(ds.dir, segmentFilename(id))
-		if rmErr := ds.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			return &SegmentDiscardError{SegmentID: id, Err: rmErr}
-		}
-		delete(ds.knownSegments, id)
-		// The epoch map is dataMu state; take it for the delete alone so no
-		// lock is held across the Remove above.
-		ds.dataMu.Lock()
-		delete(ds.segmentEpochs, id)
-		ds.dataMu.Unlock()
-	}
 
 	// Empty the current segment (all its content is batch data). It remains
 	// the active segment: a zero-length / all-zero file replays to nothing, so
-	// recovery is correct. Two tolerated side effects: (1) its ID is now
-	// non-contiguous with the checkpoint segment because the intermediates
-	// were deleted — recovery sorts segment IDs, so a gap is fine; (2) the
+	// recovery is correct. Two tolerated side effects: (1) its ID is
+	// non-contiguous with the checkpoint segment once the intermediates are
+	// deleted — recovery sorts segment IDs, so a gap is fine; (2) the
 	// truncation to 0 drops the fallocate reservation, which DiscardPending
 	// re-takes.
 	//
@@ -4690,15 +4672,34 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 		}
 	}
 
-	// Make the segment-file deletions durable BEFORE the checkpoint segment is
-	// cut. Without a directory fsync a crash right after rollback could
-	// resurrect a deleted intermediate segment's directory entry, and recovery
-	// would replay its (CRC-valid) batch records that were supposed to be
-	// discarded — resurrecting writes the caller was told had failed. A
-	// directory-fsync failure here is therefore fail-stop, exactly like the
-	// data-fsync failures in syncSegment/writeRecord: the rollback cannot be
-	// proven durable, so the DB is poisoned and the error is surfaced through
-	// rollbackBatch to the SaveState caller.
+	// Empty the intermediate segments, then unlink them. An ID without a file
+	// holds no record.
+	for above := ds.activeSegmentID; above > cp.segID+1; above-- {
+		if err := truncateClosedSegment(ds, above-1, 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	for above := ds.activeSegmentID; above > cp.segID+1; above-- {
+		id := above - 1
+		name := filepath.Join(ds.dir, segmentFilename(id))
+		if rmErr := ds.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return &SegmentDiscardError{SegmentID: id, Err: rmErr}
+		}
+		delete(ds.knownSegments, id)
+		// The epoch map is dataMu state; take it for the delete alone so no
+		// lock is held across the Remove above.
+		ds.dataMu.Lock()
+		delete(ds.segmentEpochs, id)
+		ds.dataMu.Unlock()
+	}
+
+	// Make the segment-file deletions durable before the checkpoint segment is
+	// cut. The deleted files were emptied durably, so a directory entry that a
+	// crash brings back replays to nothing. A directory-fsync failure is
+	// fail-stop all the same, exactly like the data-fsync failures in
+	// syncSegment/writeRecord: the rollback cannot be proven durable, so the DB
+	// is poisoned and the error is surfaced through rollbackBatch to the
+	// SaveState caller.
 	if err := ds.syncDirFailStop(ds.dir); err != nil {
 		return errors.Join(ErrDBPoisoned, err)
 	}
