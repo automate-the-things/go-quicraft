@@ -4009,7 +4009,8 @@ func syncDirFS(filesystem FS, dir string) error {
 // directory was opened and its flush failed: the kernel may then have dropped
 // the dirty directory state, so no later sync that succeeds proves the changes
 // durable (fsyncgate). poison, when not nil, is called with that error before
-// the directory is closed. The close is deferred: it may fail, panic or end
+// the directory is closed; a flush that ends by a panic or by runtime.Goexit
+// calls it in the same place. The close is deferred: it may fail, panic or end
 // the goroutine, and the DB is stopped by then. An open that fails (or a close
 // after a flush that succeeded) loses no directory state, so it is returned
 // with flushFailed false and without a call of poison; the caller decides
@@ -4265,8 +4266,7 @@ func (db *DB) writeBatchLocked(
 	// written but not provably durable, and a rollback truncation could not be
 	// proven durable either after a failed fsync. Surface the fail-stop to the
 	// caller alongside the underlying cause.
-	if err := syncDirtyShardsLocked(&dirtyShards, dirtyCount); err != nil {
-		db.poison(err)
+	if err := db.syncDirtyShardsLocked(&dirtyShards, dirtyCount); err != nil {
 		// Phase 3 never runs, so the batch's staged epochs would be dropped —
 		// yet its records ARE written and nothing truncates them, so they can
 		// replay on the next start. Retain their DEKs; see commitPendingEpochs.
@@ -4682,11 +4682,16 @@ type shardSyncResult struct {
 // fdatasyncs run concurrently to bound batch latency; each goroutine touches a
 // distinct shard whose lock the caller holds (excluding all other accessors),
 // and the go statement establishes happens-before from the Phase 1 writes, so
-// the concurrent syncs are race-free. No code of the application is called
-// here: each shard's latency is queued (pendingFsync) and SaveState observes
-// it once the batch is settled, and SaveState, not this function, poisons the
-// DB on the error returned.
-func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
+// the concurrent syncs are race-free.
+//
+// The first failed sync poisons the DB as soon as its result arrives: the other
+// syncs may take long, and no writer of another shard may get through
+// meanwhile. The stop logs, so a log handler of the application runs here, in
+// the goroutine of SaveState and after the flag is set; it may end that
+// goroutine. Every other sync is waited for even then, before the caller
+// releases the locks. No metrics collector is called: each shard's latency is
+// queued (pendingFsync) and SaveState observes it once the batch is settled.
+func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
 		for i := range dirtyShards {
@@ -4694,6 +4699,9 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 				d, synced, err := dirtyShards[i].timedSync()
 				if synced {
 					dirtyShards[i].pendingFsync = append(dirtyShards[i].pendingFsync, d)
+				}
+				if err != nil {
+					db.poison(err)
 				}
 				return err
 			}
@@ -4705,8 +4713,7 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 		// The goroutines call no metrics collector and no log handler: a
 		// panic of one would end the process instead of reaching the caller
 		// of SaveState. The result is sent in a defer, so this loop ends even
-		// when a file system ends the goroutine inside the sync. The
-		// latencies are queued here once every result is in.
+		// when a file system ends the goroutine inside the sync.
 		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
@@ -4717,18 +4724,25 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 				}(dirtyShards[i])
 			}
 		}
-		results := make([]shardSyncResult, 0, dirtyCount)
-		var firstErr error
-		for range dirtyCount {
+		received := 0
+		receive := func() error {
 			r := <-resCh
-			results = append(results, r)
-			if r.err != nil && firstErr == nil {
-				firstErr = r.err
-			}
-		}
-		for _, r := range results {
+			received++
 			if r.synced {
 				r.shard.pendingFsync = append(r.shard.pendingFsync, r.latency)
+			}
+			return r.err
+		}
+		defer func() {
+			for received < dirtyCount {
+				_ = receive() // the DB is poisoned already
+			}
+		}()
+		var firstErr error
+		for range dirtyCount {
+			if err := receive(); err != nil && firstErr == nil {
+				firstErr = err
+				db.poison(err)
 			}
 		}
 		return firstErr
