@@ -1,0 +1,339 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package quicraft
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+)
+
+const (
+	sealedInstallShard = uint64(81)
+	sealedInstallLocal = uint64(1)
+	sealedInstallFrom  = uint64(2)
+	sealedInstallIndex = uint64(700)
+)
+
+// sealedInstallLogDB refuses every write while its barrier is sealed, as the
+// WAL does, and announces the first refused log write on stateRefused.
+type sealedInstallLogDB struct {
+	*memdb.MemDB
+	barrier *seal.Barrier
+
+	stateRefused     chan struct{}
+	stateRefusedOnce sync.Once
+
+	mu sync.Mutex
+	// onSaveSnapshot runs at the start of every SaveSnapshot; an error it
+	// returns is the call's result.
+	onSaveSnapshot func(call int) error
+	saveCalls      int
+	floor          uint64
+	term           uint64
+}
+
+func (db *sealedInstallLogDB) refusal() error {
+	if db.barrier.IsSealed() {
+		return fmt.Errorf("wal: %w", ErrBarrierSealed)
+	}
+	return nil
+}
+
+func (db *sealedInstallLogDB) SaveState(updates []logdb.Update) error {
+	if err := db.refusal(); err != nil {
+		db.stateRefusedOnce.Do(func() { close(db.stateRefused) })
+		return err
+	}
+	if err := db.MemDB.SaveState(updates); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for i := range updates {
+		db.term = max(db.term, updates[i].State.Term)
+	}
+	return nil
+}
+
+func (db *sealedInstallLogDB) savedTerm() uint64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.term
+}
+
+func (db *sealedInstallLogDB) SaveSnapshot(shardID, replicaID uint64, snap logdb.Snapshot) error {
+	db.mu.Lock()
+	db.saveCalls++
+	call, hook := db.saveCalls, db.onSaveSnapshot
+	db.mu.Unlock()
+	if hook != nil {
+		if err := hook(call); err != nil {
+			return err
+		}
+	}
+	if err := db.refusal(); err != nil {
+		return err
+	}
+	return db.MemDB.SaveSnapshot(shardID, replicaID, snap)
+}
+
+func (db *sealedInstallLogDB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
+	if err := db.MemDB.RemoveEntriesTo(shardID, replicaID, index); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.floor = max(db.floor, index)
+	db.mu.Unlock()
+	return nil
+}
+
+func (db *sealedInstallLogDB) compactedTo() uint64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.floor
+}
+
+// sealedInstallSM keeps the state the last recovery read.
+type sealedInstallSM struct {
+	rearmSnapshotter
+	mu    sync.Mutex
+	state string
+}
+
+func (s *sealedInstallSM) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <-chan struct{}) error {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.state = string(b)
+	s.mu.Unlock()
+	s.recoveries.Add(1)
+	return nil
+}
+
+func (s *sealedInstallSM) recovered() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+
+// sealedInstallDeliverer runs beforeInstall once, before the first install a
+// receive awaits reaches the node.
+type sealedInstallDeliverer struct {
+	engineDeliverer
+	once          sync.Once
+	beforeInstall func()
+	// afterInstall runs once that install is in the node's inbox.
+	afterInstall func()
+}
+
+func (d *sealedInstallDeliverer) DeliverLocalTo(node *engine.Node, msg proto.Message) bool {
+	if msg.Type != proto.InstallSnapshot {
+		return d.engineDeliverer.DeliverLocalTo(node, msg)
+	}
+	first := false
+	d.once.Do(func() { first = true })
+	if first && d.beforeInstall != nil {
+		d.beforeInstall()
+	}
+	ok := d.engineDeliverer.DeliverLocalTo(node, msg)
+	if first && d.afterInstall != nil {
+		d.afterInstall()
+	}
+	return ok
+}
+
+// sealedInstallFixture is a host with a live barrier, a log store that
+// refuses writes while the barrier is sealed, and one loaded replica.
+type sealedInstallFixture struct {
+	host     *Host
+	handler  *hostMessageHandler
+	deliver  *sealedInstallDeliverer
+	node     *engine.Node
+	sm       *sealedInstallSM
+	db       *sealedInstallLogDB
+	barrier  *seal.Barrier
+	strategy seal.SealingStrategy
+}
+
+func newSealedInstallFixture(t *testing.T) *sealedInstallFixture {
+	t.Helper()
+	t.Cleanup(seal.AllowWeakKDFParams())
+	bcfg := seal.DefaultBarrierConfig(1)
+	bcfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
+	barrier := seal.MustNewBarrier(bcfg)
+	strategy, err := newTestSealStrategy([]byte("test-sealed-install"))
+	if err != nil {
+		t.Fatalf("newTestSealStrategy: %v", err)
+	}
+	if err := barrier.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("barrier.Initialize: %v", err)
+	}
+
+	db := &sealedInstallLogDB{MemDB: memdb.New(), barrier: barrier, stateRefused: make(chan struct{})}
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithBarrier(barrier))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	voters := snapshotPathMembership(sealedInstallLocal, sealedInstallFrom).Addresses
+	lr := logdb.NewLogReader(sealedInstallShard, sealedInstallLocal, db)
+	lr.ApplySnapshot(proto.Snapshot{Membership: proto.Membership{
+		Addresses:  voters,
+		Identities: fixtureIdentities(voters),
+	}})
+	cfg := config.Config{ShardID: sealedInstallShard, ReplicaID: sealedInstallLocal}
+	cfg.SetDefaults()
+	peer, err := raft.NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	sm := &sealedInstallSM{}
+	node := engine.NewNode(peer, nil, lr, cfg, sm, t.TempDir(), nil)
+	h.engine.LoadNode(node)
+	h.registry.Register(sealedInstallShard, sealedInstallFrom, snapshotPathSenderAddr)
+
+	deliver := &sealedInstallDeliverer{engineDeliverer: h.engine}
+	return &sealedInstallFixture{
+		host:     h,
+		handler:  &hostMessageHandler{engine: deliver, host: h},
+		deliver:  deliver,
+		node:     node,
+		sm:       sm,
+		db:       db,
+		barrier:  barrier,
+		strategy: strategy,
+	}
+}
+
+func (f *sealedInstallFixture) seal(t *testing.T) {
+	t.Helper()
+	if err := f.barrier.Seal(); err != nil {
+		t.Errorf("Seal: %v", err)
+	}
+}
+
+func (f *sealedInstallFixture) unseal(t *testing.T) {
+	t.Helper()
+	if err := f.barrier.Unseal(context.Background(), f.strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+}
+
+// heartbeat makes the sending replica the shard's leader at term.
+func (f *sealedInstallFixture) heartbeat(term uint64) {
+	f.host.engine.DeliverMessage(sealedInstallShard, proto.Message{
+		Type: proto.Heartbeat, ShardID: sealedInstallShard,
+		From: sealedInstallFrom, To: sealedInstallLocal, Term: term,
+	})
+	f.host.engine.NotifyWork(sealedInstallShard)
+}
+
+// sealWithHeldWrite seals the barrier and returns once it has refused a log
+// write of the shard, which the engine then holds.
+func (f *sealedInstallFixture) sealWithHeldWrite(t *testing.T) {
+	t.Helper()
+	f.seal(t)
+	f.heartbeat(1000)
+	select {
+	case <-f.db.stateRefused:
+	case <-time.After(30 * time.Second):
+		t.Error("the sealed barrier refused no log write within 30s")
+	}
+}
+
+func (f *sealedInstallFixture) chunks() []proto.SnapshotChunk {
+	return rearmSnapshotChunks(sealedInstallShard, sealedInstallLocal, sealedInstallFrom, sealedInstallIndex)
+}
+
+// requireInstalled waits until the replica has the snapshot's state, and then
+// checks that it is recorded, that its directory is there and that the shard
+// has not failed.
+func (f *sealedInstallFixture) requireInstalled(t *testing.T) {
+	t.Helper()
+	waitRearm(t, "the state machine to recover from the snapshot", func() bool {
+		return f.node.LastApplied() >= sealedInstallIndex
+	})
+	if got, want := f.sm.recovered(), string(f.chunks()[0].Data); got != want {
+		t.Errorf("recovered state = %q, want %q", got, want)
+	}
+	f.requireRecorded(t)
+	if f.node.IsFailed() {
+		t.Error("the shard failed")
+	}
+}
+
+func (f *sealedInstallFixture) requireRecorded(t *testing.T) {
+	t.Helper()
+	snap, err := f.db.GetSnapshot(sealedInstallShard, sealedInstallLocal)
+	if err != nil || snap.Index != sealedInstallIndex {
+		t.Errorf("GetSnapshot = index %d, %v; want index %d", snap.Index, err, sealedInstallIndex)
+	}
+	if _, err := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); err != nil {
+		t.Errorf("the directory of the recorded snapshot: %v", err)
+	}
+}
+
+// TestHandleSnapshot_SealBeforeInstallIsSteppedReturnsAndRecovers: the barrier
+// seals after the snapshot is encrypted and a log write of the shard is held,
+// so raft steps nothing until the unseal. The receive returns while the
+// barrier is still sealed and discards its artifact, the install it gave up is
+// not adopted after the unseal, and the leader's next send installs.
+func TestHandleSnapshot_SealBeforeInstallIsSteppedReturnsAndRecovers(t *testing.T) {
+	f := newSealedInstallFixture(t)
+	f.deliver.beforeInstall = func() { f.sealWithHeldWrite(t) }
+
+	err := receiveSnapshotWithin(t, f.handler, f.chunks())
+	var recvErr *SnapshotReceiveError
+	if !errors.As(err, &recvErr) || recvErr.Op != "install" || !errors.Is(err, ErrSnapshotBarrierSealed) {
+		t.Fatalf("HandleSnapshot while the barrier is sealed = %v, want an install refused with "+
+			"ErrSnapshotBarrierSealed", err)
+	}
+	if !f.barrier.IsSealed() {
+		t.Fatal("the barrier is unsealed, so the receive did not return during the seal")
+	}
+	if _, statErr := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("stat the artifact of the install given up = %v, want it not to exist", statErr)
+	}
+
+	f.unseal(t)
+	f.heartbeat(1001)
+	waitRearm(t, "the log write held during the seal", func() bool {
+		return f.db.savedTerm() >= 1001
+	})
+	if got := f.node.CommittedIndex(); got >= sealedInstallIndex {
+		t.Fatalf("committed index = %d after the unseal: raft adopted the install whose artifact "+
+			"the receive discarded", got)
+	}
+
+	if err := receiveSnapshotWithin(t, f.handler, f.chunks()); err != nil {
+		t.Fatalf("HandleSnapshot after the unseal: %v", err)
+	}
+	f.requireInstalled(t)
+}
