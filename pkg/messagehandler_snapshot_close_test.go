@@ -74,7 +74,7 @@ func TestSnapshotReceive_DataFileCloseFailureIsReported(t *testing.T) {
 	f.host.fsys = closeFailingFS{snapshotFS: osSnapshotFS{}, match: "snapshot.dat"}
 
 	const index, term = uint64(700), uint64(3)
-	err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders)
+	err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot reported SUCCESS although the snapshot data " +
 			"file's Close failed. The receive then went on to record the " +
@@ -104,7 +104,7 @@ func TestSnapshotReceive_MetadataCloseFailureIsReported(t *testing.T) {
 	f.host.fsys = closeFailingFS{snapshotFS: osSnapshotFS{}, match: "snapshot.meta"}
 
 	const index, term = uint64(701), uint64(3)
-	err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders)
+	err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot reported SUCCESS although the snapshot metadata " +
 			"file's Close failed. A truncated snapshot.meta reads as corrupt or " +

@@ -570,7 +570,7 @@ func TestHandleSnapshot_RegistryPoisoningCannotAuthorizeASnapshot(t *testing.T) 
 		}},
 	}}
 
-	err := handler.HandleSnapshot(chunks, attackerCert)
+	err := handler.HandleSnapshot(receivedChunks(chunks), attackerCert)
 	if err == nil {
 		t.Fatal("a snapshot claiming the leader's From was ACCEPTED after the routing " +
 			"registry was re-pointed: the snapshot path is authorizing against a table " +

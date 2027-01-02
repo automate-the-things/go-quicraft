@@ -3363,6 +3363,225 @@ func TestSnapshotReceive_RecordsOverflowIntoTheBudget(t *testing.T) {
 	}
 }
 
+// recordBlock is how many records of chunks a receiver allocates at once.
+const recordBlock = 64
+
+// blockCharge is what the budget is charged for a block: its records, and one
+// more for what the allocator rounds it up by.
+func blockCharge() int64 { return (recordBlock + 1) * snapshotChunkStructBytes }
+
+// TestSnapshotReceive_BlockIsChargedBeforeItIsAllocated takes every receive slot
+// with a declared count of a million chunks and sends none. Nothing is charged,
+// and what is allocated is the window, the table of blocks and one block for each
+// slot, which its reserve holds.
+func TestSnapshotReceive_BlockIsChargedBeforeItIsAllocated(t *testing.T) {
+	const slots, table = 4, defaultMaxSnapshotChunkCount / recordBlock * 8
+	least := leastOfSamples(t, func(t *testing.T) allocSample {
+		sr := newSnapshotReceiver(slots, 32<<20, 0, 0, newTestHandler())
+		transfers := make([]*testTransfer, slots)
+		for i := range transfers {
+			transfers[i] = newTestTransfer(uint64(i+1), defaultMaxSnapshotChunkCount, 1)
+		}
+		taken := sampleAllocations(func() {
+			for i, x := range transfers {
+				go x.receiveFrom(sr, fmt.Sprintf("peer-%d", i%2))
+			}
+			synctest.Wait()
+		})
+		if got := chargedMemory(sr); got != 0 {
+			t.Errorf("%d bytes are charged before the first chunk", got)
+		}
+		for _, x := range transfers {
+			close(x.link.frames)
+			<-x.link.gone
+		}
+		checkBudgetRestored(t, sr)
+		return taken
+	})
+	if most := slots*(proto.SnapshotChunkWindowBytes+table+blockCharge()) + memorySlack; least.bytes > most {
+		t.Errorf("%d transfers without a chunk took more than %d bytes: %v", slots, most, least)
+	}
+}
+
+// TestSnapshotReceive_NextBlockAtTheLimitRefused receives the chunks of one
+// block and then the first of the next, while another transfer leaves of the
+// budget exactly what the block and the chunk take, or one byte less. Then the
+// transfer ends before the block is allocated. The same holds for the peer's
+// share.
+func TestSnapshotReceive_NextBlockAtTheLimitRefused(t *testing.T) {
+	// The 64 bytes of data received allow one byte of the block.
+	need := blockCharge() - 1 + 1
+	for _, share := range []bool{false, true} {
+		for _, short := range []int64{0, 1} {
+			t.Run(fmt.Sprintf("the peer's share %v, %d bytes short", share, short), func(t *testing.T) {
+				least := leastOfSamples(t, func(t *testing.T) allocSample {
+					sr := defaultSnapshotReceiver(t)
+					x := newTestTransfer(1, recordBlock+1, 1)
+					go x.receive(sr)
+					for i := range uint64(recordBlock) {
+						x.link.send(x.frame(t, i))
+					}
+					synctest.Wait()
+					if got := chargedMemory(sr); got != recordBlock {
+						t.Errorf("%d bytes are charged for the first block, want its %d bytes of data", got, recordBlock)
+					}
+					last := x.frame(t, recordBlock)
+					budget, other := sr.maxMemory, int64(0)
+					if share {
+						budget = recordBlock + need - short
+						sr.maxPerPeerMemory = budget
+					} else {
+						other = sr.AvailableMemory() - need + short
+						sr.memoryBudget.Add(-other)
+					}
+					taken := sampleAllocations(func() {
+						x.link.send(last)
+						<-x.link.gone
+					})
+					sr.memoryBudget.Add(other)
+					checkBudgetRestored(t, sr)
+					if short == 0 {
+						x.checkReceived(t)
+						return allocSample{}
+					}
+					var over *SnapshotMemoryBudgetExceededError
+					if !errors.As(x.rejected, &over) || over.Budget != budget {
+						t.Errorf("the transfer ended with %v, want the budget of %d bytes exceeded", x.rejected, budget)
+					}
+					return taken
+				})
+				if least.bytes >= recordBlock*snapshotChunkStructBytes {
+					t.Errorf("the refused transfer took as much as a block: %v", least)
+				}
+			})
+		}
+	}
+}
+
+// TestSnapshotReceive_BlocksAreNeverCopied receives chunks of 40 blocks. All
+// that is allocated for their records is the table and the blocks, each once.
+func TestSnapshotReceive_BlocksAreNeverCopied(t *testing.T) {
+	const blocks, perChunk = 40, 64
+	x := newTestTransfer(1, blocks*recordBlock, 1)
+	x.handler.snapshotErr = errors.New("not kept")
+	var data []byte
+	for i := range x.header.ChunkCount {
+		data = append(data, x.frame(t, i)...)
+	}
+	least := leastOfSamples(t, func(t *testing.T) allocSample {
+		sr := defaultSnapshotReceiver(t)
+		sr.handler = x.handler
+		taken := sampleAllocations(func() {
+			sr.receiveChunks(&testChunkReader{data: data}, &x.header, "peer", PeerAuth{}, make(chan struct{}))
+		})
+		checkBudgetRestored(t, sr)
+		return taken
+	})
+	most := blocks*(blockCharge()+recordBlock*perChunk) + proto.SnapshotChunkWindowBytes + memorySlack
+	if least.bytes < blocks*recordBlock*snapshotChunkStructBytes || least.bytes > most {
+		t.Errorf("the records of %d blocks took %d bytes, want %d at most: %v", blocks, least.bytes, most, least)
+	}
+}
+
+// TestSnapshotReceive_ShortChunksOfOthersTakeNoAllowance receives a snapshot for
+// which the budget has exactly what whole frames of 2 MiB take, while another
+// peer has sent a thousand chunks of one byte. It is received in frames of
+// 2 MiB, in those of the least rate, and as many small files.
+func TestSnapshotReceive_ShortChunksOfOthersTakeNoAllowance(t *testing.T) {
+	const size, files = 16 << 20, 600
+	members := longMembership(1)
+	largest := newPacedTestTransfer(1, size, 0, members)
+	inLargest := func(t *testing.T) int64 {
+		var frames frameBuffers
+		var total int64
+		for i := range largest.header.ChunkCount {
+			total += int64(len(frames.frame(t, largest, i))-FrameHeaderSize) + snapshotChunkStructBytes
+		}
+		return total
+	}
+	small := func(t *testing.T, x *testTransfer, i uint64) sentChunk {
+		c := x.chunk(i, make([]byte, 1000))
+		c.Filepath, c.FileChunkID, c.FileChunkCount = fmt.Sprintf("/snapshots/file-%d", i), 0, 1
+		return frameOfChunk(t, &c)
+	}
+	for _, tc := range []struct {
+		name string
+		make func(*testing.T) (x *testTransfer, frames []sentChunk, whole int64)
+	}{
+		{"frames of 2 MiB", func(t *testing.T) (*testTransfer, []sentChunk, int64) {
+			return newPacedTestTransfer(1, size, 0, members), nil, inLargest(t)
+		}},
+		{"frames of 64 KiB", func(t *testing.T) (*testTransfer, []sentChunk, int64) {
+			return newPacedTestTransfer(1, size, leastRate, members), nil, inLargest(t)
+		}},
+		{"small files", func(t *testing.T) (*testTransfer, []sentChunk, int64) {
+			x := newTestTransfer(1, files*1000, 1000)
+			frames := make([]sentChunk, files)
+			for i := range frames {
+				frames[i] = small(t, x, uint64(i))
+			}
+			return x, frames, wholeFrames(frames)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := newSnapshotReceiver(4, 32<<20, 0, 0, newTestHandler())
+				other := newTestTransfer(2, 1001, 1)
+				go other.receiveFrom(sr, "another peer")
+				for i := range uint64(1000) {
+					other.link.send(other.frame(t, i))
+				}
+				synctest.Wait()
+
+				x, frames, whole := tc.make(t)
+				rest := sr.AvailableMemory() - whole
+				sr.memoryBudget.Add(-rest)
+				sr.maxPerPeerMemory = whole
+				go x.receive(sr)
+				if frames == nil {
+					x.send(t, nil)
+				}
+				for _, frame := range frames {
+					if !x.link.send(frame) {
+						break
+					}
+				}
+				<-x.link.gone
+				x.checkReceived(t)
+				sr.memoryBudget.Add(rest)
+				close(other.link.frames)
+				<-other.link.gone
+				checkBudgetRestored(t, sr)
+			})
+		})
+	}
+}
+
+// TestSnapshotReceive_RepeatedMetadataFitsTheSameBudget receives a snapshot one
+// MiB under what the default budget gives one peer, with 32 KiB repeated in each
+// chunk, as a host sends it at the least rate and without a rate.
+func TestSnapshotReceive_RepeatedMetadataFitsTheSameBudget(t *testing.T) {
+	for name, rate := range map[string]int64{"the least rate": leastRate, "no rate": 0} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := defaultSnapshotReceiver(t)
+				x := newPacedTestTransfer(1, uint64(sr.maxPerPeerMemory)-1<<20, rate, longMembership(122))
+				repeated := proto.SnapshotChunk{Filepath: x.filepath, Membership: x.members}
+				if got := snapshotRepeatedBytes(&repeated); got < 32<<10 || got > 34<<10 {
+					t.Fatalf("every chunk repeats %d bytes, the test needs 32 KiB", got)
+				}
+				go x.receive(sr)
+				x.send(t, nil)
+				<-x.link.gone
+				x.checkReceived(t)
+				checkBudgetRestored(t, sr)
+			})
+		})
+		// The next one takes as much as this: let it have the same memory.
+		runtime.GC()
+	}
+}
+
 // TestSnapshotReceive_EverythingIsGivenBack ends a transfer in every way it can
 // end, after one chunk with a large membership, with room in the allowance and
 // without. The budget, the allowance and the peer's share of both are whole

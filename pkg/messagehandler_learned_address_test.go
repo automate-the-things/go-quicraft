@@ -91,7 +91,7 @@ func TestHandleSnapshot_JoiningRouteIsCommittedPublication(t *testing.T) {
 	for i := range chunks {
 		chunks[i].Membership.Identities = map[uint64]string{1: leaderID, 2: f.host.NodeIdentity()}
 	}
-	if err := f.handler.HandleSnapshot(chunks, certCoveringAs(leaderID, leaderAddr)); err != nil {
+	if err := f.handler.HandleSnapshot(receivedChunks(chunks), certCoveringAs(leaderID, leaderAddr)); err != nil {
 		t.Fatalf("joining replica rejected its bootstrap snapshot: %v", err)
 	}
 	if addr, err := f.host.registry.Resolve(1, 1); err != nil || addr != leaderAddr {

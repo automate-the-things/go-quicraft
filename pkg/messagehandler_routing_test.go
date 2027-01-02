@@ -213,7 +213,7 @@ func TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn(t *testing.T) {
 	key := snapshotRecvKey{shardID: shardID, replicaID: localReplicaID, index: snapIndex, node: eng.GetNode(shardID)}
 	handler.inflightSnapshotRecv.Store(key, struct{}{})
 
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("duplicate HandleSnapshot: %v, want nil (dedup-style early return)", err)
 	}
 	if _, err := h.logdb.GetSnapshot(shardID, localReplicaID); err == nil {
@@ -229,7 +229,7 @@ func TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn(t *testing.T) {
 
 	// Release the claim: the receive now completes and persists.
 	handler.inflightSnapshotRecv.Delete(key)
-	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot after release: %v", err)
 	}
 	ss, err := h.logdb.GetSnapshot(shardID, localReplicaID)
@@ -314,7 +314,7 @@ func TestHandleSnapshot_ConcurrentSameIndexReceives(t *testing.T) {
 			// into it); Data aliases the shared payload, which is read-only.
 			own := make([]proto.SnapshotChunk, len(chunks))
 			copy(own, chunks)
-			errs[i] = handler.HandleSnapshot(own, authorizeAllSenders)
+			errs[i] = handler.HandleSnapshot(receivedChunks(own), authorizeAllSenders)
 		}()
 	}
 	wg.Wait()
@@ -389,7 +389,7 @@ func TestHandleSnapshot_RestoredMembershipGovernsLaterReceives(t *testing.T) {
 	}
 
 	// Authorized against the configuration that still names the sender.
-	if err := handler.HandleSnapshot(chunk(600, withoutSender), authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(chunk(600, withoutSender)), authorizeAllSenders); err != nil {
 		t.Fatalf("first receive: %v", err)
 	}
 	if !waitUntil(5*time.Second, func() bool {
@@ -401,7 +401,7 @@ func TestHandleSnapshot_RestoredMembershipGovernsLaterReceives(t *testing.T) {
 
 	// The sender is now a replica the committed configuration does not name, so
 	// its next snapshot is refused — on the membership IT installed.
-	err := handler.HandleSnapshot(chunk(601, withoutSender), authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunk(601, withoutSender)), authorizeAllSenders)
 	var unauthorized *UnauthorizedMessageError
 	if !errors.As(err, &unauthorized) {
 		t.Fatalf("second receive err = %v, want UnauthorizedMessageError", err)

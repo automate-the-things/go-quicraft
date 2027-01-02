@@ -95,7 +95,7 @@ func TestSnapshotReceive_ReclaimsSupersededSnapshotDirectories(t *testing.T) {
 			Data:       payload,
 			Membership: snapshotPathMembership(replicaID, fromID),
 		}}
-		if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+		if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 			t.Fatalf("HandleSnapshot at index %d: %v", index, err)
 		}
 	}

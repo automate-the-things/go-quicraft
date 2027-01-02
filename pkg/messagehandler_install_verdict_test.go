@@ -74,7 +74,7 @@ func TestHandleSnapshot_StopDuringVerdictAdoptsNothingAndKeepsTheArtifact(t *tes
 	node := eng.GetNode(shardID)
 	handler := &hostMessageHandler{engine: &stopAfterDeliver{engineDeliverer: eng, node: node}, host: h}
 
-	err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders)
 	var recvErr *SnapshotReceiveError
 	if !errors.As(err, &recvErr) || recvErr.Op != "install" {
 		t.Fatalf("HandleSnapshot = %v, want the abandoned install reported", err)
@@ -135,7 +135,7 @@ func TestHandleSnapshot_ReloadDuringReceiveNeverReachesTheNewNode(t *testing.T) 
 	fresh := engine.NewNode(peer, nil, lr, cfg, nil, old.SnapshotDir(), nil)
 
 	handler := &hostMessageHandler{engine: &swappingDeliverer{engineDeliverer: eng, eng: eng, newNode: fresh}, host: h}
-	if err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders); err == nil {
+	if err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders); err == nil {
 		t.Fatal("HandleSnapshot succeeded although its node was unloaded before the install could reach it")
 	}
 	// Kept: the absence of an adoption in this window is the behaviour under test.
@@ -158,7 +158,7 @@ func TestHandleSnapshot_FailedShardReturnsAtOnce(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900), authorizeAllSenders)
+		done <- handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900)), authorizeAllSenders)
 	}()
 	select {
 	case err := <-done:
@@ -196,7 +196,7 @@ func TestHandleSnapshot_StoppingShardStagesNothing(t *testing.T) {
 	}
 	node.Stop()
 
-	err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders)
 	// Refused as an ordinary shard state, not an authorization failure: a
 	// leader retransmits to a restarting replica as a matter of course.
 	var unauthorized *UnauthorizedMessageError
@@ -234,7 +234,7 @@ func TestHandleSnapshot_AuthorizationIsCheckedBeforeShardState(t *testing.T) {
 			tc.state(eng, eng.GetNode(shardID))
 
 			// Addressed to a replica this host does not own.
-			err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID+7, fromReplicaID, 900), authorizeAllSenders)
+			err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID+7, fromReplicaID, 900)), authorizeAllSenders)
 			var unauthorized *UnauthorizedMessageError
 			if !errors.As(err, &unauthorized) {
 				t.Fatalf("HandleSnapshot = %v, want the misaddressed snapshot refused as unauthorized "+
@@ -272,10 +272,10 @@ func TestHandleSnapshot_UnloadedShardIsNotAMetricLabel(t *testing.T) {
 	handler := &hostMessageHandler{engine: eng, host: h}
 
 	for _, unloaded := range []uint64{1_000_001, 1_000_002} {
-		_ = handler.HandleSnapshot(verdictTestChunks(unloaded, localReplicaID, fromReplicaID, 900), authorizeAllSenders)
+		_ = handler.HandleSnapshot(receivedChunks(verdictTestChunks(unloaded, localReplicaID, fromReplicaID, 900)), authorizeAllSenders)
 	}
 	// A loaded shard, misaddressed: still an authorization failure, labelled.
-	_ = handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID+7, fromReplicaID, 900), authorizeAllSenders)
+	_ = handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID+7, fromReplicaID, 900)), authorizeAllSenders)
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
@@ -357,7 +357,7 @@ func TestHandleSnapshot_StoppedShardKeepsThePublishedDirectory(t *testing.T) {
 	node := eng.GetNode(shardID)
 	handler := &hostMessageHandler{engine: &stopThenRefuse{engineDeliverer: eng}, host: h}
 
-	err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders)
 	var recvErr *SnapshotReceiveError
 	if !errors.As(err, &recvErr) || recvErr.Op != "deliver_install" {
 		t.Fatalf("HandleSnapshot = %v, want the refused delivery reported", err)
@@ -410,7 +410,7 @@ func TestHandleSnapshot_FailedReceiveKeepsADirectoryLogDBRecords(t *testing.T) {
 	}}
 	handler := &hostMessageHandler{engine: d, host: h}
 
-	err := handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders)
 	var recvErr *SnapshotReceiveError
 	if !errors.As(err, &recvErr) || recvErr.Op != "deliver_install" {
 		t.Fatalf("HandleSnapshot = %v, want the refused delivery reported", err)
@@ -453,7 +453,7 @@ func TestHandleSnapshot_ClaimsItsIndexUntilSettled(t *testing.T) {
 	probe := &claimProbe{engineDeliverer: eng, index: snapIndex}
 	handler := &hostMessageHandler{engine: probe, host: h}
 
-	_ = handler.HandleSnapshot(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex), authorizeAllSenders)
+	_ = handler.HandleSnapshot(receivedChunks(verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)), authorizeAllSenders)
 	if !probe.checked {
 		t.Fatal("the install was never offered to raft; the probe proves nothing")
 	}

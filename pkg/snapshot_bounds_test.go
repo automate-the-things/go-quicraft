@@ -43,7 +43,7 @@ func TestSnapshotReceive_RefusesPositionOutsideProtocolRange(t *testing.T) {
 				{ShardID: 1, ReplicaID: 1, From: 2, Index: tc.index, Term: tc.term, ChunkID: 0, ChunkCount: 2, Data: []byte("a")},
 				{ShardID: 1, ReplicaID: 1, From: 2, Index: tc.index, Term: tc.term, ChunkID: 1, ChunkCount: 2, Data: []byte("b")},
 			}
-			ordered, err := validateSnapshotChunks(chunks)
+			ordered, err := orderChunks(receivedChunks(chunks))
 			if ordered != nil {
 				t.Fatalf("validateSnapshotChunks returned an ordered set for a refused position")
 			}
@@ -60,7 +60,7 @@ func TestSnapshotReceive_RefusesPositionOutsideProtocolRange(t *testing.T) {
 	chunks := []proto.SnapshotChunk{
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: proto.MaxLogIndex - 1, Term: proto.MaxTerm - 1, ChunkID: 0, ChunkCount: 1, Data: []byte("a")},
 	}
-	if _, err := validateSnapshotChunks(chunks); err != nil {
+	if _, err := orderChunks(receivedChunks(chunks)); err != nil {
 		t.Fatalf("validateSnapshotChunks one below the bound = %v, want nil", err)
 	}
 }

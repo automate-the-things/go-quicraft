@@ -242,7 +242,7 @@ func TestSnapshotReceive_AckImpliesDurable(t *testing.T) {
 			f := newRecvFixture(t, barrier)
 
 			const index, term = uint64(900), uint64(4)
-			if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+			if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 				t.Fatalf("HandleSnapshot: %v", err)
 			}
 
@@ -317,7 +317,7 @@ func TestSnapshotReceive_CrashDuringReceiveLeavesNoPartialSnapshot(t *testing.T)
 			const index, term = uint64(1200), uint64(9)
 			f.fs.crashOn(stage.op, stage.match)
 
-			err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders)
+			err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders)
 			if err == nil {
 				t.Fatal("HandleSnapshot reported success although power was lost mid-receive; " +
 					"the leader would stop re-sending a snapshot that is not durable")
@@ -369,7 +369,7 @@ func TestSnapshotReceive_NeverWritesPlaintextAtRest(t *testing.T) {
 		f := newRecvFixture(t, barrier)
 		const index, term = uint64(1300), uint64(2)
 
-		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 			t.Fatalf("HandleSnapshot: %v", err)
 		}
 		if hit := f.fs.findLiveBytes(payload); hit != "" {
@@ -407,7 +407,7 @@ func TestSnapshotReceive_NeverWritesPlaintextAtRest(t *testing.T) {
 			f.fs.crashOn(stage.op, stage.match)
 
 			// The receive fails; what it leaves behind is the point.
-			_ = f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders)
+			_ = f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders)
 
 			if hit := f.fs.findLiveBytes(payload); hit != "" {
 				t.Fatalf("a kill at %s left the received state machine on disk in PLAINTEXT at %s",
@@ -437,7 +437,7 @@ func TestSnapshotReceive_PinsInFlightEpoch(t *testing.T) {
 	const index, term = uint64(1400), uint64(3)
 	payload := bytes.Repeat([]byte("epoch-pinned-receive-payload"), 64)
 
-	if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+	if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot: %v", err)
 	}
 
@@ -520,7 +520,7 @@ func TestSnapshotReceive_FailurePropagation(t *testing.T) {
 			const index, term = uint64(1500), uint64(3)
 			f.fs.failOnce(tc.op, tc.match, errInjected)
 
-			err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders)
+			err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders)
 			if err == nil {
 				t.Fatalf("HandleSnapshot reported SUCCESS although %s failed; "+
 					"the leader stops re-sending and the follower never recovers", tc.op)
@@ -771,14 +771,14 @@ func TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot(t *testing.T) {
 
 	t.Run("duplicate_delivery", func(t *testing.T) {
 		f := newRecvFixture(t, createTestBarrier(t))
-		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 			t.Fatalf("first HandleSnapshot: %v", err)
 		}
 		before, ok := f.fs.liveBytes(f.dataPath(index))
 		if !ok {
 			t.Fatal("committed snapshot missing after a successful receive")
 		}
-		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 			t.Fatalf("duplicate HandleSnapshot: %v", err)
 		}
 		after, ok := f.fs.liveBytes(f.dataPath(index))
@@ -792,7 +792,7 @@ func TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot(t *testing.T) {
 
 	t.Run("failed_rereceive_after_logdb_read_error", func(t *testing.T) {
 		f := newRecvFixture(t, createTestBarrier(t))
-		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 			t.Fatalf("first HandleSnapshot: %v", err)
 		}
 		committed, ok := f.fs.liveBytes(f.dataPath(index))
@@ -810,7 +810,7 @@ func TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot(t *testing.T) {
 		// on past that read.
 		f.host.logdb = &flakyGetSnapshotDB{LogDB: f.ldb}
 		f.fs.failOnce(opSync, "snapshot.meta", errInjected)
-		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err == nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err == nil {
 			t.Fatal("re-receive reported success although the metadata fsync failed")
 		}
 

@@ -669,7 +669,7 @@ func TestPinBalance_HandleSnapshot_FullReceiveCycleReturnsToZero(t *testing.T) {
 	chunks := snapshotChunkFor(1, 2, 1, 500, 10,
 		map[uint64]string{1: "127.0.0.1:6002", 2: "127.0.0.1:6001"}, payload)
 
-	if err := f.handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := f.handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot: %v", err)
 	}
 	if _, err := f.logdb.GetSnapshot(1, 2); err != nil {
@@ -697,7 +697,7 @@ func TestPinBalance_HandleSnapshot_WriteFailureReturnsToZero(t *testing.T) {
 	chunks := snapshotChunkFor(1, 2, 1, 500, 10,
 		map[uint64]string{1: "127.0.0.1:6002", 2: "127.0.0.1:6001"}, payload)
 
-	err := f.handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := f.handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot: expected the injected seal failure")
 	}
