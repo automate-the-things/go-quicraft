@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"runtime/debug"
@@ -470,6 +471,42 @@ func (e wrappedSliceError) LogValue() slog.Value {
 	return slog.GroupValue(slog.Any("self", e))
 }
 
+// zeroError is an error whose two zeros are equal and have different logged
+// forms: that of the positive one is the negative one.
+type zeroError float64
+
+func (zeroError) Error() string { return "the sealed text" }
+
+func (e zeroError) LogValue() slog.Value {
+	if math.Signbit(float64(e)) {
+		return slog.StringValue("the last text")
+	}
+	return slog.AnyValue(zeroError(math.Copysign(0, -1)))
+}
+
+// sizelessError is an error of a type without a size: pointers to two of them may
+// be equal. The logged form is another one until sizelessForms is used up.
+type sizelessError struct{}
+
+var sizelessForms int
+
+func (*sizelessError) Error() string { return "the sealed text" }
+
+func (*sizelessError) LogValue() slog.Value {
+	if sizelessForms == 0 {
+		return slog.StringValue("the last text")
+	}
+	sizelessForms--
+	return slog.AnyValue(&sizelessError{})
+}
+
+// channelError is an error whose logged form holds the error itself.
+type channelError chan int
+
+func (channelError) Error() string { return "the sealed text" }
+
+func (e channelError) LogValue() slog.Value { return slog.GroupValue(slog.Any("self", e)) }
+
 // shorten keeps the message of a failed test readable.
 func shorten(text string) string {
 	if len(text) <= 400 {
@@ -523,6 +560,7 @@ func TestProbeRecordOfAFormWithoutEnd(t *testing.T) {
 	}{
 		{"member", self, "[code=7 self=" + notResolvedFurther + "]"},
 		{"itself", direct, notResolvedFurther},
+		{"channel", make(channelError), "[self=" + notResolvedFurther + "]"},
 		{"through another error", first, "[second=[first=" + notResolvedFurther + " code=7]]"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -684,6 +722,22 @@ func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			wantProbeText(t, c.cause, c.want)
 		})
+	}
+}
+
+// TestProbeRecordFollowsEqualValues pins that a value is not taken for another
+// one that is equal to it: a finite chain of such values ends with the text of the
+// last one.
+func TestProbeRecordFollowsEqualValues(t *testing.T) {
+	sizelessForms = 1
+	for _, c := range []struct {
+		name  string
+		cause error
+	}{
+		{"equal numbers", zeroError(0)},
+		{"pointers to values without a size", &sizelessError{}},
+	} {
+		t.Run(c.name, func(t *testing.T) { wantProbeText(t, c.cause, "the last text") })
 	}
 }
 
