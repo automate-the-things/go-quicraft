@@ -1745,7 +1745,8 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		// the seal (so the current epoch cannot be purged between the read and the
 		// first frame) and after (so an intermediate epoch a mid-write rotation
 		// creates is protected too) — and returns the set. Those pins are held
-		// until settle, which runs past the SaveSnapshot that records the epoch, so a concurrent rotate+purge cannot orphan any frame's DEK.
+		// until settle, which runs past the SaveSnapshot that records the
+		// epoch, so a concurrent rotate+purge cannot orphan any frame's DEK.
 		// The frames are bound to (shardID, replicaID, snapshotIndex) plus their
 		// ordinal, the same identity recoverSnapshot reads them back under.
 		var recvPins []uint64
