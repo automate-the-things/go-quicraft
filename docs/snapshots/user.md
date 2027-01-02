@@ -333,7 +333,8 @@ With a rate set:
 - **The snapshot goes out in frames of what the rate passes in one second**, at
   least 64 KiB and at most 2 MiB. Each frame repeats the file path and the
   membership of the shard, and a frame is at least twice as long as these, so at
-  least half of what is sent is your data. A receiver takes about a million
+  least half of what is sent is your data. No frame is longer than the 16 MiB
+  the format allows. A receiver takes about a million
   chunks, so a very large snapshot, at the least rate one above 32 GiB, goes out
   in longer frames.
 - **The transfers that run share the rate evenly**, and at most eight run at once.
@@ -379,13 +380,16 @@ chunks does not matter for this.
 The setting counts the data, and once the encoded length of the membership and of
 each file's path and record. On top of it a host uses:
 
-- an allowance for what it notes about each chunk, one sixty-fourth of the
-  setting. Once that is full, the notes count against the setting;
-- a reserve of 4.64 MiB for each transfer it may receive at once. It is the same
-  for every transfer, and no other can use it up.
+- an allowance for what it notes about each chunk, one sixty-fourth of the data
+  of the same transfer. Notes beyond that count against the setting, which
+  happens only to a snapshot in chunks of less than about 22 KiB;
+- a reserve of 4.79 MiB for each transfer it may receive at once. It is the same
+  for every transfer.
+
+No transfer can use up the allowance or the reserve of another.
 
 The memory to have ready for received snapshots is the sum: at the defaults
-1 GiB + 16 MiB + 4 × 4.64 MiB, about 1059 MiB.
+1 GiB + 16 MiB + 4 × 4.79 MiB, about 1059 MiB.
 
 ## Watch the right things
 

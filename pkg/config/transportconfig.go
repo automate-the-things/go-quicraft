@@ -267,12 +267,13 @@ type TransportConfig struct {
 	// plus the encoded length of its membership and of the path and record of
 	// each of its files, which are kept once.
 	//
-	// Beside the budget a host can use an allowance and a reserve. The
-	// allowance is one sixty-fourth of the budget and takes the fixed record
-	// of each chunk; once it is full the records count against the budget. The
-	// reserve is a fixed 4.64 MiB for each of MaxConcurrentSnapshotReceives:
-	// the window a frame is read through, and what the largest membership
-	// takes in memory beyond its encoded length.
+	// Beside the budget each transfer can use an allowance and a reserve. The
+	// allowance is one sixty-fourth of the data of the same transfer and takes
+	// the fixed records of its chunks; records beyond it count against the
+	// budget. The reserve is a fixed 4.79 MiB for each of
+	// MaxConcurrentSnapshotReceives: the window a frame is read through, what
+	// the largest membership takes in memory beyond its encoded length, and
+	// the first records. No transfer can use up either of another.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
 	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus

@@ -266,10 +266,11 @@ identity and leaves the hazard open.
 
 When a leader sends a snapshot to a lagging follower, the send path decrypts
 the snapshot (verifying it against `snapshot.meta` as it reads) and streams it
-as plaintext inside TLS in 2 MB chunks. On the follower, `HandleSnapshot`:
+as plaintext inside TLS in chunks of 2 MiB, or of what
+`TransportConfig.MaxSnapshotSendRate` asks for. On the follower, `HandleSnapshot`:
 
-1. validates the chunk set (`*SnapshotChunkError`,
-   `*SnapshotSizeMismatchError`) and authorizes the sender against the shard's
+1. validates the chunk set and puts it in order in place (`*SnapshotChunkError`,
+   `*SnapshotSizeMismatchError`), and authorizes the sender against the shard's
    membership, failing closed;
 2. writes `snapshot.dat`, encrypted under the receiver's own barrier as it is
    written, and `snapshot.meta` into a staging directory, fsyncs them, and
