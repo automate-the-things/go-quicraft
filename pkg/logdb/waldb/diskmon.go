@@ -292,6 +292,14 @@ func (dm *DiskMonitor) drain() {
 		return
 	}
 	dm.draining = true
+	dm.notifyMu.Unlock()
+	dm.runPending()
+}
+
+// runPending runs the queued callbacks one at a time until none is left, and
+// then clears the draining mark its caller holds.
+func (dm *DiskMonitor) runPending() {
+	dm.notifyMu.Lock()
 	for len(dm.pending) > 0 {
 		fn := dm.pending[0]
 		dm.pending[0] = nil
@@ -305,21 +313,31 @@ func (dm *DiskMonitor) drain() {
 	dm.notifyMu.Unlock()
 }
 
-// runCallback runs fn and, should it end by a panic or by runtime.Goexit,
-// clears the draining mark on the way out: drain's loop is gone then, and with
-// the mark left set the monitor's later callbacks would be queued and never
-// run. The callbacks still queued stay queued for the next drain. A panic is
-// not recovered, so it reaches the caller that runs the drain. That need not be
-// the caller whose sample queued fn: a sample that finds a drain at work queues
-// its callbacks and returns.
+// runCallback runs fn for runPending, whose loop is gone should fn end by a
+// panic or by runtime.Goexit.
+//
+// After a Goexit the callbacks still queued run here, on the ending goroutine:
+// no later sample may come to run them.
+//
+// A panic clears the draining mark, or the monitor's later callbacks would be
+// queued and never run, and goes on with its own value to the caller that runs
+// the drain. That need not be the caller whose sample queued fn: a sample that
+// finds a drain at work queues its callbacks and returns. The callbacks still
+// queued stay queued for the next drain.
 func (dm *DiskMonitor) runCallback(fn func()) {
 	returned := false
 	defer func() {
-		if !returned {
+		if returned {
+			return
+		}
+		// recover returns nil for a Goexit, and never for a panic.
+		if r := recover(); r != nil {
 			dm.notifyMu.Lock()
 			dm.draining = false
 			dm.notifyMu.Unlock()
+			panic(r)
 		}
+		dm.runPending()
 	}()
 	fn()
 	returned = true
