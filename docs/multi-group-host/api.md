@@ -1834,9 +1834,17 @@ requests with `ErrClosed`, close state machines, wait for running `RemoveData`
 calls, close LogDB, seal the host-wide barrier and every per-shard barrier the
 resolver returned (each once), release the `NodeHostDir` lock.
 
-A proposal or read that Raft has not taken yet when the hand-off begins ends
-with `ErrTransferInProgress`, not `ErrClosed`. The same call made again on this
-host returns `ErrClosed`; send it to the shard's new leader.
+A proposal or read that reaches Raft while the hand-off runs ends with
+`ErrTransferInProgress`, not `ErrClosed`. The same call made again on this host
+returns `ErrClosed`.
+
+The start of `Close` does not prove that a waiting proposal was not taken. The
+step worker gives the queued proposals to Raft before it reads the hand-off
+request, so such a proposal can still be committed, or end with an error that
+leaves its result open. Only the error tells the caller. After
+`ErrTransferInProgress` the proposal was not taken: send it again to the shard's
+new leader. After any other error, check `MaybeApplied` before you send it again
+(see [Classification helpers](#classification-helpers)).
 
 The engine stops before the transport because its step workers are the only
 producers of snapshot sends; stopping them first means the send drain races no
