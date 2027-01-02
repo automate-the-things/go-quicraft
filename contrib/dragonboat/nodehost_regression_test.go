@@ -22,7 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dbClient "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/client"
@@ -68,62 +70,51 @@ func newTestNodeHostWithConfig(t *testing.T, nhConfig dbConfig.NodeHostConfig) *
 // ---------------------------------------------------------------------------
 
 func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
-	pool := quicraft.NewRequestStatePool()
-
-	baseline := runtime.NumGoroutine()
-
-	const n = 100
-	states := make([]*RequestState, n)
-	for i := range states {
-		inner := pool.Get().(*quicraft.RequestState)
-		states[i] = WrapRequestState(inner, false)
-	}
-	for _, rs := range states {
-		rs.Release()
-	}
-
-	// Every bridge ends. The runtime still counts a goroutine for a moment
-	// after its deferred wg.Done let Release return, so the count gets time
-	// to come back to the baseline.
-	deadline := time.Now().Add(30 * time.Second)
-	for runtime.NumGoroutine() > baseline+5 {
-		if time.Now().After(deadline) {
-			t.Fatalf("goroutines after Release = %d, baseline = %d: bridge goroutines did not exit",
-				runtime.NumGoroutine(), baseline)
+	// Every bridge ends: synctest.Test fails when a goroutine of its bubble
+	// is still blocked after the function returned.
+	synctest.Test(t, func(*testing.T) {
+		pool := quicraft.NewRequestStatePool()
+		states := make([]*RequestState, 100)
+		for i := range states {
+			inner := pool.Get().(*quicraft.RequestState)
+			states[i] = WrapRequestState(inner, false)
 		}
-		time.Sleep(time.Millisecond)
-	}
+		for _, rs := range states {
+			rs.Release()
+		}
+	})
 
 	// Release waits for wg, where each bridge is registered, before it releases
-	// the inner request: while the test holds one more count, Release has
-	// signaled its bridges, but it has not returned and the inner request is
-	// still held. The inner ResultC is nil once the inner request is released.
-	inner := pool.Get().(*quicraft.RequestState)
-	rs := WrapRequestState(inner, false)
-	rs.wg.Add(1)
-	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		rs.Release()
-	}()
-	<-rs.doneC
-	select {
-	case <-returned:
-		t.Error("Release returned while a goroutine was still registered on wg")
-	case <-time.After(100 * time.Millisecond):
-	}
-	if inner.ResultC() == nil {
-		t.Error("Release released the inner request while a goroutine was still registered on wg")
-	}
-	rs.wg.Done()
-	select {
-	case <-returned:
-	case <-time.After(30 * time.Second):
-		t.Fatal("Release did not return after the last goroutine was done")
-	}
-	if inner.ResultC() != nil {
-		t.Error("Release returned without releasing the inner request")
-	}
+	// the inner request. The test holds one more count, and synctest.Wait
+	// returns when Release can go no further: it is blocked on wg, and whatever
+	// it does before that wait is done. The inner ResultC is nil once the inner
+	// request is released.
+	synctest.Test(t, func(t *testing.T) {
+		pool := quicraft.NewRequestStatePool()
+		inner := pool.Get().(*quicraft.RequestState)
+		rs := WrapRequestState(inner, false)
+		rs.wg.Add(1)
+		var returned atomic.Bool
+		go func() {
+			rs.Release()
+			returned.Store(true)
+		}()
+		synctest.Wait()
+		if returned.Load() {
+			t.Error("Release returned while a goroutine was still registered on wg")
+		}
+		if inner.ResultC() == nil {
+			t.Error("Release released the inner request while a goroutine was still registered on wg")
+		}
+		rs.wg.Done()
+		synctest.Wait()
+		if !returned.Load() {
+			t.Error("Release did not return after the last goroutine was done")
+		}
+		if inner.ResultC() != nil {
+			t.Error("Release returned without releasing the inner request")
+		}
+	})
 }
 
 func TestRequestState_ReleaseWithoutRead_DoesNotStealSuccessorResult(t *testing.T) {
