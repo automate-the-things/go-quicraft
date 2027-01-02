@@ -42,7 +42,8 @@ func refuseCommands(cmds ...[]byte) func(ForwardedEntry) error {
 // voter memberCheckLeader leading and the observer admitted and caught up.
 type memberCheckCluster struct {
 	*observerCluster
-	checks map[uint64]*admissionRecorder // by replica ID
+	checks  map[uint64]*admissionRecorder // by replica ID
+	refused refusalCounter                // of all hosts
 }
 
 // newCheckedCluster starts a memberCheckCluster whose checks all answer with
@@ -77,7 +78,7 @@ func newMemberCheckCluster(t *testing.T, compression config.CompressionType, adm
 		// off to a voter that is gone already: without this it waits out the
 		// default of 30 s.
 		cfg.ShutdownTimeout = 500 * time.Millisecond
-		h, err := NewHost(cfg, WithoutEncryption(), WithMemberAdmission(admission(id)))
+		h, err := NewHost(cfg, WithoutEncryption(), WithMemberAdmission(admission(id)), WithMetrics(&c.refused))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", id, err)
 		}
@@ -252,6 +253,36 @@ func TestMemberAdmission_OtherEntriesOfTheBatchCommit(t *testing.T) {
 	c.requireLogs(all, want)
 	for _, cmd := range all {
 		requireAsked(t, c.checks[memberCheckLeader], cmd, observerID, ReplicaRoleObserver, EntryKindCommand)
+	}
+}
+
+// On a real connection, a check that does not end normally costs the shard one
+// entry: those beside it commit, and so does a later message of the sender.
+func TestMemberAdmission_AbnormalEndLosesNoOtherEntry(t *testing.T) {
+	for name, end := range abnormalEndings {
+		t.Run(name, func(t *testing.T) {
+			first := admissionPut(t, "abnormal-first", "1")
+			ending := admissionPut(t, "abnormal-end", "1")
+			last := admissionPut(t, "abnormal-last", "1")
+			later := admissionPut(t, "abnormal-later", "1")
+			c := newCheckedCluster(t, config.NoCompression, func(e ForwardedEntry) error {
+				if bytes.Equal(e.Command, ending) {
+					return end()
+				}
+				return nil
+			})
+
+			c.fromObserver(memberCheckLeader, commandEntries(first, ending, last))
+			c.waitInEveryLog(last)
+			c.fromObserver(memberCheckLeader, commandEntries(later))
+			c.waitInEveryLog(later)
+			c.settle("after")
+			c.requireLogs([][]byte{first, ending, last, later}, [][]byte{first, last, later})
+			requireAsked(t, c.checks[memberCheckLeader], ending, observerID, ReplicaRoleObserver, EntryKindCommand)
+			if n := c.refused.refused.Load(); n != 1 {
+				t.Errorf("%d refusals counted, want 1", n)
+			}
+		})
 	}
 }
 

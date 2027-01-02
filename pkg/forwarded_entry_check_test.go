@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"crypto/x509"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,6 +164,95 @@ func TestMemberAdmission_NilPanicRefuses(t *testing.T) {
 	h := &hostMessageHandler{admitEntry: check}
 	if err := h.askEntry(ForwardedEntry{}, &sent[1]); err == nil || !strings.Contains(err.Error(), "panicked with nil") {
 		t.Errorf("the refusal is %v, want one that says the check panicked with nil", err)
+	}
+}
+
+// refusalCounter counts the entries refused on the hosts that share it.
+type refusalCounter struct {
+	NoOpMetricsCollector
+	refused atomic.Int64
+}
+
+func (c *refusalCounter) IncUnauthorizedMessageDropped(_, _ uint64, reason string) {
+	if reason == dropRefusedEntry {
+		c.refused.Add(1)
+	}
+}
+
+// hostileError is an error whose text ends the goroutine that asks for it.
+type hostileError struct{}
+
+func (hostileError) Error() string {
+	runtime.Goexit()
+	return ""
+}
+
+// abnormalEndings are the ways a check can end without a plain answer.
+var abnormalEndings = map[string]func() error{
+	"goexit": func() error {
+		runtime.Goexit()
+		return nil
+	},
+	"panic":               func() error { panic("a check with a defect") },
+	"goexit in the error": func() error { return hostileError{} },
+}
+
+// A check that does not end normally refuses the entry it was asked about and
+// nothing else: the goroutine that receives from the peer goes on.
+func TestMemberAdmission_AbnormalEndRefusesOneEntry(t *testing.T) {
+	for name, end := range abnormalEndings {
+		t.Run(name, func(t *testing.T) {
+			eng, h, _ := identityRig(t, proto.Membership{
+				Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+				Observers:  map[uint64]string{observerID: "10.0.0.4:5000"},
+				Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+			})
+			counter := &refusalCounter{}
+			h.host.metrics = counter
+			h.admitEntry = func(e ForwardedEntry) error {
+				if string(e.Command) == "end" {
+					return end()
+				}
+				return nil
+			}
+			message := func(cmds ...string) proto.Message {
+				var entries []proto.Entry
+				for _, cmd := range cmds {
+					entries = append(entries, commandEntries([]byte(cmd))...)
+				}
+				return proto.Message{Type: proto.Propose, ShardID: 1, From: observerID, To: 1, Entries: entries}
+			}
+
+			// Its own goroutine, as the transport has one for each connection:
+			// a Goexit that is not contained ends it before the last message.
+			received := make(chan bool, 1)
+			go func() {
+				normalReturn := false
+				defer func() { received <- normalReturn }()
+				peer := certCoveringAs("spki:four", "10.0.0.4:5000")
+				_ = h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{
+					message("first", "end", "end", "last"), message("same batch"),
+				}}, peer)
+				_ = h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{message("later")}}, peer)
+				normalReturn = true
+			}()
+			if !<-received {
+				t.Error("the check ended the goroutine that receives")
+			}
+
+			var got []string
+			for _, msg := range eng.delivered {
+				for _, e := range msg.Entries {
+					got = append(got, string(e.Cmd))
+				}
+			}
+			if want := []string{"first", "last", "same batch", "later"}; !slices.Equal(got, want) {
+				t.Errorf("delivered %q, want %q", got, want)
+			}
+			if n := counter.refused.Load(); n != 2 {
+				t.Errorf("%d refusals counted, want 2", n)
+			}
+		})
 	}
 }
 
