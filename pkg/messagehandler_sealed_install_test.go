@@ -27,6 +27,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
@@ -115,6 +116,13 @@ func (db *sealedInstallLogDB) compactedTo() uint64 {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	return db.floor
+}
+
+// recordWrites returns how often SaveSnapshot was called.
+func (db *sealedInstallLogDB) recordWrites() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.saveCalls
 }
 
 // sealedInstallSM keeps the state the last recovery read.
@@ -401,4 +409,154 @@ func TestHandleSnapshot_ShardEndsDuringSealedInstallWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sealAtFirstRecord seals the barrier between raft's adoption of the install
+// and the first write of its record. later answers the writes that follow.
+func (f *sealedInstallFixture) sealAtFirstRecord(t *testing.T, later func() error) {
+	t.Helper()
+	f.db.onSaveSnapshot = func(call int) error {
+		if call == 1 {
+			f.seal(t)
+			return nil
+		}
+		return later()
+	}
+}
+
+// receiveWithHeldRecord receives the snapshot and requires that the receive
+// has returned with the barrier still sealed and the shard not failed.
+func (f *sealedInstallFixture) receiveWithHeldRecord(t *testing.T) {
+	t.Helper()
+	if err := receiveSnapshotWithin(t, f.handler, f.chunks()); err != nil {
+		t.Fatalf("HandleSnapshot of an adopted snapshot whose record the seal refused: %v", err)
+	}
+	if !f.barrier.IsSealed() {
+		t.Fatal("the barrier is unsealed, so the receive did not return during the seal")
+	}
+	if f.node.IsFailed() {
+		t.Fatal("the sealed refusal of the snapshot's record failed the shard")
+	}
+}
+
+// requireSettled waits until no receive of the host is in flight, a held
+// record included.
+func (f *sealedInstallFixture) requireSettled(t *testing.T) {
+	t.Helper()
+	waitRearm(t, "the held record to end", func() bool {
+		empty := true
+		f.handler.inflightSnapshotRecv.Range(func(any, any) bool {
+			empty = false
+			return false
+		})
+		return empty
+	})
+}
+
+// TestHandleSnapshot_SealBeforeRecordIsHeld: the barrier seals after raft
+// adopted the snapshot and before its record is written. The shard is not
+// failed, the receive returns during the seal, and the record, the log floor
+// and the recovery follow the unseal.
+func TestHandleSnapshot_SealBeforeRecordIsHeld(t *testing.T) {
+	f := newSealedInstallFixture(t)
+	f.sealAtFirstRecord(t, func() error { return nil })
+	f.receiveWithHeldRecord(t)
+	if f.db.compactedTo() != 0 {
+		t.Error("the log floor moved before the snapshot was recorded")
+	}
+
+	f.unseal(t)
+	f.requireInstalled(t)
+	f.requireSettled(t)
+	if got := f.db.recordWrites(); got != 2 {
+		t.Errorf("the receive wrote its record %d times, want the refused write and one after the unseal", got)
+	}
+}
+
+// TestHandleSnapshot_ShardEndsDuringHeldRecord: a stop, an unload and a host
+// close end the wait of a held record, which is then not written, and keep the
+// artifact raft adopted.
+func TestHandleSnapshot_ShardEndsDuringHeldRecord(t *testing.T) {
+	for _, tt := range sealedWaitEnds {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSealedInstallFixture(t)
+			f.handler.sealCheckInterval = time.Hour
+			f.sealAtFirstRecord(t, func() error { return nil })
+			f.receiveWithHeldRecord(t)
+
+			f.endWithin(t, tt.end)
+			f.requireSettled(t)
+			if got := f.db.recordWrites(); got != 1 {
+				t.Errorf("the record was written %d times, want only the refused write", got)
+			}
+			if _, err := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); err != nil {
+				t.Errorf("the artifact of an adopted snapshot: %v", err)
+			}
+		})
+	}
+}
+
+// TestHandleSnapshot_RecordFaultFailsShard: only a clean sealed refusal is
+// held. Every other failure of the record fails the shard, on the first write
+// and on the write after the unseal.
+func TestHandleSnapshot_RecordFaultFailsShard(t *testing.T) {
+	faults := []struct {
+		name string
+		err  func() error
+	}{
+		{"disk fault", func() error { return errors.New("write: input/output error") }},
+		{"disk fault joined with a sealed refusal", func() error {
+			return errors.Join(ErrBarrierSealed, waldb.ErrDBPoisoned)
+		}},
+		{"panic", func() error { panic("the log store failed") }},
+	}
+	for _, tt := range faults[:2] {
+		t.Run("first write/"+tt.name, func(t *testing.T) {
+			f := newSealedInstallFixture(t)
+			f.db.onSaveSnapshot = func(int) error { return tt.err() }
+			err := receiveSnapshotWithin(t, f.handler, f.chunks())
+			var recvErr *SnapshotReceiveError
+			if !errors.As(err, &recvErr) || recvErr.Op != "logdb_save" {
+				t.Errorf("HandleSnapshot = %v, want the failed record reported", err)
+			}
+			if !f.node.IsFailed() {
+				t.Error("the shard did not fail")
+			}
+		})
+	}
+	for _, tt := range faults {
+		t.Run("after the unseal/"+tt.name, func(t *testing.T) {
+			f := newSealedInstallFixture(t)
+			f.sealAtFirstRecord(t, tt.err)
+			f.receiveWithHeldRecord(t)
+			f.unseal(t)
+			waitRearm(t, "the shard to fail", f.node.IsFailed)
+			f.requireSettled(t)
+		})
+	}
+}
+
+// TestHandleSnapshot_HeldRecordWaitsForResume: a held record does not keep a
+// pause of its shard from settling, and a record due during the pause follows
+// the resume.
+func TestHandleSnapshot_HeldRecordWaitsForResume(t *testing.T) {
+	f := newSealedInstallFixture(t)
+	f.handler.sealCheckInterval = time.Millisecond
+	f.sealAtFirstRecord(t, func() error {
+		if f.node.IsPaused() {
+			t.Error("the record was written while the shard was paused")
+		}
+		return nil
+	})
+	f.receiveWithHeldRecord(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := f.host.engine.PauseNode(ctx, f.node); err != nil {
+		t.Fatalf("PauseNode while the record is held: %v", err)
+	}
+	f.unseal(t)
+	f.host.engine.ResumeNode(f.node)
+	f.requireInstalled(t)
+	f.requireSettled(t)
 }
