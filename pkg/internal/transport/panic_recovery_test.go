@@ -415,6 +415,6 @@ func (*panicOnHandleHandler) AuthorizeSnapshot(uint64, uint64, uint64, uint64, P
 	return nil
 }
 
-func (h *panicOnHandleHandler) HandleSnapshot(_ []proto.SnapshotChunk, _ PeerAuth) error {
+func (h *panicOnHandleHandler) HandleSnapshot(_ *SnapshotChunks, _ PeerAuth) error {
 	panic("intentional panic in HandleSnapshot")
 }

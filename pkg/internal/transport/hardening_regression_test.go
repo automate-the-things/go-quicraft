@@ -53,13 +53,13 @@ func minimalChunk(id, count uint64, hdr *SnapshotHeader) proto.SnapshotChunk {
 
 // TestSnapshotBudgetChargesRetainedChunkHeaders pins that the accounting of
 // inbound snapshots covers what the receiver actually HOLDS. receiveChunks
-// accumulates every accepted chunk in a slice for the whole transfer, so a
-// peer sending many minimum-size chunks retains a proto.SnapshotChunk header
-// for each, which is longer than the frame it came in. The headers are charged
-// to the allowance beside the memory budget, a fixed share of it. Leaving them
-// out lets concurrent transfers hold multiples of the configured budget.
+// keeps every accepted chunk for the whole transfer, so a peer sending many
+// minimum-size chunks retains a proto.SnapshotChunk header for each, which is
+// longer than the frame it came in. The headers are charged in blocks, and only
+// what the data of the same transfer allows is free. Leaving them out lets
+// concurrent transfers hold multiples of the configured budget.
 func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
-	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 10}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 10 * recordBlock}
 
 	chunks := make([]proto.SnapshotChunk, hdr.ChunkCount)
 	for i := range chunks {
@@ -69,8 +69,8 @@ func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	structBytes := int64(unsafe.Sizeof(proto.SnapshotChunk{}))
 
 	// A budget that comfortably fits every chunk's WIRE bytes but not the
-	// headers retained alongside them, and whose allowance for records is
-	// smaller still. Correct accounting must refuse the transfer;
+	// headers retained alongside them, which have hardly any data to be allowed
+	// for. Correct accounting must refuse the transfer;
 	// frame-length-only accounting completes it while holding
 	// ChunkCount*structBytes of unaccounted memory.
 	budget := int64(hdr.ChunkCount)*frameLen + structBytes
@@ -125,17 +125,22 @@ func TestSnapshotBudgetRestoredAfterCompleteTransfer(t *testing.T) {
 }
 
 // TestMaxAdmissibleChunkCountBoundedByBudget pins that the declared ChunkCount
-// ceiling follows the memory budget, and the allowance of one sixty-fourth beside
-// it, instead of a fixed 1<<20. The fixed ceiling is not a memory bound: a peer
-// declaring it and sending minimum-size chunks commits the receiver to
-// ChunkCount * minSnapshotChunkResidentBytes.
+// ceiling follows the memory budget, and the block of records that is a slot's
+// reserve beside it, instead of a fixed 1<<20. The fixed ceiling is not a memory
+// bound: a peer declaring it and sending minimum-size chunks commits the receiver
+// to a record for each.
 func TestMaxAdmissibleChunkCountBoundedByBudget(t *testing.T) {
-	small := newSnapshotReceiver(4, 100*minSnapshotChunkResidentBytes, 0, 0, newTestHandler())
-	if got := small.maxAdmissibleChunkCount(); got != 101 {
-		t.Fatalf("chunk-count ceiling for a budget of 100 chunks and its allowance = %d, want 101", got)
+	for budget, want := range map[int64]uint64{
+		blockCharge() - 1:    recordBlock,
+		blockCharge():        2 * recordBlock,
+		10*blockCharge() - 1: 10 * recordBlock,
+	} {
+		if got := newSnapshotReceiver(4, budget, 0, 0, newTestHandler()).maxAdmissibleChunkCount(); got != want {
+			t.Errorf("chunk-count ceiling for a budget of %d bytes = %d, want %d", budget, got, want)
+		}
 	}
 
-	large := newSnapshotReceiver(4, int64(defaultMaxSnapshotChunkCount)*minSnapshotChunkResidentBytes*2, 0, 0, newTestHandler())
+	large := newSnapshotReceiver(4, int64(defaultMaxSnapshotChunkCount)*snapshotChunkStructBytes*2, 0, 0, newTestHandler())
 	if got := large.maxAdmissibleChunkCount(); got != defaultMaxSnapshotChunkCount {
 		t.Fatalf("chunk-count ceiling for a large budget = %d, want the protocol maximum %d",
 			got, defaultMaxSnapshotChunkCount)
@@ -143,9 +148,9 @@ func TestMaxAdmissibleChunkCountBoundedByBudget(t *testing.T) {
 }
 
 // TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget pins the admission
-// check: a header declaring more chunks than the budget, 64 here, and its
-// allowance, one here, can hold is refused at
-// the header, before any memory is committed.
+// check: a header declaring one chunk more than the budget, one block here, and
+// the block of the slot's reserve can hold is refused at the header, before any
+// memory is committed.
 func TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget(t *testing.T) {
 	handler := newTestHandler()
 	rec := &dropRecorder{}
@@ -153,7 +158,7 @@ func TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget(t *testing.T) {
 		ListenAddress:            ":0",
 		DeploymentID:             42,
 		MTLSConfig:               testMTLSConfig(t),
-		MaxSnapshotReceiveMemory: 64 * minSnapshotChunkResidentBytes,
+		MaxSnapshotReceiveMemory: blockCharge(),
 		Metrics:                  rec,
 	}, handler, registry.NewRegistry())
 	if err != nil {
@@ -161,7 +166,7 @@ func TestProcessSnapshotHeaderRejectsChunkCountBeyondBudget(t *testing.T) {
 	}
 	tr.snapshotRecv.metrics = rec
 
-	hdr := SnapshotHeader{ShardID: 7, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 66}
+	hdr := SnapshotHeader{ShardID: 7, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 2*recordBlock + 1}
 	if hdr.ChunkCount >= defaultMaxSnapshotChunkCount {
 		t.Fatal("the declared count must be inside the fixed ceiling so only the budget clamp can reject it")
 	}

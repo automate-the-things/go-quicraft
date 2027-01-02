@@ -311,18 +311,21 @@ func TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound(t *testing.T) 
 
 // receivedChunks is a chunk set as the transport hands it to the handler, in the
 // order of chunks. It holds copies of the records, so the handler may move them.
-func receivedChunks(chunks []proto.SnapshotChunk) []proto.SnapshotChunk {
-	return slices.Clone(chunks)
+func receivedChunks(chunks []proto.SnapshotChunk) *transport.SnapshotChunks {
+	received := transport.NewSnapshotChunks(uint64(len(chunks)))
+	for i := range chunks {
+		received.Append(chunks[i])
+	}
+	return received
 }
 
 // orderChunks is validateSnapshotChunks for a set made by receivedChunks. It
 // returns the data of the chunk at each place afterwards.
-func orderChunks(received []proto.SnapshotChunk) (func(place int) []byte, error) {
-	ordered, err := validateSnapshotChunks(received)
-	if err != nil {
+func orderChunks(received *transport.SnapshotChunks) (func(place int) []byte, error) {
+	if err := validateSnapshotChunks(received); err != nil {
 		return nil, err
 	}
-	return func(place int) []byte { return ordered[place].Data }, nil
+	return func(place int) []byte { return received.At(place).Data }, nil
 }
 
 // numberedChunks is a valid set of count chunks, in order. The data of each is
@@ -361,13 +364,13 @@ func TestValidateSnapshotChunks_OrdersInPlace(t *testing.T) {
 			// AllocsPerRun calls once more than it is told to. Each call needs a
 			// set that is still in the order it arrived in.
 			const runs = 5
-			sets := make([][]proto.SnapshotChunk, runs+1)
+			sets := make([]*transport.SnapshotChunks, runs+1)
 			for i := range sets {
 				sets[i] = receivedChunks(chunks)
 			}
 			next := 0
 			if got := testing.AllocsPerRun(runs, func() {
-				_, _ = validateSnapshotChunks(sets[next])
+				_ = validateSnapshotChunks(sets[next])
 				next++
 			}); got != 0 {
 				t.Errorf("%v allocations to put %d chunks in order, want none", got, count)
