@@ -374,7 +374,7 @@ var (
 // known to be incomplete.
 func newPassphraseParameters(version KDFVersion, params KDFParams) (PassphraseParameters, error) {
 	i := slices.IndexFunc(wrappingAEADs, func(alg SymmetricAlgorithm) bool {
-		return uint64(alg.KeySize()) == uint64(params.KeyLen) //nolint:gosec // a key size is small and positive
+		return int64(alg.KeySize()) == int64(params.KeyLen)
 	})
 	if i < 0 {
 		// The error newAESGCM gives for such a key, before one is derived.
