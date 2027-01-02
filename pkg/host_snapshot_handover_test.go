@@ -20,9 +20,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -127,7 +129,7 @@ func (v stallingVerifier) Verify(ctx context.Context, certs []*x509.Certificate,
 // sent them.
 type heartbeatCounter struct {
 	engineDeliverer
-	from [4]atomic.Uint64
+	from [6]atomic.Uint64
 }
 
 func (d *heartbeatCounter) DeliverMessage(shardID uint64, msg proto.Message) bool {
@@ -158,31 +160,66 @@ func (m *snapshotsReceivedMetrics) IncSnapshotsReceived(uint64, int64, time.Dura
 	m.received.Add(1)
 }
 
-// handoverCluster is three hosts of one shard, of which one has been stopped
-// for so long that the leader can bring it up only with a snapshot.
+// handoverShape is what a handoverCluster is made of.
+type handoverShape struct {
+	hosts, behind int
+	// rate is the MaxSnapshotSendRate of every host.
+	rate int64
+	// rttMillis is the RTTMillisecond of every host; zero is the default.
+	rttMillis uint64
+	shard     func(shardID, replicaID uint64) config.Config
+	// listener hears the events of every host; nil hears none.
+	listener *config.EventListener
+}
+
+// handoverCluster is hosts of one shard, of which some have been stopped for
+// so long that the leader can bring them up only with a snapshot.
 type handoverCluster struct {
 	*transferCluster
-	fs        [3]*stallingFS
-	verifiers [3]stallingVerifier
-	beats     [3]*heartbeatCounter
-	received  [3]*snapshotsReceivedMetrics
+	fs        []*stallingFS
+	verifiers []stallingVerifier
+	beats     []*heartbeatCounter
+	received  []*snapshotsReceivedMetrics
 	members   map[uint64]string
-	configs   [3]config.Config
+	configs   []config.Config
 
-	leader, behind, healthy uint64 // replica IDs
+	// Replica IDs. lagging are all that were stopped, and behind is the first
+	// of them.
+	leader, behind, healthy uint64
+	lagging                 []uint64
 }
 
 func (c *handoverCluster) sender() *transportSender {
 	return c.hosts[c.leader-1].sender.(*transportSender)
 }
 
+// newHandoverCluster is three hosts, one of them behind. No election but the
+// one it asks for takes place: the leader keeps its role however long a stall
+// or a loaded machine holds it.
 func newHandoverCluster(t *testing.T) *handoverCluster {
 	t.Helper()
-	leaves := testpki.NewCA(t).Leaves(t, 3)
-	c := &handoverCluster{transferCluster: &transferCluster{t: t}, members: make(map[uint64]string, 3)}
+	return newHandoverClusterOf(t, handoverShape{
+		hosts: 3, behind: 1, rate: 1 << 30, rttMillis: transferRTTMillis, shard: testSteadyShardConfig,
+	})
+}
+
+// The state of a handoverCluster is five MiB, three chunks at a high rate.
+const (
+	handoverKeys     = 20
+	handoverValueLen = 256 << 10
+)
+
+func handoverKey(i int) []byte { return fmt.Appendf(nil, "key-%d", i) }
+
+func handoverValue(i int) []byte { return bytes.Repeat([]byte{byte(i)}, handoverValueLen) }
+
+func newHandoverClusterOf(t *testing.T, shape handoverShape) *handoverCluster {
+	t.Helper()
+	leaves := testpki.NewCA(t).Leaves(t, shape.hosts)
+	c := &handoverCluster{transferCluster: &transferCluster{t: t}, members: make(map[uint64]string, shape.hosts)}
 	t.Cleanup(func() {
 		// Stopped first: a host that closes hands its leadership over, and
-		// with this election timeout it would wait long for that.
+		// with a long election timeout it would wait long for that.
 		for _, h := range c.hosts {
 			if err := h.StopShard(transferShard); err != nil {
 				t.Errorf("StopShard: %v", err)
@@ -192,28 +229,29 @@ func newHandoverCluster(t *testing.T) *handoverCluster {
 			h.Close()
 		}
 	})
-	ids := make(map[uint64]string, 3)
+	ids := make(map[uint64]string, shape.hosts)
 	gate := make(handlerGate)
-	for i := range 3 {
-		c.fs[i] = &stallingFS{open: newSendStall(), read: newSendStall()}
-		c.verifiers[i] = stallingVerifier{handlerGate: gate, dial: newSendStall()}
-		c.received[i] = &snapshotsReceivedMetrics{}
-		t.Cleanup(c.fs[i].open.end)
-		t.Cleanup(c.fs[i].read.end)
-		t.Cleanup(c.verifiers[i].dial.end)
+	for i := range shape.hosts {
+		fs := &stallingFS{open: newSendStall(), read: newSendStall()}
+		verifier := stallingVerifier{handlerGate: gate, dial: newSendStall()}
+		received := &snapshotsReceivedMetrics{}
+		t.Cleanup(fs.open.end)
+		t.Cleanup(fs.read.end)
+		t.Cleanup(verifier.dial.end)
 		h, err := NewHost(config.HostConfig{
 			WALDir:         t.TempDir(),
 			NodeHostDir:    t.TempDir(),
 			RaftAddress:    "127.0.0.1:0",
 			ListenAddress:  "127.0.0.1:0",
-			RTTMillisecond: transferRTTMillis,
+			RTTMillisecond: shape.rttMillis,
 			DeploymentID:   1,
 			NoSyncWAL:      true,
+			EventListener:  shape.listener,
 			TransportConfig: config.TransportConfig{
 				MTLSConfig:          leaves[i],
-				MaxSnapshotSendRate: 1 << 30,
+				MaxSnapshotSendRate: shape.rate,
 			},
-		}, WithoutEncryption(), WithPeerVerifier(c.verifiers[i]), withSnapshotFS(c.fs[i]), WithMetrics(c.received[i]))
+		}, WithoutEncryption(), WithPeerVerifier(verifier), withSnapshotFS(fs), WithMetrics(received))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}
@@ -222,30 +260,37 @@ func newHandoverCluster(t *testing.T) *handoverCluster {
 		ids[uint64(i+1)] = h.NodeIdentity()
 		// The gate is still shut, so no receive goroutine has read the
 		// handler's engine.
-		c.beats[i] = &heartbeatCounter{engineDeliverer: h.msgHandler.engine}
-		h.msgHandler.engine = c.beats[i]
+		beats := &heartbeatCounter{engineDeliverer: h.msgHandler.engine}
+		h.msgHandler.engine = beats
+		c.fs = append(c.fs, fs)
+		c.verifiers = append(c.verifiers, verifier)
+		c.received = append(c.received, received)
+		c.beats = append(c.beats, beats)
 	}
 	close(gate)
 	for i := range c.hosts {
-		// No election but the one asked for below: the leader keeps its role
-		// however long a stall or a loaded machine holds it.
-		c.configs[i] = testSteadyShardConfig(transferShard, uint64(i+1))
-		c.configs[i].MemberIdentities = ids
+		cfg := shape.shard(transferShard, uint64(i+1))
+		cfg.MemberIdentities = ids
+		c.configs = append(c.configs, cfg)
 		c.start(uint64(i + 1))
 	}
 	if !campaignUntilLeader(c.hosts[0], transferShard, transferWait) {
 		t.Fatal("the first host was not elected")
 	}
 	c.leader, _ = c.agreedLeader(transferWait)
-	c.behind = c.leader%3 + 1
-	c.healthy = c.behind%3 + 1
-	if err := c.hosts[c.behind-1].StopShard(transferShard); err != nil {
-		t.Fatalf("StopShard: %v", err)
+	after := func(replica uint64) uint64 { return replica%uint64(shape.hosts) + 1 }
+	c.healthy = after(c.leader)
+	for range shape.behind {
+		c.lagging = append(c.lagging, c.healthy)
+		if err := c.hosts[c.healthy-1].StopShard(transferShard); err != nil {
+			t.Fatalf("StopShard: %v", err)
+		}
+		c.healthy = after(c.healthy)
 	}
-	// Five MiB of state: three chunks.
+	c.behind = c.lagging[0]
 	lead := c.hosts[c.leader-1]
-	for i := range 20 {
-		cmd, err := kv.EncodePut(fmt.Appendf(nil, "key-%d", i), bytes.Repeat([]byte{byte(i)}, 256<<10))
+	for i := range handoverKeys {
+		cmd, err := kv.EncodePut(handoverKey(i), handoverValue(i))
 		if err != nil {
 			t.Fatalf("EncodePut: %v", err)
 		}
@@ -467,6 +512,127 @@ func TestSnapshotSend_HeartbeatsAreNotDelayed(t *testing.T) {
 				t.Fatal("the leader sends no heartbeats after the handover")
 			}
 		})
+	}
+}
+
+// sendRecord is the snapshot transfers of a cluster as their senders report
+// them: when each began and when it was done, by the replica it went to.
+type sendRecord struct {
+	mu            sync.Mutex
+	started, sent map[uint64]time.Time
+}
+
+func newSendRecord() *sendRecord {
+	return &sendRecord{started: make(map[uint64]time.Time), sent: make(map[uint64]time.Time)}
+}
+
+func (r *sendRecord) listener() *config.EventListener {
+	// The first report of a replica stands: the transfers that are compared
+	// are the first ones.
+	note := func(at map[uint64]time.Time) func(config.SnapshotInfo) {
+		return func(info config.SnapshotInfo) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if _, ok := at[info.ReplicaID]; !ok {
+				at[info.ReplicaID] = time.Now()
+			}
+		}
+	}
+	return &config.EventListener{
+		OnSnapshotSendStarted: note(r.started),
+		OnSnapshotSent:        note(r.sent),
+	}
+}
+
+func (r *sendRecord) count() (started, sent int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.started), len(r.sent)
+}
+
+// span returns when the last transfer began, when the first one was done, and
+// the time from the first beginning to the last end.
+func (r *sendRecord) span() (lastStart, firstEnd time.Time, whole time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	starts := slices.SortedFunc(maps.Values(r.started), time.Time.Compare)
+	ends := slices.SortedFunc(maps.Values(r.sent), time.Time.Compare)
+	return starts[len(starts)-1], ends[0], ends[len(ends)-1].Sub(starts[0])
+}
+
+// TestSnapshotSend_TwoMembersCatchUpAtOnce: two members of five that are both
+// behind take the snapshot of one leader at the same time, at a set rate that
+// makes it last longer than an election timeout. Both transfers run together
+// and share the rate, both members have the whole state after it, and the
+// leader keeps its role and its term with the election timers of an ordinary
+// shard.
+func TestSnapshotSend_TwoMembersCatchUpAtOnce(t *testing.T) {
+	const rate = 4 << 20
+	sends := newSendRecord()
+	c := newHandoverClusterOf(t, handoverShape{
+		hosts: 5, behind: 2, rate: rate, shard: testShardConfig, listener: sends.listener(),
+	})
+	leader, term := c.transferCluster.leader(int(c.leader - 1))
+	if leader != c.leader {
+		t.Fatalf("replica %d leads before the transfers, want %d", leader, c.leader)
+	}
+
+	// Whichever transfer comes first stands still at its first read until the
+	// other has begun, so the two overlap on a loaded machine too.
+	first := c.fs[c.leader-1].read
+	first.armed.Store(true)
+	for _, replica := range c.lagging {
+		c.start(replica)
+	}
+	first.awaitHit(t, "the first chunk")
+	if !waitUntil(transferWait, func() bool { started, _ := sends.count(); return started == len(c.lagging) }) {
+		t.Fatal("the second transfer did not begin while the first one ran")
+	}
+	first.end()
+
+	if !waitUntil(transferWait, func() bool { _, sent := sends.count(); return sent == len(c.lagging) }) {
+		t.Fatal("the two transfers were not both done")
+	}
+	lastStart, firstEnd, whole := sends.span()
+	if !lastStart.Before(firstEnd) {
+		t.Fatalf("the second transfer began %v after the first was done", lastStart.Sub(firstEnd))
+	}
+	// What has passed the budget is on the streams before the last transfer is
+	// done. A fifth of the time is left to what the budget lets go at once.
+	state := len(c.lagging) * handoverKeys * handoverValueLen
+	if least := time.Duration(state) * time.Second / rate * 4 / 5; whole < least {
+		t.Fatalf("%d bytes took %v at %d bytes a second, want %v at least", state, whole, rate, least)
+	}
+	for _, replica := range c.lagging {
+		c.awaitState(replica)
+		if n := c.received[replica-1].received.Load(); n == 0 {
+			t.Errorf("replica %d has the state without a snapshot", replica)
+		}
+	}
+	if after, afterTerm := c.agreedLeader(transferWait); after != leader || afterTerm != term {
+		t.Errorf("replica %d leads in term %d after the transfers, want replica %d in term %d", after, afterTerm, leader, term)
+	}
+}
+
+// awaitState waits until the replica holds every value the cluster was given.
+func (c *handoverCluster) awaitState(replica uint64) {
+	c.t.Helper()
+	for i := range handoverKeys {
+		var last any
+		if !waitUntil(transferWait, func() bool {
+			ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+			defer cancel()
+			v, err := c.hosts[replica-1].StaleRead(ctx, transferShard, handoverKey(i))
+			if err != nil {
+				last = err
+				return false
+			}
+			value, ok := v.([]byte)
+			last = len(value)
+			return ok && bytes.Equal(value, handoverValue(i))
+		}) {
+			c.t.Fatalf("replica %d never had the value of %s: last read %v", replica, handoverKey(i), last)
+		}
 	}
 }
 
