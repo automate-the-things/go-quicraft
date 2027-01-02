@@ -591,20 +591,21 @@ func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
 	f.rl.SetStoredSource(stored.Load)
 	f.quiesce.active = true
 	reports := func() int {
+		n := 0
 		for range 3 * f.electionTimeout {
 			f.tickFunc(f)
+			n += len(collectMessages(f, proto.RateLimit))
+			f.drainMessages()
 		}
-		return len(collectMessages(f, proto.RateLimit))
+		return n
 	}
 	if n := reports(); n != 3 {
 		t.Fatalf("a quiesced full follower sent %d reports in three intervals, want 3", n)
 	}
-	f.drainMessages()
 	stored.Store(0)
 	if n := reports(); n != 2 {
 		t.Fatalf("a quiesced follower that holds nothing sent %d reports, want one and its repeat", n)
 	}
-	f.drainMessages()
 	if n := reports(); n != 0 {
 		t.Fatalf("a quiesced follower that holds nothing sent %d reports after the repeat, want none", n)
 	}
