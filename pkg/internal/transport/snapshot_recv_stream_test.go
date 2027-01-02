@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -81,12 +82,47 @@ func sendStreamRecvChunk(t *testing.T, stream *quic.Stream, chunk *proto.Snapsho
 	}
 }
 
-// awaitHeldSnapshotChunk waits until tr has charged a received chunk to its
-// snapshot memory budget.
-func awaitHeldSnapshotChunk(t *testing.T, tr *QUICTransport) {
+// sendStreamRecvChunkHeader writes the frame header of chunk to stream and
+// returns the body that is still to be sent.
+func sendStreamRecvChunkHeader(t *testing.T, stream *quic.Stream, chunk *proto.SnapshotChunk) []byte {
 	t.Helper()
-	pollUntil(t, streamRecvBound, time.Millisecond, "the receiver never held the first chunk",
-		func() bool { return tr.snapshotRecv.AvailableMemory() < tr.snapshotRecv.maxMemory })
+	body := make([]byte, chunk.Size())
+	n, err := chunk.MarshalTo(body)
+	if err != nil {
+		t.Fatalf("MarshalTo: %v", err)
+	}
+	var frame bytes.Buffer
+	if err := writeFrameAt(&frame, body[:n], FlagNone, WireVersion); err != nil {
+		t.Fatalf("writeFrameAt(%d): %v", chunk.ChunkID, err)
+	}
+	writeStreamRecv(t, stream, frame.Next(FrameHeaderSize))
+	return frame.Bytes()
+}
+
+// writeStreamRecv writes raw bytes to stream.
+func writeStreamRecv(t *testing.T, stream *quic.Stream, raw []byte) {
+	t.Helper()
+	if err := stream.SetWriteDeadline(time.Now().Add(streamRecvBound)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	if _, err := stream.Write(raw); err != nil {
+		t.Fatalf("stream write: %v", err)
+	}
+}
+
+// awaitChargedSnapshotChunks waits until tr has charged exactly chunks to its
+// snapshot memory budget. The receiver charges a chunk when it has read the
+// frame header and before it reads the body, so a charge for a chunk whose
+// body was not sent shows that the receiver has finished every earlier chunk
+// and has nothing left to do but wait for that body.
+func awaitChargedSnapshotChunks(t *testing.T, tr *QUICTransport, chunks ...*proto.SnapshotChunk) {
+	t.Helper()
+	var want int64
+	for _, chunk := range chunks {
+		want += int64(chunk.Size()) + snapshotChunkStructBytes
+	}
+	pollUntil(t, streamRecvBound, time.Millisecond, "the receiver never charged the chunks sent to it",
+		func() bool { return tr.snapshotRecv.maxMemory-tr.snapshotRecv.AvailableMemory() == want })
 }
 
 // snapshotPeerUse sums the slots and the memory in use over all peers.
@@ -102,7 +138,8 @@ func snapshotPeerUse(sr *snapshotReceiver) (slots int, reserved int64) {
 
 // TestSnapshotReceiver_EpochPinnedForTheTransfer verifies on a real stream
 // that the epoch a snapshot header names stays registered as in flight while
-// a chunk is still to come, and is released once when the transfer has ended.
+// the receiver waits for the body of a later chunk, and is released once when
+// the transfer has ended.
 func TestSnapshotReceiver_EpochPinnedForTheTransfer(t *testing.T) {
 	const epoch = 42
 	mtls := testMTLSConfig(t)
@@ -123,16 +160,18 @@ func TestSnapshotReceiver_EpochPinnedForTheTransfer(t *testing.T) {
 	t.Cleanup(func() { _ = receiver.Stop() })
 	sender := newStartedTransport(t, mtls, registry.NewRegistry(), newTestHandler())
 
-	stream := openSnapshotRecvStream(t, sender, receiver, streamRecvChunk(0, 2, epoch))
-	sendStreamRecvChunk(t, stream, streamRecvChunk(0, 2, epoch))
+	first, second := streamRecvChunk(0, 2, epoch), streamRecvChunk(1, 2, epoch)
+	stream := openSnapshotRecvStream(t, sender, receiver, first)
+	sendStreamRecvChunk(t, stream, first)
 	pollUntil(t, streamRecvBound, time.Millisecond, "the epoch of the arriving snapshot was never in flight",
 		func() bool { return tracker.registeredCount(epoch)-tracker.deregisteredCount(epoch) == 1 })
-	awaitHeldSnapshotChunk(t, receiver)
+	body := sendStreamRecvChunkHeader(t, stream, second)
+	awaitChargedSnapshotChunks(t, receiver, first, second)
 	if reg, dereg := tracker.registeredCount(epoch), tracker.deregisteredCount(epoch); reg != 1 || dereg != 0 {
-		t.Fatalf("with a chunk outstanding the epoch was registered %d and released %d times, want 1 and 0", reg, dereg)
+		t.Fatalf("with the second chunk's body outstanding the epoch was registered %d and released %d times, want 1 and 0", reg, dereg)
 	}
 
-	sendStreamRecvChunk(t, stream, streamRecvChunk(1, 2, epoch))
+	writeStreamRecv(t, stream, body)
 	if err := stream.Close(); err != nil {
 		t.Fatalf("close stream: %v", err)
 	}
@@ -150,9 +189,10 @@ func TestSnapshotReceiver_EpochPinnedForTheTransfer(t *testing.T) {
 }
 
 // TestSnapshotReceiver_StopEndsStalledStream verifies that Stop ends a
-// receive whose sender went silent after its first chunk, well before the
-// per-frame read deadline: the transfer is counted once, as a shutdown, is
-// not handed on, and gives its memory back.
+// receive that is blocked in the read of a chunk body, because its sender went
+// silent after the second frame header, well before the per-frame read
+// deadline: the transfer is counted once, as a shutdown, is not handed on, and
+// gives its memory back.
 func TestSnapshotReceiver_StopEndsStalledStream(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	handler := newTestHandler()
@@ -161,9 +201,11 @@ func TestSnapshotReceiver_StopEndsStalledStream(t *testing.T) {
 		func(c *Config) { c.Metrics = rec })
 	sender := newStartedTransport(t, mtls, registry.NewRegistry(), newTestHandler())
 
-	stream := openSnapshotRecvStream(t, sender, receiver, streamRecvChunk(0, 3, 0))
-	sendStreamRecvChunk(t, stream, streamRecvChunk(0, 3, 0))
-	awaitHeldSnapshotChunk(t, receiver)
+	first, second := streamRecvChunk(0, 3, 0), streamRecvChunk(1, 3, 0)
+	stream := openSnapshotRecvStream(t, sender, receiver, first)
+	sendStreamRecvChunk(t, stream, first)
+	sendStreamRecvChunkHeader(t, stream, second)
+	awaitChargedSnapshotChunks(t, receiver, first, second)
 
 	stopWithin(context.Background(), t, receiver, "receiver")
 	if t.Failed() {
