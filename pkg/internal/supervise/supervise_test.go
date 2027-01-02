@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -223,6 +224,50 @@ func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
 }
 func (h recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestRunEachQuiet_ReportsNothing: the calls are isolated from each other and
+// from the caller as RunEach does it, and no call gives a contained diagnostic,
+// however it ends.
+func TestRunEachQuiet_ReportsNothing(t *testing.T) {
+	for exitName, exit := range hostileExits {
+		t.Run(exitName, func(t *testing.T) {
+			// Records earlier tests left queued go to their own handlers first.
+			awaitIdle(t, math.MaxInt)
+			baseline := runtime.NumGoroutine()
+			var mu sync.Mutex
+			var records []string
+			prev := slog.Default()
+			slog.SetDefault(slog.New(recordingHandler{mu: &mu, records: &records}))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			dropped := DiagnosticsDropped()
+
+			const calls = 2 * DiagnosticQueueCapacity
+			var order []int
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				RunEachQuiet(calls, func(i int) {
+					order = append(order, i)
+					if i%2 == 0 {
+						exit()
+					}
+				})
+			}()
+			await(t, done, "RunEachQuiet never returned")
+			if len(order) != calls || !slices.IsSorted(order) {
+				t.Errorf("%d calls ran, in order %v; want %d, each once and in order", len(order), slices.IsSorted(order), calls)
+			}
+			// A diagnostic is written by its worker, which ends when its queue
+			// is empty.
+			awaitIdle(t, baseline)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(records) != 0 || DiagnosticsDropped() != dropped {
+				t.Errorf("%d records and %d dropped, want none", len(records), DiagnosticsDropped()-dropped)
+			}
+		})
+	}
+}
 
 // TestRunEach_ReportsGoexit: a callback that calls runtime.Goexit ends only
 // itself, every other callback runs, and the run gives exactly one contained
