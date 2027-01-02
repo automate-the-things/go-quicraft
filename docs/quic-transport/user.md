@@ -51,7 +51,10 @@ If the output has `X509v3 No Revocation Available` (an older OpenSSL prints
 `X509v3 Freshest CRL`, or an `OCSP` entry under `Authority Information Access`.
 An `Authority Information Access` extension that `openssl` prints empty or cannot
 read is refused too, and so is a URI or a DNS name in it with a byte outside
-ASCII, which `openssl` prints as it is. If the certificate has one of these,
+ASCII, which `openssl` prints as it is. Two more malformed names do not show in
+this output: a `DirName` with its attributes joined by `+` in the wrong DER
+order, and the contents of a name printed as `<unsupported>`. Ask your CA about a
+certificate with such a name. If the certificate has one of these faults,
 re-issue it on the same key, without `noRevAvail` or with the other extension
 corrected or left out. Do that before the first node is upgraded, because an
 upgraded node refuses the old certificate.
