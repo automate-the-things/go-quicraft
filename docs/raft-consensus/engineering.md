@@ -1776,8 +1776,8 @@ held bytes.
 
 - `handleLeaderRateLimit` records follower in-memory sizes reported via
   `RateLimit` messages (`msg.Hint` carries the size). A report older than
-  `server.ReportLifetime` (2) report intervals, which are election timeouts, is
-  dropped.
+  `server.ReportLifetime` (2) report intervals, which are election timeouts
+  counted in the leader's own ticks, is dropped.
 - `rateLimited()` applies one rule to the largest of the leader's own held bytes
   and every report: limited above 100% of the limit, released below the release
   level, 70% of the limit. `InMemRateLimiter.BelowRelease` is the one definition
@@ -1797,13 +1797,20 @@ held bytes.
   `RateLimit` message.
 - `tickQuiescedRateLimit()` does the same in a quiesced shard, but only for a
   follower that is above its limit or has reported that it was. Such a follower
-  keeps reporting until `server.ReportLifetime` (2) reports in a row named less
-  than the release level, and is then silent. The first of them releases the
-  leader. The second is for a first one that a full send queue dropped: no
-  message acknowledges a report. A third would change nothing, because the last
-  report at or above the release level has expired on the leader by then. A
-  report at or above the release level in between starts the count again. The
-  leader records these reports without leaving quiesce.
+  keeps reporting until it has handed out `server.ReportLifetime` (2) reports in
+  a row that name less than the release level, and is then silent. The first of
+  them releases the leader. The second is for a first one that a full send queue
+  dropped: no message acknowledges a report. Two is a limit on attempts, not a
+  promise that one arrives. With both lost, the leader admits when the last
+  report at or above the release level expires. The leader expires it by its own
+  ticks, so the second report follows the first after half an election timeout,
+  which leaves a margin for a leader that ticks ahead and for the way. A report
+  at or above the release level in between starts the count again. The leader
+  records these reports without leaving quiesce.
+- A size report is an ordered message, so it waits in the outbound buffer while
+  the step worker drains only free-order messages. It counts, and the time to
+  the next one starts, when it is handed out. While one waits, a due report
+  updates its size instead of adding a second to the same batch.
 - `handleFollowerRateLimit` records the leader's refusal of a forwarded proposal
   when the message comes from the current leader and the shard has a limit. The
   follower then refuses its own proposals until the report expires, two report
