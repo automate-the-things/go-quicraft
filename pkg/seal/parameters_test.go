@@ -1485,6 +1485,9 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 			if err := b.Seal(); err != nil {
 				t.Fatalf("Seal: %v", err)
 			}
+			if err := b.SetSealedRootKey(same); err != nil {
+				t.Fatalf("SetSealedRootKey on the sealed barrier: %v", err)
+			}
 			checkFailedUnseal(t, b, p)
 			if last, _ := p.snapshot(); !bytes.Equal(last.Ciphertext, same.Ciphertext) {
 				t.Error("the write of the failed unseal has another wrapped root key")
