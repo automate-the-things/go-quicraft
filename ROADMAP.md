@@ -70,6 +70,7 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **multi-group-host** — a failed shard reports no leader and no follower progress, as a paused one does — [#2019](../../issues/2019) — open
 - **raft-consensus** — the saved mark of the in-memory log never falls behind its first entry — [#1964](../../issues/1964) — open
 - **seal-barrier** — the review points left on the verified-epoch hook and the log records of a key rotation — [#1659](../../issues/1659) — open
+- **seal-barrier** — the barrier takes and gives the root key through a strategy's protected pair where it has one; consumer go-qrdb `passkey-held-tenant` — [#2518](../../issues/2518) — open
 - **shard-pause** — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
 
 Also open, outside that milestone:
