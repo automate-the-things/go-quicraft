@@ -594,17 +594,22 @@ type raft struct {
 	// is disabled (MaxInMemLogSize == 0).
 	rl *server.InMemRateLimiter
 
-	// rateLimitTick counts ticks between rate limit feedback messages.
-	// Followers send their in-memory log size to the leader every
-	// election timeout.
+	// rateLimitTick counts the ticks since the last size report to the leader
+	// was handed out or, while one still waits in msgs, since it was last
+	// brought up to date. Followers send their in-memory log size to the
+	// leader every election timeout.
 	rateLimitTick int
 	// rateLimitReportsOwed is the number of reports below the release level
 	// (server.InMemRateLimiter.BelowRelease) this follower still owes the
 	// leader. A report, quiesced or not, that names more bytes than the limit
 	// sets it to server.ReportLifetime, and each report below the release
 	// level takes one off. While it is not zero a quiesced follower keeps
-	// reporting (tickQuiescedRateLimit). sendRateLimitMessage sets it.
+	// reporting (tickQuiescedRateLimit). A report counts when it is handed
+	// out, not while it waits in msgs (rateLimitReportsHandedOut).
 	rateLimitReportsOwed int
+	// rateLimitReportQueued is true while msgs may hold a size report, so
+	// that a drain looks for one only then.
+	rateLimitReportQueued bool
 
 	// PRNG for election jitter, seeded from crypto/rand.
 	rng *mathrand.Rand
@@ -4720,31 +4725,76 @@ func (r *raft) tickQuiescedRateLimit() {
 }
 
 // sendRateLimitMessage sends the local in-memory log size to the leader
-// via a RateLimit message. The Hint field carries the size, and
-// rateLimitReportsOwed follows that same size: all reports are owed after one
-// over the limit, one less after each below the release level, and all again
-// when a report in between interrupts them, because that one starts a new
-// expiry on the leader.
+// via a RateLimit message. The Hint field carries the size. A report to this
+// leader that still waits in the outbound buffer is brought up to date
+// instead: a size report is ordered (IsFreeOrder), so it can wait there for
+// many ticks, and two reports in one batch are lost together.
 func (r *raft) sendRateLimitMessage() {
 	if r.leaderID == noLeader {
 		return
 	}
 	held := r.rl.HeldBytes()
-	switch {
-	case held > r.rl.MaxSize():
-		r.rateLimitReportsOwed = server.ReportLifetime
-	case r.rateLimitReportsOwed == 0:
-		// The leader needs no report from this follower to admit.
-	case r.rl.BelowRelease(held):
-		r.rateLimitReportsOwed--
-	default:
-		r.rateLimitReportsOwed = server.ReportLifetime
+	if r.rateLimitReportQueued {
+		for i := range r.msgs {
+			m := &r.msgs[i]
+			if isSizeReport(m) && m.To == r.leaderID && m.Term == r.term {
+				m.Hint = held
+				return
+			}
+		}
 	}
+	r.rateLimitReportQueued = true
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
 		Hint: held,
 	})
+}
+
+// isSizeReport reports whether m carries a replica's log size, and not a
+// leader's log-memory refusal, which is a RateLimit too.
+func isSizeReport(m *proto.Message) bool {
+	return m.Type == proto.RateLimit && m.Hint != logMemoryFullHint
+}
+
+// rateLimitReportsHandedOut counts the size reports among msgs, a batch that
+// just left the outbound buffer, and starts the time to the next report.
+// rateLimitReportsOwed follows the sizes they name: all reports are owed after
+// one over the limit, one less after each below the release level, and all
+// again when a report in between interrupts them, because that one starts a
+// new expiry on the leader.
+func (r *raft) rateLimitReportsHandedOut(msgs []proto.Message) {
+	r.rateLimitReportQueued = false
+	for i := range msgs {
+		if !isSizeReport(&msgs[i]) {
+			continue
+		}
+		r.rateLimitTick = 0
+		size := msgs[i].Hint
+		switch {
+		case size > r.rl.MaxSize():
+			r.rateLimitReportsOwed = server.ReportLifetime
+		case r.rateLimitReportsOwed == 0:
+			// The leader needs no report from this follower to admit.
+		case r.rl.BelowRelease(size):
+			r.rateLimitReportsOwed--
+		default:
+			r.rateLimitReportsOwed = server.ReportLifetime
+		}
+	}
+}
+
+// rateLimitReportTakenBack undoes the count of m when m is a size report that
+// returns to the outbound buffer after a drain: it is counted again when it is
+// handed out again.
+func (r *raft) rateLimitReportTakenBack(m *proto.Message) {
+	if r.rl == nil || !isSizeReport(m) {
+		return
+	}
+	r.rateLimitReportQueued = true
+	if r.rl.BelowRelease(m.Hint) {
+		r.rateLimitReportsOwed = min(r.rateLimitReportsOwed+1, server.ReportLifetime)
+	}
 }
 
 // handleLeaderRateLimit records a follower's in-memory log size for
@@ -5833,6 +5883,9 @@ func (r *raft) drainMessages() []proto.Message {
 	r.msgs = r.msgsBuf[:0]
 	r.msgsBuf = msgs[:0]
 	r.orderedHeld = 0
+	if r.rateLimitReportQueued {
+		r.rateLimitReportsHandedOut(msgs)
+	}
 	return msgs
 }
 
@@ -5868,6 +5921,7 @@ func (r *raft) withholdOrderedMessages(msgs []proto.Message, holdOrdered, holdRe
 			msgs[n] = msgs[i]
 			n++
 		} else {
+			r.rateLimitReportTakenBack(&msgs[i])
 			r.msgs = append(r.msgs, msgs[i])
 		}
 	}
@@ -5883,6 +5937,9 @@ func (r *raft) requeueMessages(msgs []proto.Message) {
 	// The requeued messages were handed out as ordered once already; they
 	// keep that classification ahead of whatever is queued now.
 	r.orderedHeld = min(r.orderedHeld, len(r.msgs)) + len(msgs)
+	for i := range msgs {
+		r.rateLimitReportTakenBack(&msgs[i])
+	}
 	if len(r.msgs) == 0 {
 		r.msgs = append(r.msgs, msgs...)
 		return
