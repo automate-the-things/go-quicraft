@@ -4,8 +4,12 @@
 package waldb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io/fs"
+	"maps"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -397,6 +401,298 @@ func TestSaveState_UnfinishedRollbackLeavesNoRecord(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestSaveState_UnfinishedRollbackOfFirstShardLeavesNoRecord fails a batch over
+// two shards and ends the rollback of the first one in its truncation, so that
+// the rollback of the second one never begins. Close runs on what is left, and
+// a reopened store holds no record of the batch on either shard.
+func TestSaveState_UnfinishedRollbackOfFirstShardLeavesNoRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cmdLen int   // of the last entry of the second shard
+		room   int64 // in the segment of the second shard; 0: all of it
+	}{
+		{"records in the open block", 16, 0},
+		{"records in the file", 3000, 0},
+		{"records in two segments", 3000, 400},
+	} {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(tc.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				dir := t.TempDir()
+				db := openReplacedDB(t, dir)
+				defer func() { _ = db.Close() }()
+				for _, shardID := range []uint64{1, 2} {
+					if err := db.SaveEntries(shardID, 1, abnormalEntries(1, abnormalAcked, 1000)); err != nil {
+						t.Fatalf("SaveEntries: %v", err)
+					}
+				}
+				if tc.room != 0 {
+					limitSegment(db, 2, tc.room)
+				}
+				first := db.getShard(2).activeSegmentID
+				f := hookSegment(db, 1)
+				var failed bool
+				f.writeAt = func() error {
+					if failed {
+						return nil
+					}
+					failed = true
+					return errAbnormalFault
+				}
+				f.truncate = func() error { trip.trip(); return nil }
+
+				runWriteAbnormal(t, db, abnormalWrite{name: "SaveState", run: func(db *DB) error {
+					return db.SaveState([]logdb.Update{
+						{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+						{ShardID: 2, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+						{ShardID: 2, ReplicaID: 1, Entries: abnormalEntries(7, 7, tc.cmdLen)},
+						{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(7, 7, 3000)},
+					})
+				}}, trip)
+				if rotated := db.getShard(2).activeSegmentID != first; rotated != (tc.room != 0) {
+					t.Fatalf("the batch rotated the second shard: %v, want %v", rotated, tc.room != 0)
+				}
+				if !db.poisoned.Load() {
+					t.Error("the store still takes writes")
+				}
+				runAbnormal(t, "Close", func() { _ = db.Close() })
+
+				reopened := openReplacedDB(t, dir)
+				defer func() { _ = reopened.Close() }()
+				for _, shardID := range []uint64{1, 2} {
+					if _, last, err := reopened.EntryRange(shardID, 1); err != nil || last != abnormalAcked {
+						t.Errorf("shard %d: last entry after the reopen = %d, %v; want %d, nil", shardID, last, err, abnormalAcked)
+					}
+					checkEntries(t, reopened, shardID, abnormalAcked)
+				}
+			})
+		}
+	}
+}
+
+// rollbackRoot is the directory the in-memory file systems below hold.
+const rollbackRoot = "/mnt/rollback"
+
+// failWriteFS fails the second write to one segment file.
+type failWriteFS struct {
+	*crashFS
+	name   string
+	onFail func()
+}
+
+func (f *failWriteFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+	file, err := f.crashFS.OpenFile(name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	hooked := &hookFile{File: file}
+	if filepath.Base(name) == f.name {
+		var writes int
+		hooked.writeAt = func() error {
+			if writes++; writes != 2 {
+				return nil
+			}
+			f.onFail()
+			return errAbnormalFault
+		}
+	}
+	return hooked, nil
+}
+
+// failSpanningBatch acknowledges abnormalAcked entries and then fails a batch
+// in the fourth segment it writes to, so that its rollback has two segments
+// between the one of the checkpoint and the active one. onOp runs before each
+// file operation of the rollback. end receives the error of the
+// batch; it is not called when onOp ends the batch.
+func failSpanningBatch(t *testing.T, onOp func(c *crashFS), end func(error)) (*DB, *crashFS) {
+	t.Helper()
+	const active = 3
+	cfs := newCrashFS(rollbackRoot)
+	fsys := &failWriteFS{crashFS: cfs, name: segmentFilename(active), onFail: func() {
+		cfs.setHook(func(crashOp, string) { onOp(cfs) })
+	}}
+	db := openReplacedDB(t, rollbackRoot, WithFS(fsys), WithMaxFileSize(8*1024))
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SaveEntries(1, 1, abnormalEntries(1, abnormalAcked, 16)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	var updates []logdb.Update
+	for i := abnormalAcked + 1; i <= abnormalAcked+12; i++ {
+		updates = append(updates, logdb.Update{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(i, i, 3000)})
+	}
+	runAbnormal(t, "SaveState", func() { end(db.SaveState(updates)) })
+	cfs.setHook(nil)
+	if got := db.getShard(1).activeSegmentID; got != active {
+		t.Fatalf("the batch ended in segment %d, want %d", got, active)
+	}
+	return db, cfs
+}
+
+// diskStates returns every state the disk can be in when the store stops now:
+// each file with or without the changes no sync has covered, and each removed
+// file gone or, until the directory is synced, still there.
+func (c *crashFS) diskStates() []map[string][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	states := []map[string][]byte{{}}
+	add := func(path string, n *crashNode, removed bool) {
+		var next []map[string][]byte
+		for _, st := range states {
+			if removed {
+				next = append(next, st)
+			}
+			for i, content := range [][]byte{n.live, n.durable} {
+				if i == 1 && bytes.Equal(n.live, n.durable) {
+					break
+				}
+				with := maps.Clone(st)
+				with[path] = bytes.Clone(content)
+				next = append(next, with)
+			}
+		}
+		states = next
+	}
+	for path, n := range c.nodes {
+		if !n.dir {
+			add(path, n, false)
+		}
+	}
+	for path, n := range c.tombs {
+		add(path, n, true)
+	}
+	return states
+}
+
+// lastEntryOnDisk opens a store over the files of one disk state and returns
+// its last entry. It fails the test when the log does not run without a hole
+// from entry 1 to there, or ends before the last acknowledged entry.
+func lastEntryOnDisk(t *testing.T, state map[string][]byte) uint64 {
+	t.Helper()
+	cfs := newCrashFS(rollbackRoot)
+	for path, content := range state {
+		if err := cfs.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		cfs.nodes[path] = &crashNode{live: bytes.Clone(content), durable: bytes.Clone(content), entryDurable: true}
+	}
+	db := openReplacedDB(t, rollbackRoot, WithFS(cfs), WithMaxFileSize(8*1024))
+	defer func() { _ = db.Close() }()
+	_, last, err := db.EntryRange(1, 1)
+	if err != nil || last < abnormalAcked {
+		t.Fatalf("last entry = %d, %v; want at least %d, nil", last, err, abnormalAcked)
+	}
+	checkEntries(t, db, 1, last)
+	return last
+}
+
+// TestSaveState_RollbackOverSegmentsLeavesNoHole fails a batch that spans four
+// segments and opens every state the disk can be in before and after each file
+// operation of the rollback. Each holds the log before the batch, followed by
+// a prefix of the batch or by nothing.
+func TestSaveState_RollbackOverSegmentsLeavesNoHole(t *testing.T) {
+	var stops [][]map[string][]byte
+	var saveErr error
+	_, cfs := failSpanningBatch(t,
+		func(c *crashFS) { stops = append(stops, c.diskStates()) },
+		func(err error) { saveErr = err })
+	if !errors.Is(saveErr, errAbnormalFault) || errors.Is(saveErr, ErrDBPoisoned) {
+		t.Fatalf("SaveState = %v, want the failed write and a complete rollback", saveErr)
+	}
+	for i, states := range stops {
+		t.Run("before operation "+strconv.Itoa(i+1), func(t *testing.T) {
+			for _, state := range states {
+				lastEntryOnDisk(t, state)
+			}
+		})
+	}
+	t.Run("after the last operation", func(t *testing.T) {
+		for _, state := range cfs.diskStates() {
+			if last := lastEntryOnDisk(t, state); last != abnormalAcked {
+				t.Errorf("last entry = %d, want %d", last, abnormalAcked)
+			}
+		}
+	})
+}
+
+// TestSaveState_UnfinishedRollbackOverSegmentsLeavesNoHole ends the same
+// rollback abnormally before each of its file operations. The store is stopped,
+// and after Close the log has no hole.
+func TestSaveState_UnfinishedRollbackOverSegmentsLeavesNoHole(t *testing.T) {
+	for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+		t.Run(exit.String(), func(t *testing.T) {
+			for stop := 1; ; stop++ {
+				trip := &tripOnce{exit: exit}
+				var ops int
+				db, cfs := failSpanningBatch(t, func(*crashFS) {
+					if ops++; ops == stop {
+						trip.trip()
+					}
+				}, func(error) {})
+				if !trip.fired.Load() {
+					if stop == 1 {
+						t.Fatal("the rollback made no file operation")
+					}
+					return
+				}
+				t.Run("operation "+strconv.Itoa(stop), func(t *testing.T) {
+					if !db.poisoned.Load() {
+						t.Error("the store still takes writes")
+					}
+					runAbnormal(t, "Close", func() { _ = db.Close() })
+					for _, state := range cfs.diskStates() {
+						lastEntryOnDisk(t, state)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestRollback_IntermediateSegmentCutFailurePoisonsDB fails the cut of a
+// segment between the one of the checkpoint and the active one. The store is
+// stopped, and the error names that segment.
+func TestRollback_IntermediateSegmentCutFailurePoisonsDB(t *testing.T) {
+	ffs := &faultFS{FS: defaultFS()}
+	db := openReplacedDB(t, t.TempDir(), WithFS(ffs))
+	defer func() { _ = db.Close() }()
+	if err := db.SaveEntries(1, 1, abnormalEntries(1, abnormalAcked, 16)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	seg := shard.activeSegment
+	cp := shardCheckpoint{
+		fileOffset:  seg.fileOffset,
+		blockOffset: seg.blockOffset,
+		recordCount: seg.RecordCount(),
+		seg:         seg,
+		segID:       shard.activeSegmentID,
+		valid:       true,
+	}
+	shard.mu.Unlock()
+	between := rotateTo(t, db, 1)
+	rotateTo(t, db, 1)
+	ffs.arm(func(f *faultFS) {
+		f.failNames = map[string]bool{segmentFilename(between): true}
+		f.failOpenFile = errAbnormalFault
+	})
+
+	shard.mu.Lock()
+	err := rollbackShard(shard, &cp)
+	shard.mu.Unlock()
+
+	if !errors.Is(err, ErrDBPoisoned) || !errors.Is(err, errAbnormalFault) {
+		t.Errorf("rollbackShard = %v, want ErrDBPoisoned and %v", err, errAbnormalFault)
+	}
+	var discardErr *SegmentDiscardError
+	if !errors.As(err, &discardErr) || discardErr.SegmentID != between {
+		t.Errorf("rollbackShard = %v, want a *SegmentDiscardError of segment %d", err, between)
+	}
+	if !db.poisoned.Load() {
+		t.Error("the store still takes writes")
 	}
 }
 

@@ -289,7 +289,7 @@ func writeWALFormat(filesystem FS, dir string, blockSize int, noSync bool) error
 	binary.LittleEndian.PutUint32(buf[8:12], walFormatVersion)
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(blockSize))
 
-	_, err := publishFile(filesystem, dir, walFormatFilename, walFormatTempFilename, buf, noSync)
+	_, _, err := publishFile(filesystem, dir, walFormatFilename, walFormatTempFilename, buf, noSync, nil)
 	return err
 }
 

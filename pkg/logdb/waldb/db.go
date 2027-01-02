@@ -388,10 +388,14 @@ type DB struct {
 	// writeGateLocked. Tests set it before any writer runs, to learn that a
 	// writer is past a gate without sleeping; it is nil otherwise.
 	gateHook func(gateStage)
-	// poisonHook, when set, is called by poison before it sets the flag.
+	// poisonHook, when set, is called by setPoisoned before it sets the flag.
 	// Tests set it before any writer runs, to hold the poison step and see
 	// what another writer does meanwhile; it is nil otherwise.
 	poisonHook func(cause error)
+	// syncHook, when set, is called at each syncStage of a batch over several
+	// shards. Tests set it before any writer runs, to hold the goroutine of
+	// SaveState and to learn of a result without sleeping; it is nil otherwise.
+	syncHook func(syncStage)
 }
 
 // errWriteDidNotReturn is the cause of the stop after a write that ended by a
@@ -408,16 +412,30 @@ var errDirFlushDidNotReturn = errors.New("waldb: a directory flush ended without
 // that did not return. Idempotent; the first call logs the cause at Error
 // level. The flag is set before the log call, which may not return.
 func (db *DB) poison(cause error) {
+	if db.setPoisoned(cause) {
+		db.logPoisoned(cause)
+	}
+}
+
+// setPoisoned is poison without the log call, for a goroutine in which no log
+// handler of the application may run. It reports whether this call set the
+// flag: then the cause is the first one, and someone has to log it
+// (logPoisoned).
+func (db *DB) setPoisoned(cause error) bool {
 	if db.poisonHook != nil {
 		db.poisonHook(cause)
 	}
-	if db.poisoned.CompareAndSwap(false, true) {
-		slog.Error("waldb: fsync failure — poisoning database (fail-stop); "+
-			"all further writes will be refused, restart required",
-			"dir", db.dir,
-			"error", cause,
-		)
-	}
+	return db.poisoned.CompareAndSwap(false, true)
+}
+
+// logPoisoned logs the cause of the stop. The caller holds the true result of
+// setPoisoned, so the stop is logged once.
+func (db *DB) logPoisoned(cause error) {
+	slog.Error("waldb: fsync failure — poisoning database (fail-stop); "+
+		"all further writes will be refused, restart required",
+		"dir", db.dir,
+		"error", cause,
+	)
 }
 
 // writeGate returns the error that must abort a write operation: ErrClosed
@@ -559,6 +577,11 @@ type walShard struct {
 	activeSegment   *segment
 	activeSegmentID uint64
 	nextSegmentID   uint64
+
+	// pendingRollback is the checkpoint of a rollback that is due and has not
+	// begun, of a batch that rotated the segment (markRollback). close runs it.
+	// Guarded by mu.
+	pendingRollback shardCheckpoint
 
 	// poison fail-stops the owning DB after an fsync failure on this
 	// shard (see DB.poison). Nil when the shard is used standalone in
@@ -3854,13 +3877,25 @@ func (s *walShard) takePendingFsync() []time.Duration {
 // a torn block write or a WriteAt onto a recycled fd. The closed flag set
 // here keeps any later writer from recreating a segment (see
 // ensureActiveSegment).
-func (s *walShard) close() error {
+//
+// A rollback that is still due (pendingRollback) runs first. The close of the
+// segment is deferred, so it happens even when that rollback does not return.
+func (s *walShard) close() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
 	s.releaseHeldPins()
-	if s.activeSegment != nil {
-		return s.closeActiveSegment(false)
+	defer func() {
+		if s.activeSegment == nil {
+			return
+		}
+		if closeErr := s.closeActiveSegment(false); err == nil {
+			err = closeErr
+		}
+	}()
+	if s.pendingRollback.valid {
+		cp := s.pendingRollback
+		return rollbackShard(s, &cp)
 	}
 	return nil
 }
@@ -4300,6 +4335,12 @@ type shardCheckpoint struct {
 	valid bool
 }
 
+// inActiveSegment reports whether cp was captured in the segment that is still
+// the active one of s, so that the batch did not rotate it.
+func (cp *shardCheckpoint) inActiveSegment(s *walShard) bool {
+	return s.activeSegment != nil && (cp.seg == nil || s.activeSegment == cp.seg)
+}
+
 // pendingEntryUpdate captures a deferred entry map and index update.
 type pendingEntryUpdate struct {
 	key     nodeKey
@@ -4448,6 +4489,16 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 // re-locking. writeErr is the originating Phase 1 failure; if rollback itself
 // fails, both the write error and the discard errors are surfaced.
 //
+// The cut of every shard is recorded before the first rollback I/O
+// (markRollback). A rollback that ends by a panic or runtime.Goexit keeps the
+// later shards from being rolled back here, and Close then makes their cuts.
+// One case stays open: when the interrupted rollback is that of a shard whose
+// segment the batch rotated, Close only empties the active segment, and the
+// next open may replay records of the batch from the segments below it, always
+// a prefix of the batch without a hole (see rollbackShard). Close cannot tell
+// how far that rollback came or whether one of its flushes had failed, and a cut
+// of the lower segment after a failed one could leave a hole in the log.
+//
 // The batch's staged epochs are discarded along with the records they belong
 // to — that is the whole point of deferring them to the commit point — EXCEPT
 // when the rollback could not be proven durable. See commitPendingEpochs.
@@ -4456,6 +4507,11 @@ func (db *DB) rollbackBatch(
 	pending *[DefaultShardCount]pendingMemUpdates,
 	writeErr error,
 ) error {
+	for j := range checkpoints {
+		if checkpoints[j].valid {
+			db.shards[j].markRollback(&checkpoints[j])
+		}
+	}
 	var discardErrors []error
 	for j := range checkpoints {
 		if !checkpoints[j].valid {
@@ -4480,6 +4536,23 @@ func (db *DB) rollbackBatch(
 		return &BatchWriteError{WriteErr: writeErr, DiscardErrors: discardErrors}
 	}
 	return writeErr
+}
+
+// markRollback records, without any I/O, that the shard is due to be rolled
+// back to cp, so that close makes the cut when rollbackShard never begins. The
+// active segment is cut to the checkpoint, or to nothing when the batch rotated
+// into it. In the second case the segments below it, closed already, hold
+// records of the batch too, and close runs the whole rollback. The caller must
+// hold s.mu.
+func (s *walShard) markRollback(cp *shardCheckpoint) {
+	if cp.inActiveSegment(s) {
+		s.activeSegment.markDiscard(cp.fileOffset + int64(cp.blockOffset))
+		return
+	}
+	if s.activeSegment != nil {
+		s.activeSegment.markDiscard(0)
+	}
+	s.pendingRollback = *cp
 }
 
 // commitPendingEpochs folds a batch's staged record landings into their shards'
@@ -4523,14 +4596,17 @@ func (db *DB) commitPendingEpochs(pending *[DefaultShardCount]pendingMemUpdates)
 // Rotation case: a write hit ErrSegmentFull mid-batch and rotateSegment
 // installed one or more new segments (the old ones were sync+closed with
 // batch data). DiscardPending with the old checkpoint offsets would truncate
-// the WRONG (new) segment. Instead we work HIGH TO LOW: (1) delete any
-// intermediate segments created entirely from batch data, (2) empty the
-// current active segment, (3) fsync the directory, and only then (4) truncate
-// the checkpoint segment back to its pre-batch durable boundary. This
-// guarantees recovery replays only the pre-batch prefix, and — because the low
-// segment is cut last — that a crash at any point in between leaves a valid
-// prefix rather than a hole. See the ordering note in the body.
+// the WRONG (new) segment. Instead we work HIGH TO LOW: (1) empty the current
+// active segment, (2) empty the intermediate segments, which hold only batch
+// data, from the highest to the lowest, (3) unlink them in the same order and
+// fsync the directory, and only then (4) truncate the checkpoint segment back
+// to its pre-batch durable boundary. Every cut is durable before the next one
+// begins, so a crash at any point in between leaves the pre-batch log followed
+// by a prefix of the batch, or by nothing. See the ordering note in the body.
 func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
+	// Begun: close must not run it a second time (see rollbackBatch).
+	ds.pendingRollback = shardCheckpoint{}
+
 	// Nothing was written against a known position, so there is nothing to
 	// undo. An absent active segment is NOT such a case: rotateSegment drops
 	// the handle when the post-Sync Close fails, and that Sync already made
@@ -4556,45 +4632,26 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 	}()
 
 	// No rotation: the active segment is the checkpoint segment.
-	if ds.activeSegment != nil && (cp.seg == nil || ds.activeSegment == cp.seg) {
+	if cp.inActiveSegment(ds) {
 		return ds.activeSegment.DiscardPending(cp.fileOffset, cp.blockOffset, cp.recordCount)
 	}
 
-	// Rotation occurred. The rollback runs HIGH TO LOW — intermediates deleted,
-	// active segment emptied, directory fsynced, and only then the checkpoint
-	// segment truncated — so that every crash state in between is a valid
-	// prefix of the pre-batch log.
-	//
-	// The reverse order is not: truncating the checkpoint segment first leaves
-	// it ending cleanly at a record boundary with the higher segments still
-	// holding their (fsynced, CRC-valid) batch records, so a crash there is
-	// followed by a recovery that replays the checkpoint segment in full and
-	// then every segment above it — resurrecting the batch records the caller
-	// was told had FAILED, with a hole where the truncated ones were. Crashing
-	// under the order below can only leave batch records in the checkpoint
-	// segment's own tail, which is an ordinary interrupted write and is exactly
-	// what a crash one instruction earlier would have left anyway.
+	// Rotation occurred. The rollback runs HIGH TO LOW, because recovery
+	// accepts a gap in the segment IDs and an empty segment below another one,
+	// and replays whatever is left: batch records in a segment above one that
+	// was already emptied, unlinked or cut would replay with a hole below them.
+	// Each segment is therefore emptied, with its own fsync, before the one
+	// below it is touched. The unlinks come after the last of these, so it does
+	// not matter which of them a crash keeps. Until the checkpoint segment is
+	// cut, batch records can only be left as a prefix of the batch, which is an
+	// ordinary interrupted write.
 	cleanEnd := cp.fileOffset + int64(cp.blockOffset)
-
-	// Delete intermediate segments that contain only batch data.
-	for id := cp.segID + 1; id < ds.activeSegmentID; id++ {
-		name := filepath.Join(ds.dir, segmentFilename(id))
-		if rmErr := ds.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			return &SegmentDiscardError{SegmentID: id, Err: rmErr}
-		}
-		delete(ds.knownSegments, id)
-		// The epoch map is dataMu state; take it for the delete alone so no
-		// lock is held across the Remove above.
-		ds.dataMu.Lock()
-		delete(ds.segmentEpochs, id)
-		ds.dataMu.Unlock()
-	}
 
 	// Empty the current segment (all its content is batch data). It remains
 	// the active segment: a zero-length / all-zero file replays to nothing, so
-	// recovery is correct. Two tolerated side effects: (1) its ID is now
-	// non-contiguous with the checkpoint segment because the intermediates
-	// were deleted — recovery sorts segment IDs, so a gap is fine; (2) the
+	// recovery is correct. Two tolerated side effects: (1) its ID is
+	// non-contiguous with the checkpoint segment once the intermediates are
+	// deleted — recovery sorts segment IDs, so a gap is fine; (2) the
 	// truncation to 0 drops the fallocate reservation, which DiscardPending
 	// re-takes.
 	//
@@ -4615,15 +4672,34 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 		}
 	}
 
-	// Make the segment-file deletions durable BEFORE the checkpoint segment is
-	// cut. Without a directory fsync a crash right after rollback could
-	// resurrect a deleted intermediate segment's directory entry, and recovery
-	// would replay its (CRC-valid) batch records that were supposed to be
-	// discarded — resurrecting writes the caller was told had failed. A
-	// directory-fsync failure here is therefore fail-stop, exactly like the
-	// data-fsync failures in syncSegment/writeRecord: the rollback cannot be
-	// proven durable, so the DB is poisoned and the error is surfaced through
-	// rollbackBatch to the SaveState caller.
+	// Empty the intermediate segments, then unlink them. An ID without a file
+	// holds no record.
+	for above := ds.activeSegmentID; above > cp.segID+1; above-- {
+		if err := truncateClosedSegment(ds, above-1, 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	for above := ds.activeSegmentID; above > cp.segID+1; above-- {
+		id := above - 1
+		name := filepath.Join(ds.dir, segmentFilename(id))
+		if rmErr := ds.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return &SegmentDiscardError{SegmentID: id, Err: rmErr}
+		}
+		delete(ds.knownSegments, id)
+		// The epoch map is dataMu state; take it for the delete alone so no
+		// lock is held across the Remove above.
+		ds.dataMu.Lock()
+		delete(ds.segmentEpochs, id)
+		ds.dataMu.Unlock()
+	}
+
+	// Make the segment-file deletions durable before the checkpoint segment is
+	// cut. The deleted files were emptied durably, so a directory entry that a
+	// crash brings back replays to nothing. A directory-fsync failure is
+	// fail-stop all the same, exactly like the data-fsync failures in
+	// syncSegment/writeRecord: the rollback cannot be proven durable, so the DB
+	// is poisoned and the error is surfaced through rollbackBatch to the
+	// SaveState caller.
 	if err := ds.syncDirFailStop(ds.dir); err != nil {
 		return errors.Join(ErrDBPoisoned, err)
 	}
@@ -4657,6 +4733,17 @@ func truncateClosedSegment(ds *walShard, segID uint64, size int64) error {
 	return f.Close()
 }
 
+// syncStage names a point of syncDirtyShardsLocked's parallel sync.
+type syncStage uint8
+
+const (
+	// syncSent is reached by a worker that has sent its result.
+	syncSent syncStage = iota
+	// syncReceive is reached by the goroutine of SaveState before it receives
+	// a result.
+	syncReceive
+)
+
 // shardSyncResult is one shard's result in syncDirtyShardsLocked's parallel
 // sync.
 type shardSyncResult struct {
@@ -4664,6 +4751,9 @@ type shardSyncResult struct {
 	latency time.Duration
 	synced  bool
 	err     error
+	// stopped reports that this sync's failure stopped the DB. The receiver
+	// logs the stop.
+	stopped bool
 }
 
 // syncDirtyShardsLocked fsyncs every dirty shard's active segment to stable
@@ -4676,13 +4766,15 @@ type shardSyncResult struct {
 // and the go statement establishes happens-before from the Phase 1 writes, so
 // the concurrent syncs are race-free.
 //
-// The first failed sync poisons the DB as soon as its result arrives: the other
-// syncs may take long, and no writer of another shard may get through
-// meanwhile. The stop logs, so a log handler of the application runs here, in
-// the goroutine of SaveState and after the flag is set; it may end that
-// goroutine. Every other sync is waited for even then, before the caller
-// releases the locks. No metrics collector is called: each shard's latency is
-// queued (pendingFsync) and SaveState observes it once the batch is settled.
+// The first failed sync poisons the DB in its own goroutine, before its result
+// is sent: the other syncs and the goroutine of SaveState may take long, and no
+// writer of another shard may get through meanwhile. The log call of the stop
+// runs a log handler of the application, so it is made here, in the goroutine
+// of SaveState; it may end that goroutine. Every other sync is waited for even
+// then, before the caller releases the locks. No metrics collector is called:
+// each shard's latency is queued (pendingFsync) and SaveState observes it once
+// the batch is settled. The error returned is the cause of the stop, or the
+// first one received when the DB was stopped already.
 func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
@@ -4704,37 +4796,51 @@ func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, d
 		// Parallel sync across shards — each fdatasync runs concurrently.
 		// The goroutines call no metrics collector and no log handler: a
 		// panic of one would end the process instead of reaching the caller
-		// of SaveState. The result is sent in a defer, so this loop ends even
-		// when a file system ends the goroutine inside the sync.
+		// of SaveState. The stop and the send are deferred, so both happen
+		// even when a file system ends the goroutine inside the sync.
 		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
 					r := shardSyncResult{shard: s, err: errWriteDidNotReturn}
-					defer func() { resCh <- r }()
+					defer func() {
+						if r.err != nil {
+							r.stopped = db.setPoisoned(r.err)
+						}
+						resCh <- r
+						if db.syncHook != nil {
+							db.syncHook(syncSent)
+						}
+					}()
 					r.latency, r.synced, r.err = s.timedSync()
 				}(dirtyShards[i])
 			}
 		}
 		received := 0
-		receive := func() error {
+		receive := func() shardSyncResult {
+			if db.syncHook != nil {
+				db.syncHook(syncReceive)
+			}
 			r := <-resCh
 			received++
 			if r.synced {
 				r.shard.pendingFsync = append(r.shard.pendingFsync, r.latency)
 			}
-			return r.err
+			return r
 		}
 		defer func() {
 			for received < dirtyCount {
-				_ = receive() // the DB is poisoned already
+				_ = receive() // the log call of the stop did not return
 			}
 		}()
 		var firstErr error
 		for range dirtyCount {
-			if err := receive(); err != nil && firstErr == nil {
-				firstErr = err
-				db.poison(err)
+			r := receive()
+			if r.stopped || firstErr == nil {
+				firstErr = r.err
+			}
+			if r.stopped {
+				db.logPoisoned(r.err)
 			}
 		}
 		return firstErr

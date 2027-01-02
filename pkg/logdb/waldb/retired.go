@@ -215,7 +215,7 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 	}()
 	// A failed flush calls failPublished before the directory is closed, a
 	// failed open or close of it when it is reported.
-	published, flushFailed, err := publishFileFailStop(filesystem, dir, retiredFilename, retiredTempFilename, marshalRetiredRegistry(next), noSync, failPublished)
+	published, flushFailed, err := publishFile(filesystem, dir, retiredFilename, retiredTempFilename, marshalRetiredRegistry(next), noSync, failPublished)
 	if err != nil {
 		if published && !flushFailed && failPublished != nil {
 			failPublished(err)
