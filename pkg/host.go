@@ -9024,6 +9024,9 @@ var ErrEntropyDegenerate = errors.New(
 // sm.ResultSessionExpired, and the session must belong to the specified
 // shard. On success the session is prepared for normal proposals.
 //
+// A call whose context has already ended returns ErrCanceled or ErrTimeout and
+// leaves the session as it was.
+//
 // It returns ErrInvalidOperation, with the session left as it was, on a
 // witness and on a replica the membership lists with a witness role its
 // configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
@@ -9063,6 +9066,11 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
+	// proposeSession checks the context too, but only after the session has been
+	// changed.
+	if err := ctx.Err(); err != nil {
+		return nil, mapContextError(err)
+	}
 
 	session.PrepareForRegister()
 
@@ -9096,6 +9104,9 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 // Raft consensus. Returns a RequestState that resolves when the
 // unregistration is committed and applied.
 //
+// A call whose context has already ended returns ErrCanceled or ErrTimeout and
+// leaves the session as it was, so it can still propose.
+//
 // It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error. Nothing can have
 // registered a session there, so there is nothing to close.
@@ -9123,6 +9134,11 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 	// as it was (see refuseSessionOp).
 	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
+	}
+	// proposeSession checks the context too, but only after the session has been
+	// changed.
+	if err := ctx.Err(); err != nil {
+		return nil, mapContextError(err)
 	}
 
 	session.PrepareForUnregister()

@@ -11,7 +11,7 @@ import (
 // TestNodeHost_SyncCallsCancelledContext checks that every Sync call that
 // takes a context returns ErrCanceled, and no deadline error, for a context
 // that is cancelled while its deadline is still ahead, and that the call
-// changes nothing.
+// changes nothing: the session of a cancelled SyncCloseSession still proposes.
 func TestNodeHost_SyncCallsCancelledContext(t *testing.T) {
 	nh := newTestNodeHost(t)
 	startTestShard(t, nh, 1, 1)
@@ -22,6 +22,7 @@ func TestNodeHost_SyncCallsCancelledContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncGetSession = %v", err)
 	}
+	series := session.Inner().SeriesID()
 	before := shardMembership(live, t, nh, 1)
 
 	calls := deadlineCalls()
@@ -55,6 +56,14 @@ func TestNodeHost_SyncCallsCancelledContext(t *testing.T) {
 			}
 			if errors.Is(err, ErrDeadlineNotSet) || errors.Is(err, ErrInvalidDeadline) {
 				t.Errorf("cancelled context: err = %v, want no deadline error", err)
+			}
+			if c.name == "SyncCloseSession" {
+				if got := session.Inner().SeriesID(); got != series {
+					t.Errorf("series ID after the cancelled call = %d, want %d", got, series)
+				}
+				if _, err := nh.SyncPropose(live, session, []byte("after the cancelled close")); err != nil {
+					t.Errorf("SyncPropose after the cancelled call = %v, want nil", err)
+				}
 			}
 		})
 	}
