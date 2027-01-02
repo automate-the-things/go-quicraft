@@ -889,7 +889,8 @@ func (l *raftLog) firstIndexOfTerm(targetTerm uint64) uint64 {
 // term or cannot be read. An entry that cannot be read during the search is
 // skipped with all entries above it, and the search goes on below it. After
 // such a skip the result can be an earlier index of the term, or 0 although
-// the term is in the log; for 0 the leader uses the follower's hint index.
+// the term is in the log. For 0 the leader sets the next index to the lower of
+// the follower's hint index and the rejected index, but to at least 1.
 // This is used for fast log backtracking (Raft Section 5.3) on the leader
 // side to find where its entries at the conflicting term end.
 func (l *raftLog) lastIndexOfTerm(targetTerm uint64) uint64 {
