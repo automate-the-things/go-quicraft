@@ -115,8 +115,10 @@ func TestHostLeaderReady_MirrorFollowsTheDeliveredPair(t *testing.T) {
 	}
 }
 
-// A witness stores no log data and cannot serve reads: it is never marked ready,
-// never announces readiness, and the query refuses it as ReadIndex does.
+// A witness keeps the index and term of an entry but no command, except for
+// membership entries, which it keeps whole. It cannot serve reads: it is never
+// marked ready, never announces readiness, and the query refuses it as
+// ReadIndex does.
 func TestHostLeaderReady_WitnessIsNeverReady(t *testing.T) {
 	h, rec := newReadyRecorderHost(t)
 	addTestNodeState(h, 1, 1)
