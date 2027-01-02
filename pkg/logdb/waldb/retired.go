@@ -167,6 +167,10 @@ func (r *retiredRegistry) retire(filesystem FS, dir string, keys []nodeKey, noSy
 	return r.retireGated(nil, nil, filesystem, dir, keys, noSync, apply)
 }
 
+// errRetireDidNotReturn is the cause of the stop after a retirement that ended
+// by a panic or by runtime.Goexit once its publish had begun.
+var errRetireDidNotReturn = errors.New("waldb: a retirement of a replica ended without returning; its record may be on disk")
+
 // retireGated is retire with gate checked once the registry's write lock is
 // held, before anything is written. A writer waits for that lock behind
 // another removal, and the removal that held it may have poisoned the DB on
@@ -179,6 +183,9 @@ func (r *retiredRegistry) retire(filesystem FS, dir string, keys []nodeKey, noSy
 // writer queued on the lock refuses it. Were the flag set after the lock was
 // released, that writer could pass the gate and rewrite the registry from the
 // in-memory set, which lacks this retirement, and a reopen would lose it.
+// For the same reason it is called with errRetireDidNotReturn, under the lock,
+// when the publish or the update of the set ends by a panic or by
+// runtime.Goexit: the rename may have happened.
 func (r *retiredRegistry) retireGated(gate func() error, failPublished func(error), filesystem FS, dir string, keys []nodeKey, noSync bool, apply func()) (published bool, err error) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -200,6 +207,12 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 		return false, nil
 	}
 	next := append(r.keys(), fresh...)
+	settled := false
+	defer func() {
+		if !settled && failPublished != nil {
+			failPublished(errRetireDidNotReturn)
+		}
+	}()
 	// A failed flush calls failPublished before the directory is closed, a
 	// failed open or close of it when it is reported.
 	published, flushFailed, err := publishFileFailStop(filesystem, dir, retiredFilename, retiredTempFilename, marshalRetiredRegistry(next), noSync, failPublished)
@@ -207,6 +220,7 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 		if published && !flushFailed && failPublished != nil {
 			failPublished(err)
 		}
+		settled = true
 		return published, err
 	}
 	if apply != nil {
@@ -218,5 +232,6 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 	}
 	r.size.Store(int64(len(r.set)))
 	r.mu.Unlock()
+	settled = true
 	return true, nil
 }
