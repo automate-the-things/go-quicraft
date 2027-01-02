@@ -250,6 +250,52 @@ func TestWrite_AbnormalExitInRotationStopsStore(t *testing.T) {
 	}
 }
 
+// TestWrite_AbnormalExitInFirstSegmentStopsStore ends a log call abnormally
+// while the first write of a shard creates its first segment. The store takes
+// no write after it, and a reopened one takes them again.
+func TestWrite_AbnormalExitInFirstSegmentStopsStore(t *testing.T) {
+	saveState := func(u logdb.Update) func(db *DB) error {
+		u.ShardID, u.ReplicaID = 1, 1
+		return func(db *DB) error { return db.SaveState([]logdb.Update{u}) }
+	}
+	for _, w := range []abnormalWrite{
+		{name: "SaveState, entries", run: saveState(logdb.Update{Entries: abnormalEntries(1, 1, 16)})},
+		{name: "SaveState, state", run: saveState(logdb.Update{State: logdb.State{Term: 1, Vote: 1}})},
+		{name: "SaveState, snapshot", run: saveState(logdb.Update{Snapshot: logdb.Snapshot{Index: 3, Term: 1, Filepath: "s"}})},
+		{name: "SaveSnapshot", run: abnormalWrites[1].run},
+		{name: "SaveBootstrap", run: func(db *DB) error {
+			return db.SaveBootstrap(1, 1, logdb.Bootstrap{Addresses: map[uint64]string{1: "a"}})
+		}},
+	} {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(w.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				fsys := &closeCountFS{dirSyncFailFS: &dirSyncFailFS{FS: defaultFS()}}
+				dir := t.TempDir()
+				db := openReplacedDB(t, dir, WithFS(fsys))
+				defer func() { _ = db.Close() }()
+				fsys.arm(func() { fsys.failPrealloc = true })
+				trip.onLog(t, msgFallocateFailed)
+
+				runWriteAbnormal(t, db, w, trip)
+				for _, shardID := range []uint64{1, 2} {
+					if err := db.SaveEntries(shardID, 1, abnormalEntries(1, 1, 16)); !errors.Is(err, ErrDBPoisoned) {
+						t.Errorf("SaveEntries to shard %d = %v, want ErrDBPoisoned", shardID, err)
+					}
+				}
+				runAbnormal(t, "Close", func() { _ = db.Close() })
+
+				reopened := openReplacedDB(t, dir)
+				defer func() { _ = reopened.Close() }()
+				mustSave(t, reopened, 1, makeEntries(1, 5, 1))
+				if err := w.run(reopened); err != nil {
+					t.Errorf("%s after the reopen = %v, want nil", w.name, err)
+				}
+			})
+		}
+	}
+}
+
 // TestWrite_AbnormalExitInRollbackStopsStore fails a write part-way, so that
 // its records are discarded, and ends a log call of the rollback abnormally.
 func TestWrite_AbnormalExitInRollbackStopsStore(t *testing.T) {
