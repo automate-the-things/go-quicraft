@@ -306,8 +306,8 @@ Deliberately **not** covered: `FailedAttempts` and `LastFailedUnixNano`, written
 after a *failed* unseal when no root key is available to re-MAC with; and
 `CreatedAt`, `ShamirThreshold`, `ShamirTotal`, which are higher-layer custody
 bookkeeping go-qrdb owns; and `KDFVersion`, which `pkg/seal` neither reads nor
-writes (the software strategy records its KDF version in `Metadata[0]`, which is
-covered).
+writes (the software strategy records its KDF version and costs in `Metadata`,
+which is covered, and is associated data of the wrapped root key as well).
 
 The field that matters most is `Epoch`, and the MAC refuses an edited one. What
 it cannot refuse is a replayed genuine blob (see `MinEpoch` below). The barrier

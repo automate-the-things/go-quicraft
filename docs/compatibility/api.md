@@ -121,8 +121,9 @@ follows an upgrade across a wipe boundary, see the
 | `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF; or a `-tags fips` build reads a key sealed under Argon2id |
 | `ErrStrategyMismatch` | `pkg/seal` | a sealed root key's `Strategy` is empty or names another strategy |
 | `ErrUnsupportedHKDFVersion` | `pkg/seal` | a sealed root key's `HKDFVersion` is neither `HKDFV2` nor `HKDFV3` |
-| `ErrInvalidSealedParameters` | `pkg/seal` | a sealed root key's record of algorithms is missing from an `HKDFV3` one, present in an `HKDFV2` one, or does not fit its epochs |
-| `*UnsupportedParameterError` | `pkg/seal` | a sealed root key names an AEAD, a key derivation or a MAC this build does not have; matches `ErrUnsupportedAlgorithm` |
+| `ErrInvalidSealedParameters` | `pkg/seal` | a sealed root key's record of algorithms is missing from an `HKDFV3` one, present in an `HKDFV2` one, or does not fit its epochs; or the record of the derivation in a passphrase-sealed root key's `Metadata` is malformed |
+| `ErrKDFExcessiveParams` | `pkg/seal` | a passphrase-sealed root key names costs above the ceiling; `ErrKDFWeakParams` is the answer below the floor |
+| `*UnsupportedParameterError` | `pkg/seal` | a sealed root key names an AEAD, a key derivation, a MAC or a hash this build does not have; matches `ErrUnsupportedAlgorithm` |
 | `*WireVersionMismatchError` | `pkg` | logged, not returned to a caller: a peer's versions are outside this host's window; matches `proto.ErrUnsupportedVersion` |
 | `*ImportWireVersionError` | `pkg` | an imported artifact's membership carries a wire version outside this host's window |
 | `ErrMemberIdentityRequired` | `pkg` | a member is added without an identity on a host that has a transport, or a `WithIdentity` form is given an empty one |

@@ -78,9 +78,10 @@ func TestSoftwareStrategy_CrossKDFUnseal_FIPSMismatch(t *testing.T) {
 		t.Fatalf("NewSoftwareStrategyWithParams failed: %v", err)
 	}
 
-	sealed, err := argon2Strategy.SealRootKey(context.Background(), rootKey, Credentials{})
-	if err != nil {
-		t.Fatalf("Seal with Argon2id failed: %v", err)
+	// The earlier form, which does not record those params.
+	sealed := earlierPassphraseForm(t, string(passphrase), KDFArgon2id, argon2Strategy.KDFParams())
+	if _, err := argon2Strategy.UnsealRootKey(context.Background(), sealed, Credentials{}); err != nil {
+		t.Fatalf("Unseal with the original params failed: %v", err)
 	}
 	argon2Strategy.Close()
 

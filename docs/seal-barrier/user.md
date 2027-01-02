@@ -77,8 +77,9 @@ shows the mistake. The sealed root key does not record the wrong value, so set
 the right one and load it again. What the barrier encrypted in between opens only
 under the wrong one.
 
-A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
-keep a verified backup if you may have to go back.
+A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, and
+in either form it does not open a root key that this build sealed with a
+passphrase. Keep a verified backup if you may have to go back.
 
 `barrier.Algorithm()` returns the software barrier's algorithm.
 `barrier.Config().Algorithm` is what you set, and stays unset when you set
@@ -681,6 +682,11 @@ replica IDs on empty storage with a freshly initialised barrier
 the old key then protects nothing the node still holds. Start a new `MinEpoch`
 record for that barrier too.
 
+To change a passphrase and keep the costs of the derivation, build the new
+strategy from `PassphraseParameters()` of the current blob with
+`NewDeferredSoftwareStrategyFromParameters`. A strategy built without them seals
+with its own costs.
+
 Re-wrapping the sealed root key (a passphrase change, a rekey, a new share
 split) protects the blob against future theft but does not change the root key,
 so it is no remedy once the root key itself is out. Custody of the root key,
@@ -889,7 +895,15 @@ timed-out `Unseal` deliberately do not count toward it.
 
 **Unseal is slow**: that is the Argon2id KDF (4 passes over 128 MiB, 4 threads
 by default), once at startup, and it is the primary defence against offline
-attack on the sealed blob.
+attack on the sealed blob. The costs come from the blob, not from the strategy
+you configure, so a host with less memory than the blob names cannot unseal it:
+check `PassphraseParameters()` before you move a blob to a smaller machine.
+
+**`ErrKDFExcessiveParams` or `ErrKDFWeakParams` from `Unseal`**: the costs are
+outside the bounds this library derives with. For a blob that records its costs,
+no build seals with such values, so the blob was changed: restore the genuine
+one. For a blob of v1.0.0-rc.2 or earlier the costs are your strategy's own, or the
+defaults when the blob names the other derivation.
 
 **`SupportsContextAAD()` returned false and my consumer disabled binding
 forever**: do not cache that answer. False means either "cannot bind" or

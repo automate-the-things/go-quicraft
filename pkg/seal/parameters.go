@@ -15,7 +15,10 @@
 package seal
 
 import (
+	"bytes"
+	"crypto/aes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"hash"
 	"slices"
@@ -69,6 +72,7 @@ const (
 	parameterKindAEAD = "aead"
 	parameterKindKDF  = "kdf"
 	parameterKindMAC  = "mac"
+	parameterKindHash = "hash"
 )
 
 // epochKeyDerivation derives the key of one epoch; deriveDEK describes it.
@@ -318,4 +322,177 @@ func stateMACSize(s *SealedRootKey) int {
 		}
 	}
 	return sha256.Size
+}
+
+// PassphraseParameters is the record the passphrase strategy keeps of how it
+// wrapped a root key: the cipher, and the derivation of the wrapping key from
+// the passphrase with its costs. It is stored as JSON in
+// SealedRootKey.Metadata, behind the byte with the KDFVersion. Names are matched
+// exactly, case included.
+type PassphraseParameters struct {
+	// AEAD names the cipher the root key is wrapped with: AES-256-GCM, or
+	// AES-192-GCM or AES-128-GCM for a shorter KeyLength.
+	AEAD string `json:"aead"`
+
+	// Algorithm names the derivation: "Argon2id" or "PBKDF2". It decides which
+	// of the fields below are set.
+	Algorithm string `json:"algorithm"`
+
+	// Time, MemoryKiB and Threads are the costs of Argon2id.
+	Time      uint32 `json:"time,omitempty"`
+	MemoryKiB uint32 `json:"memory_kib,omitempty"`
+	Threads   uint8  `json:"threads,omitempty"`
+
+	// Iterations is the cost of PBKDF2, and Hash names the hash it runs on.
+	Iterations int    `json:"iterations,omitempty"`
+	Hash       string `json:"hash,omitempty"`
+
+	// KeyLength is the length of the wrapping key in bytes, which is the key
+	// size of AEAD.
+	KeyLength uint32 `json:"key_length"`
+}
+
+const (
+	passphraseKDFNameArgon2id = "Argon2id"
+	passphraseKDFNamePBKDF2   = "PBKDF2"
+	hashNameSHA256            = "SHA-256"
+)
+
+// passphraseKDFs and wrappingAEADs are the closed lists a PassphraseParameters
+// selects from. passphraseKDFs has Argon2id in every build: what a build cannot
+// derive with is refused by DeriveKey, like the version byte that names it.
+var (
+	passphraseKDFs = map[string]KDFVersion{
+		passphraseKDFNameArgon2id: KDFArgon2id,
+		passphraseKDFNamePBKDF2:   KDFPbkdf2SHA256,
+	}
+	wrappingAEADs = []SymmetricAlgorithm{AlgAES128GCM, AlgAES192GCM, AlgAES256GCM}
+)
+
+// newPassphraseParameters returns the record of a wrapping key derived with
+// params. A cost of zero is never recorded, so that a record without one is
+// known to be incomplete.
+func newPassphraseParameters(version KDFVersion, params KDFParams) (PassphraseParameters, error) {
+	i := slices.IndexFunc(wrappingAEADs, func(alg SymmetricAlgorithm) bool {
+		return int64(alg.KeySize()) == int64(params.KeyLen)
+	})
+	if i < 0 {
+		// The error newAESGCM gives for such a key, before one is derived.
+		return PassphraseParameters{}, &CipherError{Err: aes.KeySizeError(params.KeyLen)}
+	}
+	p := PassphraseParameters{AEAD: wrappingAEADs[i].String(), KeyLength: params.KeyLen}
+	complete := false
+	switch version {
+	case KDFArgon2id:
+		p.Algorithm = passphraseKDFNameArgon2id
+		p.Time, p.MemoryKiB, p.Threads = params.Time, params.Memory, params.Threads
+		complete = p.Time != 0 && p.MemoryKiB != 0 && p.Threads != 0
+	case KDFPbkdf2SHA256:
+		p.Algorithm, p.Hash = passphraseKDFNamePBKDF2, hashNameSHA256
+		p.Iterations = params.Iterations
+		complete = p.Iterations > 0
+	}
+	if !complete {
+		return PassphraseParameters{}, ErrKDFWeakParams
+	}
+	return p, nil
+}
+
+// kdf returns the derivation p names and its costs. It does not judge the
+// costs: DeriveKey does, before every derivation. A name this build does not
+// have is refused before the shape of the record is judged.
+func (p PassphraseParameters) kdf() (KDFVersion, KDFParams, error) {
+	version, ok := passphraseKDFs[p.Algorithm]
+	if !ok {
+		return 0, KDFParams{}, &UnsupportedParameterError{Kind: parameterKindKDF, Name: p.Algorithm}
+	}
+	if !slices.ContainsFunc(wrappingAEADs, func(alg SymmetricAlgorithm) bool { return alg.String() == p.AEAD }) {
+		return 0, KDFParams{}, &UnsupportedParameterError{Kind: parameterKindAEAD, Name: p.AEAD}
+	}
+	if version == KDFPbkdf2SHA256 && p.Hash != "" && p.Hash != hashNameSHA256 {
+		return 0, KDFParams{}, &UnsupportedParameterError{Kind: parameterKindHash, Name: p.Hash}
+	}
+	params := KDFParams{
+		KeyLen: p.KeyLength, SaltLen: kdfSaltLen,
+		Time: p.Time, Memory: p.MemoryKiB, Threads: p.Threads,
+		Iterations: p.Iterations,
+	}
+	// The record of these costs has every field of the derivation and none of
+	// the other one, and the AEAD its key length is for.
+	if want, err := newPassphraseParameters(version, params); err != nil || p != want {
+		return 0, KDFParams{}, ErrInvalidSealedParameters
+	}
+	return version, params, nil
+}
+
+// metadata returns p as SealedRootKey.Metadata stores it, for the version that
+// p names.
+func (p PassphraseParameters) metadata(version KDFVersion) ([]byte, error) {
+	record, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte{byte(version)}, record...), nil
+}
+
+// passphraseKDFVersion returns the KDF the first byte of metadata names.
+func passphraseKDFVersion(metadata []byte) (KDFVersion, error) {
+	if len(metadata) < metadataKDFVersionLen {
+		return 0, ErrKDFUnsupportedVersion
+	}
+	switch version := KDFVersion(metadata[0]); version {
+	case KDFPbkdf2SHA256, KDFArgon2id:
+		return version, nil
+	default:
+		return 0, ErrKDFUnsupportedVersion
+	}
+}
+
+// parsePassphraseParameters reads the record in metadata, which a strategy may
+// not have written. Only the exact bytes the strategy writes for a record are
+// one: an unknown, missing or repeated field, one of the other derivation, and a
+// version byte that names another derivation than the record are all refused.
+func parsePassphraseParameters(metadata []byte) (PassphraseParameters, KDFVersion, KDFParams, error) {
+	refuse := func(err error) (PassphraseParameters, KDFVersion, KDFParams, error) {
+		return PassphraseParameters{}, 0, KDFParams{}, err
+	}
+	if _, err := passphraseKDFVersion(metadata); err != nil {
+		return refuse(err)
+	}
+	var p PassphraseParameters
+	if err := json.Unmarshal(metadata[metadataKDFVersionLen:], &p); err != nil {
+		return refuse(ErrInvalidSealedParameters)
+	}
+	version, params, err := p.kdf()
+	if err != nil {
+		return refuse(err)
+	}
+	if written, err := p.metadata(version); err != nil || !bytes.Equal(written, metadata) {
+		return refuse(ErrInvalidSealedParameters)
+	}
+	return p, version, params, nil
+}
+
+// PassphraseParameters returns the record of how the passphrase strategy
+// wrapped the root key. NewDeferredSoftwareStrategyFromParameters makes a
+// strategy from it, so that a change of the passphrase keeps the costs.
+//
+// The record is what the sealed root key claims. It is authentic once the root
+// key was unsealed, because it is part of what the wrap authenticates.
+//
+// A sealed root key of another strategy is refused with ErrStrategyMismatch and
+// one without a known KDFVersion with ErrKDFUnsupportedVersion.
+// ErrInvalidSealedParameters means that there is no valid record. The passphrase
+// strategy of v1.0.0-rc.2 and earlier wrote none, so for a sealed root key that
+// opens it means the earlier form, whose costs only the strategy that opened it
+// knows (see SoftwareStrategy.KDFParams).
+func (s *SealedRootKey) PassphraseParameters() (PassphraseParameters, error) {
+	if s == nil {
+		return PassphraseParameters{}, ErrBarrierNotInit
+	}
+	if s.Strategy != StrategyPassphrase {
+		return PassphraseParameters{}, ErrStrategyMismatch
+	}
+	p, _, _, err := parsePassphraseParameters(s.Metadata)
+	return p, err
 }

@@ -34,8 +34,9 @@ const (
 	// kdfSaltLen is the KDF salt length prepended to the ciphertext.
 	kdfSaltLen = 32
 
-	// metadataKDFVersionLen is the length of the KDF version metadata.
-	// The metadata is a single byte encoding the KDFVersion.
+	// metadataKDFVersionLen is the length of the KDFVersion at the head of the
+	// metadata. The record of a PassphraseParameters follows it; metadata of
+	// exactly this length is the earlier form, which has none.
 	metadataKDFVersionLen = 1
 
 	// wrappingGCMNonceSize is the standard AES-GCM nonce size used for root key wrapping.
@@ -54,9 +55,10 @@ const (
 //
 // NewSoftwareStrategy and NewDeferredSoftwareStrategy auto-select the KDF
 // version via DefaultKDFVersion() (which checks FIPSEnabled); the other
-// constructors fix it. It is stored in SealedRootKey.Metadata[0] so that Unseal
-// derives with the KDF the key was sealed under. In FIPS mode an Argon2id blob
-// is refused.
+// constructors fix it. It is stored in SealedRootKey.Metadata together with its
+// costs (see PassphraseParameters), so that Unseal derives with what the key was
+// sealed under, whatever this strategy's own costs are. In FIPS mode an Argon2id
+// blob is refused.
 // Sealed data without that metadata, or naming an unknown KDF, is refused.
 //
 // When deferPassphrase is true, the passphrase is not bound at construction
@@ -226,9 +228,12 @@ func NewDeferredSoftwareStrategy() *SoftwareStrategy {
 //
 // The returned strategy takes its passphrase from Credentials.Secret on every
 // SealRootKey and UnsealRootKey call, exactly as NewDeferredSoftwareStrategy's
-// does. Note that a blob sealed at a non-default work factor can only be
-// unsealed by a strategy carrying the SAME factor, so preserving it is a
-// correctness requirement and not only a hardening one.
+// does. A sealed root key names the work factor it was sealed at, so any
+// strategy with the passphrase unseals it; the factor given here is what this
+// strategy seals with. The exception is a key sealed by v1.0.0-rc.2 or earlier,
+// which names none and opens only with a strategy carrying the SAME factor, or,
+// when it was sealed at the defaults, with a strategy of the other KDF.
+// NewDeferredSoftwareStrategyFromParameters takes the factor from a sealed key.
 func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams) (*SoftwareStrategy, error) {
 	// Same order, and the same two errors, as newSoftwareStrategy: absence of
 	// the deriver first, then the runtime policy.
@@ -244,6 +249,31 @@ func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams)
 		randReader:      rand.Reader,
 		deferPassphrase: true,
 	}, nil
+}
+
+// NewDeferredSoftwareStrategyFromParameters creates a deferred SoftwareStrategy
+// that seals with the derivation and the costs of p, which
+// SealedRootKey.PassphraseParameters reads from a sealed root key:
+//
+//	p, err := sealed.PassphraseParameters()
+//	...
+//	replacement, err := NewDeferredSoftwareStrategyFromParameters(p)
+//
+// A name this build does not have is an *UnsupportedParameterError, and a p
+// whose fields do not fit its Algorithm and AEAD is ErrInvalidSealedParameters.
+// Argon2id is refused with ErrKDFNotFIPSApproved in FIPS mode, and otherwise with
+// ErrKDFUnsupportedVersion in a -tags fips build. As with the other
+// constructors, costs outside the floor and the ceiling are refused when the
+// strategy derives, not here.
+func NewDeferredSoftwareStrategyFromParameters(p PassphraseParameters) (*SoftwareStrategy, error) {
+	version, params, err := p.kdf()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkKDFFIPS(version); err != nil {
+		return nil, err
+	}
+	return NewDeferredSoftwareStrategyWithParams(version, params)
 }
 
 // minRecommendedPassphraseLen is the length below which a passphrase is
@@ -350,11 +380,11 @@ func (s *SoftwareStrategy) KDFVersion() KDFVersion { return s.kdfVersion }
 // the factor off the old strategy, that carries it into the new one. Either
 // alone is insufficient.
 //
-// The work factor is not recoverable any other way. A sealed blob records only
-// the KDF VERSION byte, never the params — see unsealKDFVersionAndParams, whose
-// contract is that "a key sealed with non-default params can only be unsealed by
-// a strategy configured with matching params". So the live strategy object is
-// the only place the number exists, and this is the only way to read it.
+// These are the costs of what this strategy SEALS. A sealed root key names the
+// costs it was sealed at, which can be others; read those with
+// SealedRootKey.PassphraseParameters. Only a key sealed by v1.0.0-rc.2 or earlier
+// names none. It opens with the costs returned here, or with the defaults of its
+// KDF when that is not this strategy's, and nothing else holds them.
 //
 // KDFParams is a plain value struct, so the caller gets a copy and cannot mutate
 // the strategy through it.
@@ -394,9 +424,11 @@ func (s *SoftwareStrategy) BarrierEncryptor(_ context.Context, _ []byte) (Symmet
 // generated for each SealRootKey call and prepended to the ciphertext for
 // self-contained unsealing.
 //
-// The KDF version is stored in SealedRootKey.Metadata[0] so that UnsealRootKey
-// uses the algorithm the key was sealed under. In FIPS mode UnsealRootKey refuses
-// an Argon2id blob.
+// The KDF version and the costs are stored in SealedRootKey.Metadata, and the
+// wrap authenticates them, so that UnsealRootKey derives as SealRootKey did. In
+// FIPS mode UnsealRootKey refuses an Argon2id blob. Costs below the floor are
+// refused with ErrKDFWeakParams and costs above the ceiling with
+// ErrKDFExcessiveParams, before a derivation runs.
 //
 // When deferPassphrase is false (default), creds is unused; the passphrase is
 // the one bound at construction. When deferPassphrase is true, the passphrase is
@@ -422,6 +454,11 @@ func (s *SoftwareStrategy) sealRootKeyWith(ctx context.Context, passphrase encla
 		return nil, ErrInvalidRootKeySize
 	}
 
+	metadata, err := s.sealMetadata()
+	if err != nil {
+		return nil, err
+	}
+
 	// Generate a random salt for KDF.
 	salt := make([]byte, kdfSaltLen)
 	if _, err := io.ReadFull(s.randReader, salt); err != nil {
@@ -436,7 +473,37 @@ func (s *SoftwareStrategy) sealRootKeyWith(ctx context.Context, passphrase encla
 		return nil, err
 	}
 
-	return s.sealedFromCipher(aead, salt, rootKey), nil
+	return s.sealedFromCipher(aead, metadata, salt, rootKey), nil
+}
+
+// sealMetadata returns the SealedRootKey.Metadata of a key this strategy seals:
+// the KDF version and the record of its costs. It runs before the derivation
+// and refuses costs that no unseal would accept.
+func (s *SoftwareStrategy) sealMetadata() ([]byte, error) {
+	if err := validateKDFParams(s.kdfVersion, s.kdfParams); err != nil {
+		return nil, sealStrategyError(err)
+	}
+	p, err := newPassphraseParameters(s.kdfVersion, s.kdfParams)
+	if err != nil {
+		return nil, sealStrategyError(err)
+	}
+	metadata, err := p.metadata(s.kdfVersion)
+	if err != nil {
+		return nil, sealStrategyError(err)
+	}
+	return metadata, nil
+}
+
+// passphraseAAD returns what the wrap authenticates beside the root key: the
+// name of the strategy and, behind it, the metadata with its record. The earlier
+// form, one byte without a record, was wrapped under the name alone. A record cut
+// down to its version byte therefore does not open either.
+func passphraseAAD(metadata []byte) []byte {
+	aad := []byte(passphraseStrategyName)
+	if len(metadata) <= metadataKDFVersionLen {
+		return aad
+	}
+	return append(aad, metadata...)
 }
 
 // sealedFromCipher wraps rootKey under the prepared AEAD and assembles the
@@ -455,8 +522,8 @@ func (s *SoftwareStrategy) sealRootKeyWith(ctx context.Context, passphrase encla
 //
 // AAD binds the strategy name to the ciphertext, preventing cross-context key
 // substitution where a ciphertext sealed by one strategy could be presented to
-// another.
-func (s *SoftwareStrategy) sealedFromCipher(aead cipher.AEAD, salt, rootKey []byte) *SealedRootKey {
+// another. It also binds metadata, see passphraseAAD.
+func (s *SoftwareStrategy) sealedFromCipher(aead cipher.AEAD, metadata, salt, rootKey []byte) *SealedRootKey {
 	ciphertext := make([]byte, kdfSaltLen, kdfSaltLen+len(rootKey)+aead.Overhead())
 	copy(ciphertext, salt)
 	// G407 false positive: the nil nonce is not a hardcoded IV, it is the
@@ -465,20 +532,29 @@ func (s *SoftwareStrategy) sealedFromCipher(aead cipher.AEAD, salt, rootKey []by
 	// inside the FIPS module per Seal and prepends it to this output. A nonce
 	// literal here is the construction that rule exists to catch, and is exactly
 	// what this call site removed.
-	ciphertext = aead.Seal(ciphertext, nil, rootKey, []byte(passphraseStrategyName)) // #nosec G407 -- module-generated nonce; see newAESGCM
+	ciphertext = aead.Seal(ciphertext, nil, rootKey, passphraseAAD(metadata)) // #nosec G407 -- module-generated nonce; see newAESGCM
 
 	return &SealedRootKey{
 		Strategy:   StrategyPassphrase,
 		Ciphertext: ciphertext,
-		// The KDF version travels in metadata for cross-version unsealing.
-		Metadata: []byte{byte(s.kdfVersion)},
+		// The KDF version and the costs travel in metadata, so that a strategy
+		// with other ones unseals the key.
+		Metadata: metadata,
 	}
 }
 
 // UnsealRootKey derives the wrapping key from the passphrase and decrypts the root key.
-// The KDF salt is extracted from the ciphertext prefix, and the KDF version is
-// read from SealedRootKey.Metadata[0]. Absent metadata or an unknown KDF version
-// is refused with ErrKDFUnsupportedVersion.
+// The KDF salt is extracted from the ciphertext prefix, and the KDF version and
+// its costs are read from SealedRootKey.Metadata; the strategy's own costs apply
+// to what it seals. Metadata of one byte is the form v1.0.0-rc.2 wrote: it names
+// no costs, and the strategy's own are used.
+//
+// Refused before a derivation runs: absent metadata or an unknown KDF version
+// with ErrKDFUnsupportedVersion, a malformed record with
+// ErrInvalidSealedParameters, a name this build does not have with an
+// *UnsupportedParameterError, and costs outside the floor and the ceiling with
+// ErrKDFWeakParams and ErrKDFExcessiveParams. A changed record that is still
+// well-formed is ErrDecryptionFailed.
 //
 // When deferPassphrase is false (default), creds is unused; the passphrase is
 // the one bound at construction. When deferPassphrase is true, the passphrase is
@@ -509,8 +585,8 @@ func (s *SoftwareStrategy) unsealCipher(ctx context.Context, passphrase enclave.
 	}
 
 	// Reject a sealed blob that claims a different strategy. The Strategy
-	// field is plaintext and NOT covered by the AEAD AAD (which is the
-	// constant strategy name), so without this check an attacker who flips
+	// field is plaintext and NOT covered by the AEAD AAD (which has the
+	// constant strategy name, not the field), so without this check an attacker who flips
 	// the field to "none" still gets a successful decrypt here while
 	// steering Barrier.Unseal down its no-encryption branch — a downgrade
 	// that leaves the barrier "unsealed" with no cipher. Every blob this
@@ -526,7 +602,7 @@ func (s *SoftwareStrategy) unsealCipher(ctx context.Context, passphrase enclave.
 		return nil, nil, &UnsealError{Strategy: passphraseStrategyName, Err: ErrCiphertextTooShort}
 	}
 
-	// Determine KDF version from metadata; absent or unknown is refused.
+	// Determine the KDF and its costs from metadata; absent or unknown is refused.
 	version, params, err := s.unsealKDFVersionAndParams(sealed.Metadata)
 	if err != nil {
 		return nil, nil, err
@@ -565,10 +641,10 @@ func (s *SoftwareStrategy) unsealRootKeyWith(ctx context.Context, passphrase enc
 		return nil, err
 	}
 
-	// Decrypt. The AAD must match the strategy name used during SealRootKey to
-	// authenticate that this ciphertext was produced by the same strategy type,
-	// preventing cross-context key substitution.
-	plaintext, err := aead.Open(nil, nil, rest, []byte(passphraseStrategyName))
+	// Decrypt. The AAD must match the strategy name and the metadata used during
+	// SealRootKey, to authenticate that this ciphertext was produced by the same
+	// strategy type under the recorded parameters.
+	plaintext, err := aead.Open(nil, nil, rest, passphraseAAD(sealed.Metadata))
 	if err != nil {
 		return nil, &UnsealError{Strategy: passphraseStrategyName, Err: ErrDecryptionFailed}
 	}
@@ -580,24 +656,32 @@ func (s *SoftwareStrategy) unsealRootKeyWith(ctx context.Context, passphrase enc
 // for unsealing based on the stored metadata. Every sealed root key records its
 // KDF version in Metadata[0]; metadata shorter than that, or a version byte
 // naming no known KDF, is refused with ErrKDFUnsupportedVersion wrapped in an
-// UnsealError, before any key derivation runs.
+// UnsealError, before any key derivation runs. The record behind that byte gives
+// the parameters, and one that parsePassphraseParameters refuses is refused here.
 //
-// When the metadata version matches the strategy's configured version, the
-// strategy's own params are used (preserving custom tuning like iteration
-// counts or Argon2id memory/time settings). When the versions differ,
-// defaults for the metadata version are returned. This means a key sealed
-// with non-default params can only be unsealed by a strategy configured
-// with matching params.
+// Metadata without a record is the earlier form. When its version matches the
+// strategy's configured version, the strategy's own params are used (preserving
+// custom tuning like iteration counts or Argon2id memory/time settings). When
+// the versions differ, defaults for the metadata version are returned. This
+// means a key of the earlier form sealed with non-default params can only be
+// unsealed by a strategy configured with matching params.
 func (s *SoftwareStrategy) unsealKDFVersionAndParams(metadata []byte) (KDFVersion, KDFParams, error) {
-	if len(metadata) < metadataKDFVersionLen {
-		return 0, KDFParams{}, &UnsealError{Strategy: passphraseStrategyName, Err: ErrKDFUnsupportedVersion}
+	if len(metadata) > metadataKDFVersionLen {
+		_, version, params, err := parsePassphraseParameters(metadata)
+		if err != nil {
+			return 0, KDFParams{}, unsealStrategyError(err)
+		}
+		// Before DeriveKey, which in a -tags fips build would report the
+		// missing deriver first.
+		if err := checkKDFFIPS(version); err != nil {
+			return 0, KDFParams{}, unsealStrategyError(err)
+		}
+		return version, params, nil
 	}
 
-	version := KDFVersion(metadata[0])
-	switch version {
-	case KDFPbkdf2SHA256, KDFArgon2id:
-	default:
-		return 0, KDFParams{}, &UnsealError{Strategy: passphraseStrategyName, Err: ErrKDFUnsupportedVersion}
+	version, err := passphraseKDFVersion(metadata)
+	if err != nil {
+		return 0, KDFParams{}, unsealStrategyError(err)
 	}
 
 	// If the sealed version matches the strategy's version, use the
@@ -737,6 +821,11 @@ func (s *SoftwareStrategy) SealRootKeyProtected(ctx context.Context, rootKey enc
 		return nil, ErrInvalidRootKeySize
 	}
 
+	metadata, err := s.sealMetadata()
+	if err != nil {
+		return nil, err
+	}
+
 	salt := make([]byte, kdfSaltLen)
 	if _, err := io.ReadFull(s.randReader, salt); err != nil {
 		return nil, &Error{Strategy: passphraseStrategyName, Err: err}
@@ -753,7 +842,7 @@ func (s *SoftwareStrategy) SealRootKeyProtected(ctx context.Context, rootKey enc
 	// is exactly that — the size is settled above and the callback cannot fail.
 	var sealed *SealedRootKey
 	if err := rootKey.WithBytes(func(key []byte) error {
-		sealed = s.sealedFromCipher(aead, salt, key)
+		sealed = s.sealedFromCipher(aead, metadata, salt, key)
 		return nil
 	}); err != nil {
 		return nil, &Error{Strategy: passphraseStrategyName, Err: err}
@@ -822,7 +911,7 @@ func (s *SoftwareStrategy) UnsealRootKeyProtected(ctx context.Context, sealed *S
 		return nil, &UnsealError{Strategy: passphraseStrategyName, Err: err}
 	}
 	if err := out.WithBytes(func(dst []byte) error {
-		plaintext, oerr := aead.Open(dst[:0], nil, rest, []byte(passphraseStrategyName))
+		plaintext, oerr := aead.Open(dst[:0], nil, rest, passphraseAAD(sealed.Metadata))
 		if oerr != nil {
 			return ErrDecryptionFailed
 		}

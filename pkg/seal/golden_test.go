@@ -149,19 +149,32 @@ func goldenStrategy(t *testing.T) *SoftwareStrategy {
 	return s
 }
 
+// goldenPassphraseMetadata is the Metadata goldenStrategy writes: the version
+// byte of PBKDF2 and the record of its costs.
+const goldenPassphraseMetadata = "\x02" +
+	`{"aead":"AES-256-GCM","algorithm":"PBKDF2","iterations":100000,"hash":"SHA-256","key_length":32}`
+
 func encodeGoldenSealedRootKey(t *testing.T, s *SoftwareStrategy, salt, nonce, rootKey []byte) []byte {
 	t.Helper()
+	metadata, err := s.sealMetadata()
+	if err != nil {
+		t.Fatalf("sealMetadata: %v", err)
+	}
+	if string(metadata) != goldenPassphraseMetadata {
+		t.Fatalf("Metadata = %q, want %q", metadata, goldenPassphraseMetadata)
+	}
 	key, err := DeriveKey(goldenPassphrase, salt, s.KDFVersion(), s.KDFParams())
 	if err != nil {
 		t.Fatalf("DeriveKey: %v", err)
 	}
 	aead := newFixedNonceAEAD(t, key).(fixedNonceAEAD)
 	aead.nonce = nonce
-	return s.sealedFromCipher(aead, salt, rootKey).Ciphertext
+	return s.sealedFromCipher(aead, metadata, salt, rootKey).Ciphertext
 }
 
 // TestGoldenSealedRootKey pins the passphrase strategy's sealed root key
-// ciphertext: KDF salt, nonce, wrapped key and tag.
+// ciphertext: KDF salt, nonce, wrapped key and tag, authenticated under the
+// strategy's name and the Metadata.
 func TestGoldenSealedRootKey(t *testing.T) {
 	s := goldenStrategy(t)
 	if golden.Updating() {
@@ -172,7 +185,7 @@ func TestGoldenSealedRootKey(t *testing.T) {
 	sealed := &SealedRootKey{
 		Strategy:   StrategyPassphrase,
 		Ciphertext: raw,
-		Metadata:   []byte{byte(KDFPbkdf2SHA256)},
+		Metadata:   []byte(goldenPassphraseMetadata),
 	}
 	got, err := s.UnsealRootKey(context.Background(), sealed, Credentials{})
 	if err != nil {
@@ -190,6 +203,32 @@ func TestGoldenSealedRootKey(t *testing.T) {
 		t.Fatalf("fixture is %d bytes", len(raw))
 	}
 	checkGoldenReencoded(t, "sealed-root-key.bin", encodeGoldenSealedRootKey(t, s, salt, nonce, got))
+}
+
+// TestGoldenSealedRootKey_LastCandidate opens the ciphertext v1.0.0-rc.2 wrote:
+// one byte of Metadata, and the strategy's name alone as the associated data.
+// The fixture is never regenerated. The strategy is made here and not by
+// goldenStrategy, so that scripts/check-disk-format.sh recognises the test as a
+// reader of the kept bytes.
+func TestGoldenSealedRootKey_LastCandidate(t *testing.T) {
+	s, err := NewSoftwareStrategyFIPS(context.Background(), goldenPassphrase, minPBKDF2Iter)
+	if err != nil {
+		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+	}
+	defer s.Close()
+	raw := golden.Load(t, "sealed-root-key.v1.0.0-rc.2.bin")
+	sealed := &SealedRootKey{
+		Strategy:   StrategyPassphrase,
+		Ciphertext: raw,
+		Metadata:   []byte{byte(KDFPbkdf2SHA256)},
+	}
+	got, err := s.UnsealRootKey(context.Background(), sealed, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	if !bytes.Equal(got, goldenRootKey) {
+		t.Fatalf("root key = %x, want %x", got, goldenRootKey)
+	}
 }
 
 func goldenSealedState() *SealedRootKey {
@@ -267,13 +306,18 @@ func TestGoldenSealedStateMAC_LastCandidateVerifies(t *testing.T) {
 }
 
 // goldenSealedJSON returns the stored form of a whole sealed root key that the
-// golden passphrase opens: the current one with params, or the one
-// v1.0.0-rc.2 wrote without.
+// golden passphrase opens: the current one with params and the record of the
+// passphrase strategy, or the one v1.0.0-rc.2 wrote without either.
 func goldenSealedJSON(t *testing.T, version HKDFVersion, params *Parameters) []byte {
 	t.Helper()
 	s := goldenSealedState()
 	s.CreatedAt = time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC)
-	s.Ciphertext = golden.Load(t, "sealed-root-key.bin")
+	if version == HKDFV2 {
+		s.Ciphertext = golden.Load(t, "sealed-root-key.v1.0.0-rc.2.bin")
+	} else {
+		s.Ciphertext = golden.Load(t, "sealed-root-key.bin")
+		s.Metadata = []byte(goldenPassphraseMetadata)
+	}
 	s.Nonce, s.HardwarePayload = nil, nil
 	s.HKDFVersion, s.Parameters = version, params
 	if err := StampSealedStateMACWithRootKey(goldenRootKey, goldenDeploymentID, s); err != nil {
