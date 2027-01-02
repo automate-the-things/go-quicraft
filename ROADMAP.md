@@ -27,6 +27,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 ## Complete
 
+- **multi-group-host** — a failed shard reports no leader and no follower progress, as a paused one does — [#2019](../../issues/2019) — done
 - **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](CHANGELOG.md) — done
 - **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha), [0.23.0-alpha](../../releases/tag/v0.23.0-alpha) — done
 - **heartbeat-under-fsync** — a follower answers a Heartbeat during an in-flight WAL fsync when its hard state and log are unchanged — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
@@ -67,7 +68,6 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
 - **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
 - **release** — the releasability gate and automatic `-alpha` pre-releases are on main; left: a candidate is signed in a job of its own ([#1961](../../issues/1961)), and alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
-- **multi-group-host** — a failed shard reports no leader and no follower progress, as a paused one does — [#2019](../../issues/2019) — open
 - **raft-consensus** — the saved mark of the in-memory log never falls behind its first entry — [#1964](../../issues/1964) — open
 - **seal-barrier** — the review points left on the verified-epoch hook and the log records of a key rotation — [#1659](../../issues/1659) — open
 - **shard-pause** — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
