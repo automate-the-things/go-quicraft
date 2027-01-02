@@ -456,10 +456,19 @@ func (f *sealedInstallFixture) requireSettled(t *testing.T) {
 // TestHandleSnapshot_SealBeforeRecordIsHeld: the barrier seals after raft
 // adopted the snapshot and before its record is written. The shard is not
 // failed, the receive returns during the seal, and the record, the log floor
-// and the recovery follow the unseal.
+// and the recovery follow the unseal, also when a second seal refuses the
+// record once more.
 func TestHandleSnapshot_SealBeforeRecordIsHeld(t *testing.T) {
 	f := newSealedInstallFixture(t)
-	f.sealAtFirstRecord(t, func() error { return nil })
+	f.handler.sealCheckInterval = time.Millisecond
+	resealed := false
+	f.sealAtFirstRecord(t, func() error {
+		if !resealed {
+			resealed = true
+			return fmt.Errorf("wal: %w", ErrBarrierSealed)
+		}
+		return nil
+	})
 	f.receiveWithHeldRecord(t)
 	if f.db.compactedTo() != 0 {
 		t.Error("the log floor moved before the snapshot was recorded")
@@ -468,8 +477,8 @@ func TestHandleSnapshot_SealBeforeRecordIsHeld(t *testing.T) {
 	f.unseal(t)
 	f.requireInstalled(t)
 	f.requireSettled(t)
-	if got := f.db.recordWrites(); got != 2 {
-		t.Errorf("the receive wrote its record %d times, want the refused write and one after the unseal", got)
+	if got := f.db.recordWrites(); got != 3 {
+		t.Errorf("the receive wrote its record %d times, want the two refused writes and one more", got)
 	}
 }
 

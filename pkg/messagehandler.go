@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1353,7 +1354,32 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		)
 		return nil
 	}
-	defer h.inflightSnapshotRecv.Delete(recvKey)
+	// What the receive holds until it settles, released on every return but the
+	// one that hands the snapshot to holdRecord, which releases it instead.
+	var (
+		handedOver  bool
+		dirClaimed  bool
+		unpinEpochs func()
+	)
+	settle := func() {
+		if dirClaimed {
+			// Taken without a lease: this changes no directory and no record,
+			// so an unload need not wait for it, and it waits for nothing but
+			// the lock itself.
+			node.LockSnapshotDir()
+			node.ReleaseSnapshotDir(snapshotIndex)
+			node.UnlockSnapshotDir()
+		}
+		if unpinEpochs != nil {
+			unpinEpochs()
+		}
+		h.inflightSnapshotRecv.Delete(recvKey)
+	}
+	defer func() {
+		if !handedOver {
+			settle()
+		}
+	}()
 
 	// Dedup: skip persistence if LogDB already has a snapshot at this index
 	// or later. Without this check, a duplicate snapshot delivery can
@@ -1718,19 +1744,18 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		// encryptSnapshotFrames pins EVERY epoch it seals a frame under — before
 		// the seal (so the current epoch cannot be purged between the read and the
 		// first frame) and after (so an intermediate epoch a mid-write rotation
-		// creates is protected too) — and returns the set. Hold those pins until
-		// this handler returns, which is past the SaveSnapshot that records the
-		// epoch, so a concurrent rotate+purge cannot orphan any frame's DEK.
-		var recvPins []uint64
+		// creates is protected too) — and returns the set. Those pins are held
+		// until settle, which runs past the SaveSnapshot that records the epoch, so a concurrent rotate+purge cannot orphan any frame's DEK.
 		// The frames are bound to (shardID, replicaID, snapshotIndex) plus their
 		// ordinal, the same identity recoverSnapshot reads them back under.
+		var recvPins []uint64
 		recvEpoch, recvPins, writeErr = encryptSnapshotFrames(
 			recvBarrier, shardID, replicaID, snapshotIndex, plain, f)
-		defer func() {
+		unpinEpochs = func() {
 			for _, e := range recvPins {
 				recvBarrier.DeregisterInFlightEpoch(e)
 			}
-		}()
+		}
 	} else {
 		_, writeErr = io.Copy(f, plain)
 	}
@@ -1900,15 +1925,8 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	}(); publishErr != nil {
 		return publishErr
 	}
-	// Released when the receive returns — recorded, discarded or retained by
-	// then. The lock is taken without a lease: this changes no directory and
-	// no record, so an unload need not wait for it, and it waits for nothing
-	// but the lock itself.
-	defer func() {
-		node.LockSnapshotDir()
-		node.ReleaseSnapshotDir(snapshotIndex)
-		node.UnlockSnapshotDir()
-	}()
+	// Released by settle: recorded, discarded or retained by then.
+	dirClaimed = true
 	// The canonical directory is now this receive's to discard on failure.
 	ownedDir = snapshotDir
 	dataPath := filepath.Join(snapshotDir, "snapshot.dat")
@@ -2091,6 +2109,52 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			Err:       ErrSystemBusy,
 		}
 	}
+	// Carry the full membership unconditionally, including the
+	// replicated witness policy, the committed node identities and the
+	// replicated session policy: gating on Addresses/ConfigChangeID
+	// would discard a policy-only membership, and dropping any of the
+	// replicated fields would persist this snapshot with state that
+	// disagrees with every peer after a restart — a zeroed witness
+	// quorum, an identity-free configuration whose members are
+	// all refused, or an unset session policy whose apply path falls back to
+	// this node's own Config.
+	//
+	// This is the ONLY membership a replica bootstrapped by an
+	// InstallSnapshot has: its log has been compacted past the
+	// EntryInitialMembership that would otherwise carry these.
+	membership := logdb.Membership{
+		ConfigChangeID:             first.Membership.ConfigChangeID,
+		MaxWitnesses:               first.Membership.MaxWitnesses,
+		RequireFullReplicaMajority: first.Membership.RequireFullReplicaMajority,
+		SessionExpiryEntries:       first.Membership.SessionExpiryEntries,
+		MaxTotalSessions:           first.Membership.MaxTotalSessions,
+		MaxResponsesPerSession:     first.Membership.MaxResponsesPerSession,
+		MaxSessionsPerOwner:        first.Membership.MaxSessionsPerOwner,
+		WireVersion:                first.Membership.WireVersion,
+		Addresses:                  copyMapUint64String(first.Membership.Addresses),
+		Observers:                  copyMapUint64String(first.Membership.Observers),
+		Witnesses:                  copyMapUint64String(first.Membership.Witnesses),
+		Removed:                    copyMapUint64Bool(first.Membership.Removed),
+		Identities:                 copyMapUint64String(first.Membership.Identities),
+		RemovedIdentities:          copyMapUint64String(first.Membership.RemovedIdentities),
+	}
+	logdbSnap := logdb.Snapshot{
+		Index:       snapshotIndex,
+		Term:        snapshotTerm,
+		Membership:  membership,
+		Filepath:    snapshotDir,
+		FileSize:    onDiskSize,
+		OnDiskIndex: first.OnDiskIndex,
+		// Record the RECEIVER's at-rest epoch (from re-encryption above), not
+		// the wire epoch (first.Epoch is 0 — the sender streamed plaintext).
+		// recoverSnapshot decrypts under this node's barrier at this epoch.
+		Epoch: recvEpoch,
+		// Record the compression of the bytes actually on disk, classified
+		// above, so recoverSnapshot builds its reader chain from the
+		// artifact rather than from this node's own config.
+		Compression: recvCompression,
+	}
+
 	// Adopted. Record it under the adopting incarnation's write lease: the
 	// LogDB record, the log floor and the GC below must not land after
 	// UnloadNode has returned and a new incarnation has loaded LogDB — its
@@ -2111,143 +2175,29 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// the rollback through RemoveAll on it.
 	committed = true
 
-	if recordErr := func() error {
-		defer node.ReleaseWriteLease()
-		node.LockSnapshotDir()
-		defer node.UnlockSnapshotDir()
-		// Save snapshot metadata to LogDB so the node can recover from it.
-		if h.host.logdb != nil {
-			// Carry the full membership unconditionally, including the
-			// replicated witness policy, the committed node identities and the
-			// replicated session policy: gating on Addresses/ConfigChangeID
-			// would discard a policy-only membership, and dropping any of the
-			// replicated fields would persist this snapshot with state that
-			// disagrees with every peer after a restart — a zeroed witness
-			// quorum, an identity-free configuration whose members are
-			// all refused, or an unset session policy whose apply path falls back to
-			// this node's own Config.
-			//
-			// This is the ONLY membership a replica bootstrapped by an
-			// InstallSnapshot has: its log has been compacted past the
-			// EntryInitialMembership that would otherwise carry these.
-			membership := logdb.Membership{
-				ConfigChangeID:             first.Membership.ConfigChangeID,
-				MaxWitnesses:               first.Membership.MaxWitnesses,
-				RequireFullReplicaMajority: first.Membership.RequireFullReplicaMajority,
-				SessionExpiryEntries:       first.Membership.SessionExpiryEntries,
-				MaxTotalSessions:           first.Membership.MaxTotalSessions,
-				MaxResponsesPerSession:     first.Membership.MaxResponsesPerSession,
-				MaxSessionsPerOwner:        first.Membership.MaxSessionsPerOwner,
-				WireVersion:                first.Membership.WireVersion,
-				Addresses:                  copyMapUint64String(first.Membership.Addresses),
-				Observers:                  copyMapUint64String(first.Membership.Observers),
-				Witnesses:                  copyMapUint64String(first.Membership.Witnesses),
-				Removed:                    copyMapUint64Bool(first.Membership.Removed),
-				Identities:                 copyMapUint64String(first.Membership.Identities),
-				RemovedIdentities:          copyMapUint64String(first.Membership.RemovedIdentities),
-			}
-			logdbSnap := logdb.Snapshot{
-				Index:       snapshotIndex,
-				Term:        snapshotTerm,
-				Membership:  membership,
-				Filepath:    snapshotDir,
-				FileSize:    onDiskSize,
-				OnDiskIndex: first.OnDiskIndex,
-				// Record the RECEIVER's at-rest epoch (from re-encryption above), not
-				// the wire epoch (first.Epoch is 0 — the sender streamed plaintext).
-				// recoverSnapshot decrypts under this node's barrier at this epoch.
-				Epoch: recvEpoch,
-				// Record the compression of the bytes actually on disk, classified
-				// above, so recoverSnapshot builds its reader chain from the
-				// artifact rather than from this node's own config.
-				Compression: recvCompression,
-			}
-			// Raft has adopted this snapshot. On its restore branch the commit
-			// worker records the same snapshot from raft's Update, and may have
-			// done so already: a record at this index or later is this snapshot
-			// recorded, not a failure. Any other failure cannot be answered by
-			// rolling back — raft now depends on this artifact — so it fails the
-			// shard, as a failed SaveState does; a restart replays the log, whose
-			// entries below the snapshot are still in place.
-			if saveErr := h.host.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil &&
-				!errors.Is(saveErr, logdb.ErrSnapshotOutOfDate) {
-				h.host.engine.FailShard(node, saveErr)
-				return &SnapshotReceiveError{
-					ShardID:   shardID,
-					ReplicaID: replicaID,
-					Op:        "logdb_save",
-					Err:       saveErr,
-				}
-			}
-			// Advance the log compaction floor to the snapshot index, exactly as the
-			// local save path (engine snapshotPool) and ImportSnapshot do.
-			//
-			// Without this, a follower that fell behind and caught up via
-			// InstallSnapshot keeps its OLD entries below the snapshot and then
-			// resumes replication above it, so its durable entry index becomes
-			// {1..k} U {N+1..M}: a HOLE. EntryRange checks the stored count against
-			// the first..last span, correctly reports ErrLogGapDetected, and
-			// recoverLogReader turns that into a StartShard failure — so the replica
-			// is permanently unstartable after the next restart. There is no
-			// self-heal for a shard configured with SnapshotsDisabled, which
-			// never compacts on its own (SnapshotEntries otherwise has a
-			// default), and no repair path (RequestCompaction on an
-			// unloaded shard only runs segment GC). This is reachable through
-			// entirely normal operation: leader compacts, follower lags, follower
-			// catches up, follower restarts.
-			//
-			// The snapshot subsumes every index at or below it, so removing them
-			// loses nothing. It is done AFTER the snapshot record is durable: a crash
-			// in between leaves the pre-existing shape (recoverable by the next
-			// successful receive or a local snapshot), whereas removing first would
-			// discard entries with no snapshot recorded to cover them.
-			// NON-FATAL. This runs after committed is set, so an error returned
-			// here would not remove the directory, but it would report as failed a
-			// transfer whose snapshot is durably recorded and whose install raft
-			// has adopted, and skip the recovery below that the adoption makes
-			// owed.
-			//
-			// Failing to advance the floor is recoverable and self-healing: the
-			// snapshot is durably recorded, so the hole left below it is precisely the
-			// shape recoverLogReader repairs on the next start, and the next
-			// successful receive or local snapshot advances the floor anyway.
-			if rmErr := h.host.logdb.RemoveEntriesTo(shardID, replicaID, snapshotIndex); rmErr != nil {
-				slog.Warn("snapshot recorded but the log floor advance failed; the entry "+
-					"index is left holed below the snapshot and will be repaired on the next "+
-					"recovery",
-					"shard", shardID,
-					"replica", replicaID,
-					"snapshot_index", snapshotIndex,
-					"error", rmErr)
-			}
-		}
-
-		// Reclaim the shard's superseded snapshot directories now that this one is
-		// durably recorded, so retention is computed against the set INCLUDING it.
-		//
-		// The receive path creates one directory per InstallSnapshot and, until
-		// this call, reclaimed none of them: saveSnapshot was the only caller of
-		// the GC, and a shard with SnapshotsDisabled never runs an automatic
-		// saveSnapshot at all.
-		// A follower that repeatedly fell behind the leader's compaction floor
-		// therefore accumulated one full state-machine image per catch-up forever,
-		// and every retained directory folds into the host-wide DEK purge floor, so
-		// those images also stopped co-hosted shards from ever purging an epoch key.
-		//
-		// NON-FATAL for the same reason the log-floor advance above is: the
-		// snapshot is recorded and the transfer succeeded. Failing to reclaim disk
-		// costs space, and the next successful receive or local save runs the GC
-		// again.
-		h.host.gcShardSnapshots(node.SnapshotDir(), shardID, replicaID, node.GCSparedSnapshotDirs()...)
-		// Inside the lease with the record: a join window is keyed by shard ID,
-		// and once this incarnation stops, the window may already belong to
-		// the next one.
-		if joining {
-			h.host.clearShardJoining(shardID)
-		}
-		return nil
-	}(); recordErr != nil {
+	adopted := &adoptedSnapshot{
+		node:      node,
+		shardID:   shardID,
+		replicaID: replicaID,
+		snap:      logdbSnap,
+		joining:   joining,
+		settle:    settle,
+	}
+	held, recordErr := h.recordAdopted(adopted)
+	if recordErr != nil {
 		return recordErr
+	}
+	if held {
+		if handedOver = h.holdRecord(adopted); handedOver {
+			return nil
+		}
+		// The host is closing: as for a node stopped since its verdict.
+		return &SnapshotReceiveError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			Op:        "install",
+			Err:       ErrSystemBusy,
+		}
 	}
 
 	// Trigger snapshot recovery on the engine node. The engine's snapshot
@@ -2280,6 +2230,215 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// snapshot state.
 
 	return nil
+}
+
+// adoptedSnapshot is a received snapshot raft has adopted, with what its
+// record and the steps after it need. It holds none of the received bytes.
+type adoptedSnapshot struct {
+	node      *engine.Node
+	shardID   uint64
+	replicaID uint64
+	snap      logdb.Snapshot
+	// joining is set for the snapshot that ends the replica's join.
+	joining bool
+	// settle releases what the receive holds until the snapshot is recorded:
+	// the claim on its directory, the epoch pins and the in-flight key.
+	settle func()
+}
+
+// recordAdopted records a, advances the log floor to it, reclaims the
+// directories it supersedes and ends the join. The caller holds the node's
+// write lease, which recordAdopted releases. It reports held, with nothing
+// written, when a sealed barrier refused the record. Any other failure of the
+// record fails the shard.
+func (h *hostMessageHandler) recordAdopted(a *adoptedSnapshot) (held bool, err error) {
+	node, shardID, replicaID, snapshotIndex := a.node, a.shardID, a.replicaID, a.snap.Index
+	defer node.ReleaseWriteLease()
+	node.LockSnapshotDir()
+	defer node.UnlockSnapshotDir()
+	// Save snapshot metadata to LogDB so the node can recover from it.
+	if h.host.logdb != nil {
+		// Raft has adopted this snapshot. On its restore branch the commit
+		// worker records the same snapshot from raft's Update, and may have
+		// done so already: a record at this index or later is this snapshot
+		// recorded, not a failure. Any other failure cannot be answered by
+		// rolling back — raft now depends on this artifact — so it fails the
+		// shard, as a failed SaveState does; a restart replays the log, whose
+		// entries below the snapshot are still in place.
+		//
+		// A clean sealed refusal is the exception, as it is for SaveState:
+		// nothing was written, and the same write succeeds after the unseal.
+		saveErr := h.host.logdb.SaveSnapshot(shardID, replicaID, a.snap)
+		if isSealedLogWrite(saveErr) {
+			return true, nil
+		}
+		if saveErr != nil && !errors.Is(saveErr, logdb.ErrSnapshotOutOfDate) {
+			h.host.engine.FailShard(node, saveErr)
+			return false, &SnapshotReceiveError{
+				ShardID:   shardID,
+				ReplicaID: replicaID,
+				Op:        "logdb_save",
+				Err:       saveErr,
+			}
+		}
+		// Advance the log compaction floor to the snapshot index, exactly as the
+		// local save path (engine snapshotPool) and ImportSnapshot do.
+		//
+		// Without this, a follower that fell behind and caught up via
+		// InstallSnapshot keeps its OLD entries below the snapshot and then
+		// resumes replication above it, so its durable entry index becomes
+		// {1..k} U {N+1..M}: a HOLE. EntryRange checks the stored count against
+		// the first..last span, correctly reports ErrLogGapDetected, and
+		// recoverLogReader turns that into a StartShard failure — so the replica
+		// is permanently unstartable after the next restart. There is no
+		// self-heal for a shard configured with SnapshotsDisabled, which
+		// never compacts on its own (SnapshotEntries otherwise has a
+		// default), and no repair path (RequestCompaction on an
+		// unloaded shard only runs segment GC). This is reachable through
+		// entirely normal operation: leader compacts, follower lags, follower
+		// catches up, follower restarts.
+		//
+		// The snapshot subsumes every index at or below it, so removing them
+		// loses nothing. It is done AFTER the snapshot record is durable: a crash
+		// in between leaves the pre-existing shape (recoverable by the next
+		// successful receive or a local snapshot), whereas removing first would
+		// discard entries with no snapshot recorded to cover them.
+		// NON-FATAL. This runs after committed is set, so an error returned
+		// here would not remove the directory, but it would report as failed a
+		// transfer whose snapshot is durably recorded and whose install raft
+		// has adopted, and skip the recovery below that the adoption makes
+		// owed.
+		//
+		// Failing to advance the floor is recoverable and self-healing: the
+		// snapshot is durably recorded, so the hole left below it is precisely the
+		// shape recoverLogReader repairs on the next start, and the next
+		// successful receive or local snapshot advances the floor anyway.
+		if rmErr := h.host.logdb.RemoveEntriesTo(shardID, replicaID, snapshotIndex); rmErr != nil {
+			slog.Warn("snapshot recorded but the log floor advance failed; the entry "+
+				"index is left holed below the snapshot and will be repaired on the next "+
+				"recovery",
+				"shard", shardID,
+				"replica", replicaID,
+				"snapshot_index", snapshotIndex,
+				"error", rmErr)
+		}
+	}
+
+	// Reclaim the shard's superseded snapshot directories now that this one is
+	// durably recorded, so retention is computed against the set INCLUDING it.
+	//
+	// The receive path creates one directory per InstallSnapshot and, until
+	// this call, reclaimed none of them: saveSnapshot was the only caller of
+	// the GC, and a shard with SnapshotsDisabled never runs an automatic
+	// saveSnapshot at all.
+	// A follower that repeatedly fell behind the leader's compaction floor
+	// therefore accumulated one full state-machine image per catch-up forever,
+	// and every retained directory folds into the host-wide DEK purge floor, so
+	// those images also stopped co-hosted shards from ever purging an epoch key.
+	//
+	// NON-FATAL for the same reason the log-floor advance above is: the
+	// snapshot is recorded and the transfer succeeded. Failing to reclaim disk
+	// costs space, and the next successful receive or local save runs the GC
+	// again.
+	h.host.gcShardSnapshots(node.SnapshotDir(), shardID, replicaID, node.GCSparedSnapshotDirs()...)
+	// Inside the lease with the record: a join window is keyed by shard ID,
+	// and once this incarnation stops, the window may already belong to
+	// the next one.
+	if a.joining {
+		h.host.clearShardJoining(shardID)
+	}
+	return false, nil
+}
+
+// holdRecord hands a, whose record a sealed barrier refused, to a goroutine
+// that writes the record after the unseal. The receive can then return its
+// transport slot and its buffers. It reports false, and hands nothing over,
+// once the host is closing.
+func (h *hostMessageHandler) holdRecord(a *adoptedSnapshot) bool {
+	if !h.host.admitCloseWaiter(&h.host.heldRecordWG) {
+		return false
+	}
+	slog.Warn("snapshot record refused: barrier sealed; the record waits for the unseal",
+		"shard", a.shardID,
+		"replica", a.replicaID,
+		"index", a.snap.Index,
+	)
+	go func() {
+		defer h.host.heldRecordWG.Done()
+		defer a.settle()
+		// normalReturn tells a runtime.Goexit in the caller's LogDB apart
+		// from a normal return; both leave recover() nil.
+		normalReturn := false
+		defer func() {
+			if r, abnormal := supervise.ClassifyExit(recover(), normalReturn); abnormal {
+				// Raft has adopted a snapshot that may have no record.
+				h.host.engine.FailShard(a.node, fmt.Errorf("record of an adopted snapshot ended abnormally: %v", r))
+				stack := debug.Stack()
+				supervise.LogContained(func() {
+					slog.Error("panic recovered in the record of an adopted snapshot",
+						"shard", a.shardID,
+						"replica", a.replicaID,
+						"panic", fmt.Sprint(r),
+						"stack", string(stack),
+					)
+				})
+			}
+		}()
+		if err := h.recordAfterUnseal(a); err != nil && !a.node.IsStopped() {
+			slog.Error("snapshot record after the unseal failed",
+				"shard", a.shardID,
+				"replica", a.replicaID,
+				"index", a.snap.Index,
+				"error", err,
+			)
+		}
+		normalReturn = true
+	}()
+	return true
+}
+
+// recordAfterUnseal writes the record of a once the barrier is unsealed, and
+// then queues the recovery. It waits with no write lease, directory lock or
+// transfer registration, so a stop, an unload, a host close and a pause do
+// not wait for the unseal. A stop ends it with nothing written: the artifact
+// stays, and the next start treats it as it does that of any receive a stop
+// interrupted.
+func (h *hostMessageHandler) recordAfterUnseal(a *adoptedSnapshot) error {
+	unsealedC := logWriteUnsealedC(h.host.barrier, h.host.shardBarriers)
+	for {
+		// A barrier without the notification is asked again at the interval.
+		if c := unsealedC(a.shardID); c != nil {
+			select {
+			case <-a.node.StopC():
+				return nil
+			case <-c:
+			}
+		}
+		if done, err := h.tryRecordHeld(a); done {
+			return err
+		}
+		// Paused, or sealed again.
+		if !waitUnlessStopped(a.node.StopC(), h.sealCheckEvery()) {
+			return nil
+		}
+	}
+}
+
+// tryRecordHeld makes one attempt at the record of a and, once it is written,
+// queues the recovery. It reports false for an attempt to be repeated: the
+// shard is paused, or the barrier is sealed again.
+func (h *hostMessageHandler) tryRecordHeld(a *adoptedSnapshot) (bool, error) {
+	if !a.node.BeginSnapshotTransfer() {
+		return false, nil
+	}
+	defer a.node.EndSnapshotTransfer()
+	if !a.node.AcquireWriteLease() {
+		return true, nil
+	}
+	if held, err := h.recordAdopted(a); held || err != nil {
+		return !held, err
+	}
+	return true, h.requestRecoveryWithRetry(a.shardID, a.replicaID, a.node)
 }
 
 // awaitInstall waits for raft's verdict on the install at index, or for the
