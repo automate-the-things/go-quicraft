@@ -661,9 +661,11 @@ SaveState([]Update)
       any failure: roll every shard back to its checkpoint; a failed sync of a
           rotated segment also poisons the DB
       a panic or runtime.Goexit, here or in phase 2: poison the DB before the
-          shard locks are released, keep the epochs of sealed records, truncate nothing
+          shard locks are released, keep the epochs of sealed records, truncate nothing;
+          this includes the creation of a shard's first segment
   Phase 2: fdatasync every dirty shard, in parallel when more than one
-      any failure: poison the DB, return ErrDBPoisoned joined with the cause
+      the first failure: poison the DB at once, wait for the other syncs, return
+          ErrDBPoisoned joined with the cause
   Phase 3: apply staged changes under each shard's dataMu   <- commit point
   unlock, descending index
 ```
@@ -956,9 +958,11 @@ highest-numbered segment anywhere. Tests only.
    when a segment is created, and a failed flush of the shard directory after
    a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the
    purge of retired replicas at open) or after publishing the retired-replica
-   registry or the compaction floors. The same holds for a write or a rollback
-   that ends by a panic or `runtime.Goexit`: its records may be on disk
-   although nothing acknowledged them. After `poison`, every write
+   registry or the compaction floors. The same holds for a write, a rollback,
+   such a flush or the publish of the registry that ends by a panic or
+   `runtime.Goexit`: its records may be on disk although nothing acknowledged
+   them. `Close` completes the cut of a rollback that did not finish, so its
+   batch does not return at the next open. After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -1076,8 +1080,10 @@ metadata-lazy filesystem could resurrect a deleted segment after a crash.
   even when it deletes nothing.
 - A flush that fails stops the store (`ErrDBPoisoned`, joined to the returned
   error), before anything is logged and before the directory is closed, until the
-  process restarts into recovery. The kernel may have dropped the dirty directory state with the failed flush, so a later flush that
-  succeeds would wrongly be taken as proof that the unlinks are durable. The
+  process restarts into recovery. So does a flush that ends by a panic or
+  `runtime.Goexit`. The kernel may have dropped the dirty directory state with
+  it, so a later flush that succeeds would wrongly be taken as proof that the
+  unlinks are durable. The
   same holds for the reclaim after `RemoveNodeData`, which itself returns nil
   (the node is already retired) so that the next write reports
   `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
@@ -1364,7 +1370,7 @@ These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement or the compaction floors, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed; or a write ended by a panic or `runtime.Goexit` | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement or the compaction floors, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed; or a write, one of these directory flushes or the publish of a retirement ended by a panic or `runtime.Goexit` | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 
