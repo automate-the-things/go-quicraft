@@ -598,10 +598,13 @@ type raft struct {
 	// Followers send their in-memory log size to the leader every
 	// election timeout.
 	rateLimitTick int
-	// rateLimitReportedFull is true when the last report this follower
-	// sent while quiesced named more bytes than its limit, so it owes the
-	// leader one more report once it is below (tickQuiescedRateLimit).
-	rateLimitReportedFull bool
+	// rateLimitReportsOwed is the number of reports below the release level
+	// (server.InMemRateLimiter.BelowRelease) this follower still owes the
+	// leader. A report, quiesced or not, that names more bytes than the limit
+	// sets it to server.ReportLifetime, and each report below the release
+	// level takes one off. While it is not zero a quiesced follower keeps
+	// reporting (tickQuiescedRateLimit). sendRateLimitMessage sets it.
+	rateLimitReportsOwed int
 
 	// PRNG for election jitter, seeded from crypto/rand.
 	rng *mathrand.Rand
@@ -847,9 +850,9 @@ func (r *raft) initRemotes(membership proto.Membership) {
 // a replica the configuration lists as an observer but that believes itself
 // a voter computes quorumOf(V+1) over a real
 // voting set of V, counts its own vote, and can win — two of them in the same
-// term. Taking the role from the configuration closes that by construction,
-// and every voter's refusal to grant a listed observer a vote
-// (handleVoteRequest) stays as the independent second half. config.IsObserver
+// term. Taking the role from the configuration closes that by construction, and
+// it is the only guard: a voter grants its vote whatever role its own
+// configuration gives the candidate (handleVoteRequest). config.IsObserver
 // is therefore only the INITIAL hint, consulted while the configuration does
 // not mention this replica; etcd likewise makes the learner role a property of
 // the ConfState rather than of local configuration.
@@ -2229,48 +2232,10 @@ func (r *raft) handleVoteRequest(msg proto.Message) error {
 		r.recordUnreadableLogVoteDenial(msg.From)
 	}
 
-	// Never vote for a replica outside our known configuration, unless we are joining or know no configuration.
-	if !r.joining && r.membershipKnown() && !r.isKnownMember(msg.From) {
-		slog.Warn("vote denied: candidate is not in the current configuration",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"candidate", msg.From,
-			"term", r.term,
-			"msg_term", msg.Term,
-			"pre_vote", isPreVote,
-		)
-		r.send(proto.Message{Type: respType, To: msg.From, Reject: true})
-		return nil
-	}
-
-	// A candidate the configuration lists as NON-VOTING must never be granted a
-	// vote. The membership test above is deliberately "known in any role"
-	// (isKnownMember consults remotes, observers AND witnesses), which is right
-	// for witnesses — they vote — and wrong for observers, which by definition
-	// do not. Without this, an observer whose LOCAL config says IsObserver=false
-	// campaigns, collects grants from real voters, counts its own vote, and can
-	// be elected; two of them can be elected in the same term because each sizes
-	// its quorum as quorumOf(V+1) over a real voting set of V.
-	//
-	// checkSelfRole latches that disagreement on the observer itself, and this
-	// is the independent second half: it holds even if the observer's own latch
-	// is bypassed, because it is enforced by every voter rather than by the
-	// candidate. Denying a vote can only ever cost liveness, never safety —
-	// the same argument the configuration test above rests on.
-	if !r.joining && r.membershipKnown() {
-		if _, nonVoting := r.observers[msg.From]; nonVoting {
-			slog.Warn("vote denied: candidate is a non-voting observer in the current configuration",
-				"shard", r.shardID,
-				"replica", r.replicaID,
-				"candidate", msg.From,
-				"term", r.term,
-				"msg_term", msg.Term,
-				"pre_vote", isPreVote,
-			)
-			r.send(proto.Message{Type: respType, To: msg.From, Reject: true})
-			return nil
-		}
-	}
+	// The candidate's place in this replica's configuration is not consulted: a
+	// server that has not received a change yet must still vote for a candidate
+	// that needs it (thesis 4.1, p. 36). The candidate's configuration counts
+	// the votes, and checkSelfRole keeps an observer from campaigning.
 
 	// Check if we can grant the vote.
 	var canVote bool
@@ -4717,39 +4682,68 @@ func (r *raft) tickRateLimit() {
 }
 
 // tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
-// follower below its limit sends no report while quiesced, as before. One
-// above it keeps reporting at the same interval: the leader ticks its
-// limiter while quiesced too and drops a report after two intervals, so
-// without this a quiesced leader would admit proposals while this follower
-// is still full. Once below, the follower sends one more report, so the
-// leader need not wait for the full one to expire. A report is not activity:
-// the leader records it without leaving quiesce (handleLeaderRateLimit).
+// follower that has not been above its limit sends no report while quiesced.
+// One that has keeps reporting at the same interval until it has sent
+// server.ReportLifetime reports in a row that name less than the release
+// level (70 percent of the limit). The leader ticks its limiter while
+// quiesced too and drops a report older than that many intervals, so without
+// the reports above the limit it would admit proposals while this follower is
+// still full; and it releases only below the release level, so a report
+// between the two is not the last one it needs. A report is not activity: the
+// leader records it without leaving quiesce (handleLeaderRateLimit).
+//
+// The first report below the release level is the one that releases the
+// leader. It is repeated because a full send queue can drop it and nothing
+// acknowledges it. The repeats end when the last report at or above the
+// release level has expired on the leader: from then on that report holds
+// nothing back, and one more would change nothing.
+//
+// The first report below the release level is sent within one election timeout
+// of the follower falling below it. The leader admits on its next tick after
+// that report, but not before it has refused for more than
+// server.ChangeTickThreshold ticks: with an election timeout shorter than
+// that, the limiter's own minimum decides. Only when every size it counts is
+// zero does it admit without that minimum.
 func (r *raft) tickQuiescedRateLimit() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return
 	}
 	full := r.rl.HeldBytes() > r.rl.MaxSize()
-	if !full && !r.rateLimitReportedFull {
+	if !full && r.rateLimitReportsOwed == 0 {
 		return
 	}
 	r.rateLimitTick++
 	if r.rateLimitTick >= r.electionTimeout {
 		r.rateLimitTick = 0
 		r.sendRateLimitMessage()
-		r.rateLimitReportedFull = full
 	}
 }
 
 // sendRateLimitMessage sends the local in-memory log size to the leader
-// via a RateLimit message. The Hint field carries the size.
+// via a RateLimit message. The Hint field carries the size, and
+// rateLimitReportsOwed follows that same size: all reports are owed after one
+// over the limit, one less after each below the release level, and all again
+// when a report in between interrupts them, because that one starts a new
+// expiry on the leader.
 func (r *raft) sendRateLimitMessage() {
 	if r.leaderID == noLeader {
 		return
 	}
+	held := r.rl.HeldBytes()
+	switch {
+	case held > r.rl.MaxSize():
+		r.rateLimitReportsOwed = server.ReportLifetime
+	case r.rateLimitReportsOwed == 0:
+		// The leader needs no report from this follower to admit.
+	case r.rl.BelowRelease(held):
+		r.rateLimitReportsOwed--
+	default:
+		r.rateLimitReportsOwed = server.ReportLifetime
+	}
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.HeldBytes(),
+		Hint: held,
 	})
 }
 
@@ -5946,30 +5940,6 @@ func (r *raft) drainReleasable(heartbeatRespFree, replicateFree bool) []proto.Me
 		return nil
 	}
 	return r.freeMsgBuf
-}
-
-// membershipKnown reports whether this replica knows a configuration at all.
-//
-// It cannot be answered from the remotes/observers/witnesses maps alone: those
-// deliberately EXCLUDE self, so a single-replica shard has all three empty while
-// its configuration is perfectly well known. Self-membership carries the rest of
-// the answer, which is what selfRemoved tracks.
-//
-// False means this replica holds no configuration whatsoever — a joiner that has
-// not yet received the bootstrap entry. Callers that gate on the configuration
-// must skip their check in that state rather than treat "I know nothing" as "you
-// are not a member".
-func (r *raft) membershipKnown() bool {
-	if !r.selfRemoved {
-		return true
-	}
-	return len(r.remotes)+len(r.observers)+len(r.witnesses) > 0
-}
-
-// isKnownMember reports whether id is this replica or appears in the current
-// configuration in any role.
-func (r *raft) isKnownMember(id uint64) bool {
-	return id == r.replicaID || r.getRemote(id) != nil
 }
 
 // getRemote returns the remote tracker for a peer. Checks remotes first,

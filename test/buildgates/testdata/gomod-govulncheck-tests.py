@@ -125,7 +125,9 @@ def scenario(files, event="pull_request", full="false", bad_base=False):
         out = os.path.join(d, "out")
         env = dict(os.environ, BASE=("0" * 40 if bad_base else base), HEAD=head, EVENT=event,
                    CI_FULL_LABEL=full, GITHUB_OUTPUT=out,
-                   DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", LINT_GATES_PATTERN=r"^scripts/",
+                   DOCS_ONLY_PATTERN=r"\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$",
+                   DOCS_ONLY_EXCLUDE=r"^\.github/|(^|/)\.claude/|(^|/)testdata/|(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|(^|/)(CMakeLists|requirements)\.txt$",
+                   LINT_GATES_PATTERN=r"^scripts/",
                    # LOCAL (#1250): the diff step also reads DOCS_TESTED_PATTERN; unset, it matches every file.
                    DOCS_TESTED_PATTERN=r"^docs/observability/")
         r = subprocess.run(["bash", "-c", SCRIPT], cwd=d, env=env, capture_output=True, text=True)

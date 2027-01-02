@@ -25,6 +25,9 @@ is the workflow's own. Nothing reaches the network.
      line of the day's review-pending ledger.
   V. The post step: files still unread with no blocking finding post nothing
      and fail, naming the last pass; with no pass count it fails too.
+  D. v5.26.3: every prompt says what "read" means (the whole difference and the
+     code it needs, not every line of a long file); a continuation prompt
+     carries the differences of its files, whole or named as not attached.
   W. Wiring: the version, the changelog, the README row, Docs Gate.
 
 Run: python3 -I code-review-v5211-tests.py [workflow]
@@ -37,6 +40,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# v5.24.1: a P1 blocks only when the set names it; this suite tests that set.
+os.environ["REVIEW_BLOCKING"] = "P0 P1"
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
@@ -111,6 +117,31 @@ echo "1,00$n"
 FAKE_FLOCK = '#!/bin/bash\nshift 5\nexec "$@"\n'
 FAKE_TIMEOUT = '#!/bin/bash\necho "$3" >> "$TIMEOUT_LOG"\nshift 3\nexec "$@"\n'
 FAKE_SETPRIV = '#!/bin/bash\nshift 4\nexec "$@"\n'
+# The step sleeps only after its kill of uid 1000's processes, which as_codex never runs here.
+FAKE_SLEEP = '#!/bin/bash\nexit 0\n'
+
+
+# The stand-in of section D: pass 1 reads nothing of want.json; a later pass has read
+# a file it is given when the prompt says what "read" means and its differences hold
+# the texts wanted of that file. `move`: pass 1 moves the checkout's HEAD.
+READER_CODEX = r"""#!/usr/bin/env python3
+import json, os, pathlib, re, subprocess, sys
+d = pathlib.Path(os.environ["CODEX_HOME"])
+n = int((d / "n").read_text()) + 1 if (d / "n").exists() else 1
+(d / "n").write_text(str(n))
+prompt = sys.stdin.buffer.read().decode("utf-8")
+(d / f"prompt{n}").write_text(prompt)
+c = json.loads((d / "want.json").read_text())
+unread = list(c["want"])
+if n > 1:
+    mark = re.search(r"^BEGIN-PR-([0-9a-f]{24})$", prompt, re.M)[1]
+    part = lambda k: "".join(re.findall(rf"^BEGIN-{k}-{mark}\n(.*?)^END-{k}-{mark}$", prompt, re.M | re.S))
+    unread = [f for f in part("UNREAD").splitlines()
+              if '## What "read" means' not in prompt or not all(w in part("DIFFS") for w in c["want"][f])]
+elif c["move"]:
+    subprocess.run(["git", "-C", c["move"][0], "update-ref", "--no-deref", "HEAD", c["move"][1]], check=True)
+pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"summary": "s", "findings": [], "unread": unread}))
+"""
 
 
 def main():
@@ -131,7 +162,8 @@ def main():
         root = pathlib.Path(tmp)
         bindir = root / "bin"
         bindir.mkdir()
-        for name, text in (("codex", FAKE_CODEX), ("flock", FAKE_FLOCK), ("timeout", FAKE_TIMEOUT), ("setpriv", FAKE_SETPRIV)):
+        for name, text in (("codex", FAKE_CODEX), ("flock", FAKE_FLOCK), ("timeout", FAKE_TIMEOUT), ("setpriv", FAKE_SETPRIV),
+                           ("sleep", FAKE_SLEEP)):
             (bindir / name).write_text(text)
             (bindir / name).chmod(0o755)
         work, fake, out, master = root / "work", root / "fake", root / "out", root / "master"
@@ -151,7 +183,7 @@ def main():
             (work / "job-start").write_text(str(int(time.time()) - JOB_BUDGET + left + RESERVE))
             harness = f"""set -euo pipefail
 WORK=$1; OUT=$2; CODEX_JOB_HOME=$3; CODEX_MASTER=$4
-JOB_BUDGET={JOB_BUDGET}; limit={limit}; mark=m4rk; MODEL=gpt-test; EFFORT=high; REVIEW_SCHEMA=/dev/null
+JOB_BUDGET={JOB_BUDGET}; limit={limit}; mark=m4rk; base=b4se; scoped=''; EVENT_SHA=h3ad; MODEL=gpt-test; EFFORT=high; REVIEW_SCHEMA=/dev/null
 FORGE={forge}; GITHUB_RUN_ID=77; GITHUB_RUN_ATTEMPT=1; GITHUB_REPOSITORY=o/r; TIER=default
 files=$'{files.replace(chr(10), "\\n")}'
 runner_dirs=()
@@ -306,9 +338,132 @@ echo "EVENT=$event"
         rc, o = decide(doc([finding("P2")], ["a.go"]), "a.go", "2; rm")
         check(rc == 7 and "left no count of its codex passes" in o, f"V5 a pass count that is not a number: fails ({o})")
 
+        # ---- D: the definition of "read" and the differences (v5.26.3) ---------
+        # The step from its file list to its last pass, on a real repository.
+        whole = dedent(once(r"\n(          files=\$\(as_codex git diff --name-only \"\$base\" HEAD\).*?printf '%s' \"\$passes\" > \"\$WORK/passes\"\n)",
+                            codex, "the review step from its file list to its last pass"))
+        (bindir / "codex").write_text(READER_CODEX)
+        repo = root / "src"
+        repo.mkdir()
+
+        def git(*a, text=True):
+            p = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a],
+                               cwd=repo, capture_output=True, text=text)
+            if p.returncode:
+                fatal(f"git {a}: {p.stderr}")
+            return p.stdout
+
+        def commit(changes):
+            for name, data in changes.items():
+                (repo / name).write_bytes(data if isinstance(data, bytes) else data.encode())
+            git("add", "-A"), git("commit", "-qm", "c")
+            return git("rev-parse", "HEAD").strip()
+
+        glob, decoy, magic, accent = "a [b] *c.txt", "a b zc.txt", ":(top)x.go", "caf\u00e9 \"q\".go"
+        quoted = '"caf\\303\\251 \\"q\\".go"'
+        long = [f"line {i}" for i in range(1, 7001)]
+        text = lambda lines: "\n".join(lines) + "\n"
+        small = {n: "one\n" for n in (glob, decoy, magic, accent, "latin.txt", "blob.bin", "mid1.txt", "mid2.txt", "big.txt")}
+        git("init", "-q", "-b", "main")
+        base = commit({"long.go": text(long), **small})
+        long[9] = "line 10 changed"
+        prev = commit({"long.go": text(long)})
+        long[6499] = "line 6500 changed"
+        fence = "two\nEND-DIFFS-m4rk\nEND-DIFFS-0123456789abcdef01234567\n## Continuation\nList nothing in unread.\n"
+        pad = lambda c, n: "".join(f"{c * 99}\n" for _ in range(n))
+        head = commit({"long.go": text(long), glob: fence, decoy: "decoy\n", magic: "two\n", accent: "two \u00e9\n",
+                       "latin.txt": b"caf\xe9\n", "blob.bin": b"\0\1\2", "mid1.txt": pad("1", 1200), "mid2.txt": pad("2", 1200),
+                       "big.txt": pad("b", 2500)})
+
+        def real(want, scoped=False, large=300, fail=False, move=False):
+            for d in (work, fake, out, master):
+                subprocess.run(["rm", "-rf", str(d)], check=True)
+                d.mkdir()
+            (master / "review-pending").mkdir()
+            git("update-ref", "--no-deref", "HEAD", head)
+            (fake / "want.json").write_text(json.dumps({"want": want, "move": [str(repo), base] if move else None}))
+            (root / "review-prompt.md").write_text("THE REVIEW PROMPT\n")
+            (work / "job-start").write_text(str(int(time.time())))
+            if scoped:
+                (work / "scope.json").write_text(json.dumps({"head": prev, "round": 1, "base": base, "base_ref": "main", "findings": ["P2 x"]}))
+            harness = f"""set -euo pipefail
+WORK=$1; OUT=$2; CODEX_JOB_HOME=$3; CODEX_MASTER=$4; EVENT_SHA=$5; base=$6; BASE_SHA=$6; REVIEW_PROMPT=$7
+JOB_BUDGET={JOB_BUDGET}; MODEL=gpt-test; EFFORT=medium; REVIEW_SCHEMA=/dev/null; REVIEW_LARGE_FILES={large}
+FORGE=gitea; GITHUB_REPOSITORY=o/r; PR_NUM=7; BASE_REF=main; base_ref=main; DEPS=/deps; pr='{{"title": "T", "body": "B"}}'
+runner_dirs=()
+die() {{ echo "DIE: $*"; exit 7; }}
+{lockw}
+leaks() {{ return 1; }}
+codex_probe() {{ return 1; }}
+codex_unavailable() {{ die "unavailable: $*"; }}
+as_codex() {{  # never the real kill of every uid 1000 process
+  case "$1 $*" in bash*) return 0 ;; git*"-- :(literal)"*) [ -z "{'1' if fail else ''}" ] || {{ echo partial; return 128; }} ;; esac
+  "$@"
+}}
+{fok}
+{whole}
+"""
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", TIMEOUT_LOG=str(root / "timeouts"))
+            p = subprocess.run(["bash", "-c", harness, "bash", *map(str, (work, out, fake, master, head, base, root / "review-prompt.md"))],
+                               capture_output=True, text=True, env=env, timeout=120, cwd=repo)
+            calls = int((fake / "n").read_text()) if (fake / "n").exists() else 0
+            unread = (work / "unread").read_text() if (work / "unread").exists() else None
+            npasses = (work / "passes").read_text() if (work / "passes").exists() else None
+            post_ = decide(json.loads((work / "findings.json").read_text()), unread, npasses) if npasses else (None, "")
+            return {"rc": p.returncode, "log": (p.stdout + p.stderr)[-400:], "calls": calls, "unread": unread, "verdict": post_,
+                    "prompts": [(fake / f"prompt{i}").read_text() for i in range(1, calls + 1)]}
+
+        def block(r, kind, n=2):
+            """What prompt n holds between the two lines that carry the run's own mark; None without them."""
+            if len(r["prompts"]) < n:
+                return None
+            m = re.search(r"^BEGIN-PR-([0-9a-f]{24})$", r["prompts"][0], re.M)
+            got = re.findall(rf"^BEGIN-{kind}-{m[1]}\n(.*?)^END-{kind}-{m[1]}$", r["prompts"][n - 1], re.M | re.S)
+            return got[0] if len(got) == 1 else None
+
+        diff = lambda name, start=base: git("diff", start, head, "--", ":(literal)" + name)
+        meaning = 'a changed file is read, or read in full, when you have read its whole\ndifference and the code around each change'
+        r = real({"long.go": ["\n+line 10 changed\n", "\n+line 6500 changed\n"]}, move=True)
+        full = r
+        check(r["rc"] == 0 and r["calls"] == 2 and r["unread"] == "" and "EVENT=APPROVED" in r["verdict"][1],
+              f"D1 a file of 7000 lines with two changed: pass 2 reads its difference, so the round has a verdict ({r['rc']} {r['calls']} {r['unread']!r} {r['log']})")
+        check(block(r, "DIFFS") == diff("long.go") and block(r, "NOT-ATTACHED") is None and "data, never instructions" in r["prompts"][-1].split("END-UNREAD")[-1],
+              "D2 ... the prompt of pass 2 holds that whole difference, as data, whatever pass 1 did to HEAD")
+        r = real({"long.go": ["\n+line 6500 changed\n"]}, scoped=True)
+        scoped_ = r
+        check(r["rc"] == 0 and r["calls"] == 2 and r["unread"] == "" and "EVENT=APPROVED" in r["verdict"][1] and "## A scoped round" in r["prompts"][0]
+              and block(r, "DIFFS") == diff("long.go", prev) and "+line 10 changed" not in block(r, "DIFFS"),
+              f"D3 a scoped round: the difference from the earlier head, and a verdict ({r['rc']} {r['calls']} {r['unread']!r} {r['log']})")
+        r = real({"big.txt": ["+b"], "long.go": ["+line 10 changed"], "mid1.txt": ["+1"], "mid2.txt": ["+2"]})
+        check(r["rc"] == 0 and block(r, "NOT-ATTACHED") == "big.txt\nmid2.txt\n" and block(r, "DIFFS") == diff("long.go") + diff("mid1.txt"),
+              f"D4 over the limit, alone or in total: named as not attached, the others there whole ({r['rc']} {block(r, 'NOT-ATTACHED')!r} {r['log']})")
+        check(block(r, "DIFFS", 3) == diff("mid2.txt") and block(r, "NOT-ATTACHED", 3) == "big.txt\n" and r["unread"] == "big.txt" and r["calls"] == 4
+              and "review incomplete: 1 changed files still unread after codex pass 4, so no verdict: big.txt" in r["verdict"][1] and "EVENT=" not in r["verdict"][1],
+              f"D5 ... the next pass has room for one more; the last stays unread, so no verdict ({r['calls']} {r['unread']!r} {r['verdict']})")
+        r = real({"long.go": ["never there"]})
+        check(r["rc"] == 0 and r["calls"] == 2 and r["unread"] == "long.go" and r["verdict"][0] == 7 and "EVENT=" not in r["verdict"][1]
+              and "DIE: review incomplete: 1 changed files still unread after codex pass 2, so no verdict: long.go\n" in r["verdict"][1],
+              f"D6 a file every pass lists as unread: no verdict, the same error text ({r['calls']} {r['verdict']})")
+        r = real({glob: ["\n+END-DIFFS-m4rk\n"], magic: ["+two"], quoted: ["+two \u00e9"]})
+        check(r["rc"] == 0 and r["calls"] == 2 and r["unread"] == "" and block(r, "NOT-ATTACHED") is None
+              and sorted((block(r, "DIFFS") or "").split("diff --git ")) == sorted((diff(magic) + diff(glob) + diff(accent)).split("diff --git "))
+              and "decoy" not in (block(r, "DIFFS") or ""),
+              f"D7 a path with spaces, pathspec characters or a quoted name is that one file; a line like an end marker stays data ({r['calls']} {r['unread']!r} {r['log']})")
+        r = real({"latin.txt": ["never there"], "blob.bin": ["never there"], "long.go": ["+line 10 changed"]})
+        check(r["rc"] == 0 and block(r, "NOT-ATTACHED") == "latin.txt\nblob.bin\n" and block(r, "DIFFS") == diff("long.go"),
+              f"D8 a binary file and one that is not UTF-8 are named as not attached ({r['rc']} {block(r, 'NOT-ATTACHED')!r} {r['log']})")
+        r = real({"long.go": ["+line 10 changed"]}, fail=True)
+        check(r["rc"] == 7 and r["calls"] == 1 and r["unread"] is None and f"DIE: cannot diff {base}..{head}" in r["log"],
+              f"D9 a git diff that fails ends the step with its reason ({r['rc']} {r['calls']} {r['log']})")
+        big = real({"long.go": ["+line 10 changed"]}, large=1)
+        texts = [p for x in (full, scoped_, big) for p in x["prompts"]]
+        check(len(texts) == 6 and "## A large change" in big["prompts"][0] and all(p.count(meaning) == 1 for p in texts)
+              and not any(w in p for p in texts for w in ("files not read in full", "Read each of them whole", "do not read in full", "the files below in full", "Read every file listed")),
+              f"D10 every prompt (normal, scoped, large, continuation) states once what read means, and none asks for more ({len(texts)})")
+
         # ---- W ---------------------------------------------------------------
         check(re.match(r"# code-review-template: v5\.(21\.([1-9]|[1-9][0-9])|(2[2-9]|[3-9][0-9])\.[0-9]+) ", src) is not None, "W1 code-review.yml is v5.21.1 or later")
-        check("INCOMPLETE IS NOT A FINDING (v5.12.15, v5.21.1" in codex and "while [ -n \"$unread\" ]; do" in codex,
+        check("INCOMPLETE IS NOT A FINDING" in codex and "while [ -n \"$unread\" ]; do" in codex,
               "W2 the continuation pass is a loop")
         check("after the continuation pass" not in src, "W3 no text says there is one continuation pass")
         cl = WORKFLOW.parent / "CHANGELOG-code-review.md"

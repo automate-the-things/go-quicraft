@@ -101,7 +101,7 @@ func TestReadAll_TornTailIsStillATornTail(t *testing.T) {
 	// The fixture synced the last record, so a sync mark follows it; a torn
 	// tail is the record whose sync never returned, which leaves no mark.
 	// Remove it, then corrupt the record that is now the file's last chunk —
-	// Close() truncated the file to the written size, so nothing follows it.
+	// only the removed mark's zeroed bytes follow it.
 	dropSyncMark(t, path, blockSize)
 	last, typ := lastChunk(t, path, blockSize)
 	if typ != RecordFull {
@@ -133,7 +133,7 @@ func TestReadAll_TornTailIsStillATornTail(t *testing.T) {
 
 // TestRecovery_MidSegmentCorruptionFailsStopWithoutTruncating is the DB-level
 // half of mid-file corruption detection. Corruption in the highest-numbered (final) segment is a
-// legal torn tail ONLY when nothing decodable follows it. When records do
+// legal torn tail ONLY when nothing acknowledged follows it. When acknowledged records do
 // follow, Open must fail-stop with ErrMidSegmentCorruption and leave the file
 // byte-for-byte intact, so the operator can restore from snapshot/peers with
 // the evidence still on disk — instead of the WAL silently amputating itself.
@@ -441,8 +441,8 @@ func zeroBlockAt(t *testing.T, path string, off int64, blockSize int) {
 // Sixty single-entry SaveState calls, each its own fsynced batch and therefore
 // its own durability generation, then one zeroed block in the middle of the
 // segment. A zero-hole classifier that ignored the generations would reopen
-// SUCCESSFULLY, returning nine of the sixty entries with HardState.Commit
-// rolled back from 60 to 9 — fifty-one acknowledged, committed Raft log
+// SUCCESSFULLY, returning twelve of the sixty entries with HardState.Commit
+// rolled back from 60 to 12 — forty-eight acknowledged, committed Raft log
 // entries destroyed and the commit index moved BACKWARDS, with Open returning
 // nil — while flipping four bytes at the same offset instead of zeroing them
 // refuses to open: identical damage, opposite verdicts.
@@ -462,8 +462,8 @@ func TestRecovery_ZeroHoleUnderAcknowledgedDataFailsStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	// One SaveState per entry: each is independently fsynced, so each record
-	// carries a generation a completed fdatasync separates from its neighbours'.
+	// One SaveState per entry: each is independently fsynced, so each call's
+	// records carry a generation a completed fdatasync separates from its neighbours'.
 	for i := uint64(1); i <= entries; i++ {
 		upd := logdb.Update{
 			ShardID:   shardID,

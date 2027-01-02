@@ -168,9 +168,10 @@ func (t *QUICTransport) getConnection(target, want string) (*quic.Conn, error) {
 	// The coalesced dial runs no event listener and no log handler: the
 	// connection event is reported by the goroutine that ran the dial, after
 	// Do has returned, so a listener that re-enters the transport finds no
-	// singleflight entry held (see dialAndPool). A configured PeerVerifier
-	// does run inside the dial, since the verification exchange is part of
-	// establishing the connection, so it runs while the flight is held. report stays nil on a goroutine whose Do only waited for
+	// singleflight entry held (see dialAndPool). A configured PeerVerifier or
+	// PeerAuthenticator does run inside the dial, since the verification
+	// exchange is part of establishing the connection, so it runs while the
+	// flight is held. report stays nil on a goroutine whose Do only waited for
 	// another's dial; that goroutine waits on reported, which the dialing
 	// goroutine closes once report has returned.
 	//
@@ -474,11 +475,11 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 		})
 		defer stop()
 	}
-	if err == nil && t.peerVerifier != nil {
-		// The exchange runs before the connection enters the pool, so no
+	if err == nil {
+		// The exchange, when the host has a hook, runs before the connection enters the pool, so no
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
-		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+		if perr := t.verifyPeer(ctx, conn, true); perr != nil {
 			if !t.takePending(conn) {
 				// CloseMember took the connection while its exchange ran, and
 				// closed it: the exchange failed because of that close, not
@@ -566,8 +567,10 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 	// Pre-open the heartbeat stream (index 0) for this target. This
 	// eliminates the OpenStreamSync latency (~20-40us) on the first
 	// heartbeat send, which is on the critical path for ReadIndex and
-	// liveness detection. The goroutine is tracked by the WaitGroup so
-	// Stop() waits for it to finish before tearing down stream shard maps.
+	// liveness detection. The goroutine is tracked by the WaitGroup, so
+	// Stop() joins it before returning. Stop drops the pooled streams before
+	// that join: a stream opened after the connection left the pool is closed
+	// by the goroutine itself (its isLivePooled check).
 	t.wg.Add(1)
 	go t.preOpenHeartbeatStream(target, conn)
 
@@ -1804,8 +1807,9 @@ func (t *QUICTransport) closeInboundFromPeer(address string) int {
 // (handler.destroy) instead of emitting a CONNECTION_CLOSE.
 //
 // The reason phrase is NOT redacted, unlike the other three. closeReasonRedacted
-// exists because those closes are authorization verdicts ON THE PEER, and the
-// phrase travels to the peer verbatim; "transport shutdown" is a statement about
+// exists because those closes are decisions about THE PEER (removed, idle or
+// revoked), and the phrase travels to the peer verbatim; "transport shutdown" is a
+// statement about
 // this node that the peer is entitled to and can observe anyway. It is the same
 // code and phrase the OUTBOUND half of stop() already sends, so a peer sees one
 // verdict for the event regardless of which side dialed.
@@ -2332,13 +2336,16 @@ func verifyCertificateExclusivity(leaf *x509.Certificate, selfAddr string, peers
 // what arrives can refuse a peer that did not cooperate.
 //
 // The rule, and why it is the right one: every ADDRESS-scoped in-band decision
-// the transport and the message handler make reduces to "does the sender's
-// certificate cover this address". A leaf that covers this node's host covers
+// the transport and the message handler make first requires that the sender's
+// certificate cover the address. A leaf that covers this node's host covers
 // every OTHER member's host too under the certificate shapes that produce it —
 // a wildcard SAN (*.raft.example.com) or one shared certificate carrying every
-// node's SAN. Its holder can therefore claim any member's SourceAddress. It
-// cannot assert another member's msg.From, which is bound to the peer's node
-// identity and not to its SANs (see PeerAuth). This node
+// node's SAN. Its holder can therefore claim any member's SourceAddress and
+// have the claim accepted. That alone replaces no registered route: the message
+// handler also requires the connection's node identity to be the one the
+// committed configuration binds to the sending replica. Nor can the holder
+// assert another member's msg.From, which is bound to that identity and not to
+// its SANs (see PeerAuth). This node
 // cannot enumerate the other members here (the transport has no shard
 // membership), but it does not need to: it is itself a member, so "covers me"
 // is a sound proxy for "covers everyone", and it is a fact this node can check
@@ -2699,9 +2706,10 @@ func isPeerFrameRejection(err error) bool {
 }
 
 // streamIndexFor returns the stream-pool index a message with the given shard
-// uses: heartbeats are pinned to index 0 so they are never queued behind a
-// replication burst, data messages are spread over the remaining indices. A
-// StreamPoolSize of 1 leaves none, and data shares index 0.
+// uses: heartbeats are pinned to index 0 and data messages are spread over the
+// remaining indices, so a heartbeat is never queued behind a replication burst.
+// A StreamPoolSize of 1 leaves no other index: data shares index 0, and a
+// heartbeat can wait behind it.
 func (t *QUICTransport) streamIndexFor(shardID uint64, isHeartbeat bool) uint64 {
 	if isHeartbeat {
 		return 0

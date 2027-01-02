@@ -97,10 +97,11 @@ func parseCACertificates(caPEM []byte) ([]*x509.Certificate, error) {
 }
 
 // buildMTLSTLS builds a TLS pair from provided mTLS certificate material.
-// Both server and client verify peers using the configured CA. When a
-// revocation checker is provided, a VerifyConnection callback is installed on
-// both server and client configs to reject revoked peer certificates. The
-// callback is VerifyConnection, which runs on every handshake.
+// Both server and client verify peers using the configured CA. On both configs
+// a VerifyConnection callback, which runs on every handshake, rejects a peer
+// chain with a certificate that contradicts its noRevAvail extension (RFC 9608
+// Section 3) and, when a revocation checker is provided, a revoked peer
+// certificate.
 //
 // No TLS session is ever resumed between members: the client keeps no
 // session cache and the server issues no session tickets, so every
@@ -145,13 +146,14 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 		return nil, ErrInvalidCACert
 	}
 
-	// Build the VerifyConnection callback when revocation checking is enabled.
-	// VerifyConnection runs after the chain is verified on every handshake.
-	// No session is resumed (see the function comment), so with a checker
-	// every connection is revocation-checked against the leaf it presented in
-	// that handshake. Without one, the chain is still verified against the
-	// current pool on every handshake, but no leaf is revocation-checked.
-	var verifyConn func(tls.ConnectionState) error
+	// Build the revocation part of the VerifyConnection callback when
+	// revocation checking is enabled. VerifyConnection runs after the chain is
+	// verified on every handshake. No session is resumed (see the function
+	// comment), so with a checker every connection is revocation-checked
+	// against the leaf it presented in that handshake. Without one, the chain
+	// is still verified against the current pool on every handshake, but no
+	// leaf is revocation-checked.
+	var checkRevocation func(tls.ConnectionState) error
 	if checker != nil {
 		// The pair's own issuer snapshot, parsed from the bundle its pool
 		// holds, backs its handshakes' revocation checks. The checker's
@@ -164,7 +166,7 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 			return nil, err
 		}
 		onRevoked := checker.OnCertRevoked()
-		verifyConn = func(cs tls.ConnectionState) error {
+		checkRevocation = func(cs tls.ConnectionState) error {
 			// Only revocation-check the leaf certificate (PeerCertificates[0]).
 			// The leaf is the end-entity cert that authenticates the peer; it is
 			// the certificate that can be individually revoked when a node is
@@ -207,6 +209,17 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 			return nil
 		}
 	}
+	// The noRevAvail rule is part of whether a certificate is valid at all, so
+	// it holds with and without a checker and comes before the checker.
+	verifyConn := func(cs tls.ConnectionState) error {
+		if err := refuseNoRevAvailContradiction(cs.VerifiedChains); err != nil {
+			return err
+		}
+		if checkRevocation == nil {
+			return nil
+		}
+		return checkRevocation(cs)
+	}
 
 	// The key-exchange groups are named explicitly, and post-quantum hybrids
 	// lead both lists (RFC 10024 with FIPS 203 ML-KEM):
@@ -217,7 +230,7 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 	//
 	// Which groups is build-dependent, because X25519 is not FIPS 140-3
 	// approved: a list holding nothing else fails every intra-cluster
-	// handshake with `tls: no supported elliptic curves for ECDHE` under
+	// handshake with `tls: no supported key exchange methods (CurveIDs)` under
 	// GODEBUG=fips140=on as well as =only. A `-tags fips` build offers
 	// SecP256r1MLKEM768, P-256 and P-384 and compiles every X25519 group out
 	// (tls_curves_fips.go); a standard build offers X25519MLKEM768 first and

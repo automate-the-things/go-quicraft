@@ -1739,6 +1739,8 @@ func TestPerConnectionMsgRecvBudgetBoundsOnePeer(t *testing.T) {
 	if t1.maxConnMsgRecv <= 0 {
 		t.Fatal("expected a positive per-connection receive ceiling")
 	}
+	// The reference handleConnection takes for an inbound connection.
+	t1.acquirePeerMsgBudgetRef(conn)
 	if !t1.reserveConnMsgRecvBudget(conn, t1.maxConnMsgRecv) {
 		t.Fatal("a reservation up to the per-connection ceiling should succeed")
 	}
@@ -1753,9 +1755,13 @@ func TestPerConnectionMsgRecvBudgetBoundsOnePeer(t *testing.T) {
 
 	// The peer's budget entry is dropped with the state of its last
 	// connection so the map cannot grow across connection churn.
+	key := msgBudgetKey(conn)
+	if _, ok := t1.connMsgBudget.Load(key); !ok {
+		t.Fatal("no budget entry for the peer of a live connection")
+	}
 	t1.forgetInboundConnState(conn)
-	if _, ok := t1.connMsgBudget.Load(conn); ok {
-		t.Fatal("expected the per-connection budget entry to be removed")
+	if _, ok := t1.connMsgBudget.Load(key); ok {
+		t.Fatal("the peer's budget entry outlived its last connection")
 	}
 }
 

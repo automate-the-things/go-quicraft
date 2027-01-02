@@ -97,7 +97,8 @@ var goTestValueFlags = []string{
 }
 
 // goTestPackages returns the package arguments of a recorded `go test` run: what
-// is left after `test`, the flags and the flags' values.
+// is left after `test`, the flags and the flags' values, up to `-args`, which
+// hands everything after it to the test binary.
 func goTestPackages(run string) []string {
 	args := strings.Fields(run)
 	if len(args) == 0 || args[0] != "test" {
@@ -108,6 +109,9 @@ func goTestPackages(run string) []string {
 		if !strings.HasPrefix(args[i], "-") {
 			pkgs = append(pkgs, args[i])
 			continue
+		}
+		if args[i] == "-args" || args[i] == "--args" {
+			break
 		}
 		// `-bench=.` holds its value and is not in the list; `-bench .` is.
 		if slices.Contains(goTestValueFlags, strings.TrimLeft(args[i], "-")) {
@@ -132,6 +136,10 @@ func TestBenchGoTestPackages(t *testing.T) {
 		{name: "separate flag values", run: "test -run ^$ --bench . -benchmem -count 1 ./pkg/a/", want: []string{"./pkg/a/"}},
 		{name: "flag after the package", run: "test -bench=. ./pkg/a/ -benchmem", want: []string{"./pkg/a/"}},
 		{name: "separate flag value at the end", run: "test -bench ."},
+		{name: "package only after -args", run: "test -bench=. -args ./pkg/a/"},
+		{name: "package before -args", run: "test -bench=. ./pkg/a/ -args ./pkg/b/", want: []string{"./pkg/a/"}},
+		{name: "package before --args", run: "test -bench=. ./pkg/a/ --args ./pkg/b/", want: []string{"./pkg/a/"}},
+		{name: "-args as a flag value", run: "test -run -args ./pkg/a/", want: []string{"./pkg/a/"}},
 		{name: "not a test run", run: "build ./pkg/a/"},
 		{name: "empty run"},
 	} {

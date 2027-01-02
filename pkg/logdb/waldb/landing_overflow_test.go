@@ -77,8 +77,8 @@ func saveLandingOverflowEntry(db *DB, i uint64) error {
 }
 
 // TestWriteRecordOverflowingLandingFailsClosed pins the behaviour documented
-// at maxCiphertextExpansion: a context-binding barrier whose envelope exceeds
-// that bound is refused with ErrLandingSegmentOverflow at a segment boundary,
+// at ErrLandingSegmentOverflow: a context-binding barrier whose envelope exceeds
+// maxCiphertextExpansion is refused with that error at a segment boundary,
 // and nothing already acknowledged is corrupted. The record is never moved to
 // a fresh segment, where its context-AAD would name the wrong position.
 func TestWriteRecordOverflowingLandingFailsClosed(t *testing.T) {

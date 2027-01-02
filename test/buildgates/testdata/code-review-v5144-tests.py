@@ -1,5 +1,5 @@
 """code-review-v5144-tests.py -- the regression tests for code-review.yml
-v5.14.4 (owner decisions of 2026-12-01): reviews are never parked, and a
+v5.14.4: reviews are never parked, and a
 Dependabot dependency update needs no Codex round.
 
   V. Version: line 1 is v5.14.4 or later, with its changelog entry.
@@ -257,7 +257,7 @@ def section_v(src):
 
 
 def round_block(src):
-    a = src.index("          # THE ROUND LIMIT (v5.9.8")
+    a = src.index("          # THE ROUND LIMIT")
     b = src.index('echo "Codex round $round of $limit on PR $PR_NUM."', a)
     b = src.index("\n", b)
     return "\n".join(l[10:] if l.startswith("          ") else l for l in src[a:b].split("\n"))
@@ -438,7 +438,7 @@ def section_d(src):
     code = run_script(scope_step)
     cenv = dict(env, HEAD_REF="dependabot/go_modules/x-1.2.3")
     for what, files, author, want_deps, want_code in (
-            # v5.21.0 (ruling 2029 (a)): manifests, locks and workflows are not code; the update is still deps=true.
+            # v5.21.0: manifests, locks and workflows are not code; the update is still deps=true.
             ("dependabot, go.mod and go.sum", DEPS_OK, BOT, "true", "false"),
             ("dependabot, package files and a uses: bump", [f("package.json"), f(".github/workflows/ci.yml", BUMP)],
              BOT, "true", "false"),
@@ -472,7 +472,7 @@ def section_d(src):
     check("          DEPS: ${{ steps.code.outputs.deps || needs.scope.outputs.deps }}\n" in guard_step,
           "D3 the guard reads the code step's deps")
     guard = run_script(guard_step)
-    m = re.search(r"(# v5\.14\.4: a Dependabot dependency update, its author[^\n]*\n[^\n]*\n"
+    m = re.search(r"(# (?:v5\.14\.4: a|A) Dependabot dependency update, its author[^\n]*\n[^\n]*\n"
                   r"if \[ \"\$\{DEPS:-\}\" = true \][^\n]*; then\n.*?\nfi\n)", guard, re.S)
     block = m.group(1) if m else ""
     nc, dp, lab = guard.find('if [ "$CODE" = false ] && '), guard.find('if [ "${DEPS:-}" = true ]'), \
@@ -517,13 +517,13 @@ def section_d(src):
         rc, out = gate(script, [f(".github/workflows/ci.yml", BUMP), f("web/package-lock.json")])
         check(rc == 0 and "dependency update" in out, f"D5 {name} gate: dependabot, an action bump and a lock: passes (rc={rc})")
         rc, out = gate(script, DEPS_OK + [f("main.go")])
-        # v5.21.0 (Tenant): code on a Dependabot branch is reviewed like any code (no row-branch refusal).
+        # v5.21.0: code on a Dependabot branch is reviewed like any code (no row-branch refusal).
         check(rc == 3 and "dependency update" not in out and "not a SPEC row PR" not in out and "must approve" in out,
               f"D5 {name} gate: dependabot with a Go file: a normal review, no approval yet: fails at the verdict (rc={rc})")
         rc, out = gate(script, [f(".github/workflows/ci.yml", RUN_LINE)])
         check(rc == 3 and "dependency update" not in out,
               f"D5 {name} gate: dependabot, a workflow `run:` change, no approval: not exempt, fails (rc={rc})")
-        # v5.21.0 (ruling 2029 (a), (b)): go.mod is not code, so a trusted author's head passes on a green CI Gate.
+        # v5.21.0: go.mod is not code, so a trusted author's head passes on a green CI Gate.
         rc, out = gate(script, [f("go.mod")], author="o-agent[bot]")
         check(rc == 0 and "dependency update" not in out and "are not code (ruling 2029" in out,
               f"D5 {name} gate: a factory App with only go.mod, no approval: not code, passes on a green CI Gate (rc={rc})")

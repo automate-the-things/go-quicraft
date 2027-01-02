@@ -636,8 +636,8 @@ func TestApplyWorker_GapDetection_FailsShard(t *testing.T) {
 // marker is 0 with it, so raft offers its first batch at index 1. A first
 // batch that starts anywhere above 1 therefore means an earlier batch was
 // dropped after Peer.Commit took it (the apply dispatcher's unloaded/shutdown
-// drop, a Peer.Commit that failed once the marker had moved), and each of
-// those paths relies on this check as its safety net. Peer.Commit has already
+// drop), and this check protects the state machine against a batch that
+// already has such a gap below it. Peer.Commit has already
 // advanced the processed marker past the missing range, so it can never be
 // re-offered: applying over the hole would leave the replica acking the leader
 // and serving reads from a state machine missing committed entries — a state

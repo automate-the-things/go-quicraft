@@ -47,12 +47,10 @@ func TestIntegration_DB_SyncRead_AfterLeaderChange(t *testing.T) {
 	t.Logf("pre-failover entries proposed and replicated")
 
 	// Stop the leader to force a new election.
-	oldLeaderIdx := leaderIdx
-	cluster.stopNode(oldLeaderIdx)
-	t.Logf("stopped leader node[%d]", oldLeaderIdx)
+	oldLeaderIdx, oldTerm := stopLeader(t, cluster, dbTestShardConfig, nil)
 
 	// Wait for new leader election.
-	newLeaderIdx := cluster.waitForClusterLeader(1, failoverTimeout)
+	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 	if newLeaderIdx == oldLeaderIdx {
 		t.Fatal("new leader must not be the stopped node")
 	}

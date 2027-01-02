@@ -2,17 +2,27 @@
 # Copyright 2026 Jeremy Hahn
 # Licensed under the Apache License, Version 2.0.
 
-"""Build and inventory the Go source modules shipped by a release tag."""
+"""Build and inventory the Go source modules shipped by a release tag, and
+name the sources of the programs in its images."""
 
 import argparse
+import gzip
+from http.client import HTTPException
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import urlopen
+import zlib
 
 
 # The release contains the whole source tree. Discover new modules as well as
@@ -29,6 +39,12 @@ REQUIRED_MODULES = {
 # Public identity used for release SBOM signatures.
 RELEASE_PRINCIPAL = "go-quicraft-release"
 SIGNATURE_NAMESPACE = "go-quicraft-sbom"
+# Where the sources of the programs in a release image are: the build recipes
+# of Alpine, each with the address and checksum of its upstream archive, and
+# the public Go module proxy.
+APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/tree"
+GO_PROXY = "https://proxy.golang.org"
+SOURCE_REFERENCE = "source-distribution"
 
 
 def command(*args, cwd=None, env=None):
@@ -261,6 +277,215 @@ def sign(output):
         shutil.move(str(allowed_signers), output / allowed_signers.name)
 
 
+def apk_entries(text, origin):
+    """Yield the entries of an apk package database or index as dictionaries
+    of their first P, V, A, L, o and c lines."""
+    found = False
+    for block in text.split("\n\n"):
+        entry = {}
+        for line in filter(None, block.split("\n")):
+            if line[1:2] != ":":
+                raise ValueError(f"{origin}: malformed line {line[:80]!r}")
+            if line[0] in "PVALoc":
+                entry.setdefault(line[0], line[2:])
+        if not entry:
+            continue
+        if not entry.get("P") or not entry.get("V"):
+            raise ValueError(f"{origin}: an entry has no name or no version")
+        found = True
+        yield entry
+    if not found:
+        raise ValueError(f"{origin}: no packages")
+
+
+def installed_packages(text):
+    """Return the entries of an image's package database by package name, and
+    the architecture of the image."""
+    packages = {}
+    for entry in apk_entries(text, "package database"):
+        if entry["P"] in packages:
+            raise ValueError(f"{entry['P']}: twice in the package database")
+        if not entry.get("L", "").strip():
+            raise ValueError(f"{entry['P']}: the package database gives no licence")
+        packages[entry["P"]] = entry
+    arches = {entry.get("A", "") for entry in packages.values()} - {"noarch"}
+    if len(arches) != 1 or not re.fullmatch(r"[a-z0-9_]+", min(arches)):
+        raise ValueError(f"package database: want one architecture, got {sorted(arches)}")
+    return packages, arches.pop()
+
+
+def fetch(url):
+    # A server or connection fault gets two more tries; a refusal (4xx) none.
+    for wait in (2, 5, None):
+        try:
+            with urlopen(url, timeout=60) as response:
+                return response.read()
+        except (OSError, HTTPException) as error:
+            if wait is None or (isinstance(error, HTTPError) and error.code < 500):
+                raise ValueError(f"{url}: {error}") from error
+        time.sleep(wait)
+
+
+def package_repositories(text, arch):
+    """Return, by source package, the names of the image's repositories that
+    hold it. The package database does not say it: aports keeps a package in
+    main/ or in community/, and only the indexes tell which."""
+    origins = {}
+    for line in filter(None, map(str.strip, text.splitlines())):
+        if line.startswith("#"):
+            continue
+        match = re.fullmatch(r"https?://\S+/([a-z]+)/?", line)
+        if not match:
+            raise ValueError(f"repositories: cannot read the line {line!r}")
+        url = f"{line.rstrip('/')}/{arch}/APKINDEX.tar.gz"
+        try:
+            # A signed index is several gzip members, which read as one tar.
+            with tarfile.open(fileobj=io.BytesIO(gzip.decompress(fetch(url)))) as archive:
+                index = archive.extractfile("APKINDEX").read().decode("utf-8")
+        except (OSError, EOFError, zlib.error, tarfile.TarError, KeyError, AttributeError,
+                UnicodeDecodeError) as error:
+            raise ValueError(f"{url}: not a package index: {error}") from error
+        for entry in apk_entries(index, url):
+            origins.setdefault(entry.get("o") or entry["P"], set()).add(match[1])
+    if not origins:
+        raise ValueError("repositories: the image names none")
+    return origins
+
+
+def trivy_property(item, name):
+    values = [prop.get("value") for prop in item.get("properties", [])
+              if prop.get("name") == f"aquasecurity:trivy:{name}"]
+    return values[0] if len(values) == 1 and isinstance(values[0], str) else ""
+
+
+def names_gpl(text):
+    """Say whether a licence text names the GPL or the LGPL. AGPL is neither."""
+    return re.search(r"(?<![A-Za-z0-9])L?GPL", text) is not None
+
+
+def is_gpl(item):
+    """Say whether the inventory gives a component a GPL or LGPL licence."""
+    found = False
+    for entry in item.get("licenses", []):
+        licence = entry.get("license", {})
+        text = entry.get("expression") or licence.get("id") or licence.get("name")
+        if not isinstance(text, str) or not text:
+            raise ValueError(f"{item['name']}: a licence entry names no licence")
+        found = found or names_gpl(text)
+    return found
+
+
+def aports_address(item, packages, origins):
+    """Return the address of the source package an Alpine component was built
+    from, after the check that the package database has the same package."""
+    name, version = item["name"], item.get("version")
+    source = trivy_property(item, "SrcName")
+    if not source:
+        raise ValueError(f"{name}: the inventory gives no SrcName")
+    entry = packages.get(name)
+    if entry is None:
+        raise ValueError(f"{name}: not in the package database")
+    if not version == trivy_property(item, "SrcVersion") == entry["V"]:
+        raise ValueError(f"{name}: version {version} of source version "
+                         f"{trivy_property(item, 'SrcVersion')!r} in the inventory, "
+                         f"{entry['V']} in the package database")
+    if entry.get("o") != source:
+        raise ValueError(f"{name}: source package {source} in the inventory, "
+                         f"{entry.get('o')} in the package database")
+    if not re.fullmatch(r"[0-9a-f]{40}", entry.get("c", "")):
+        raise ValueError(f"{name}: the package database gives no commit")
+    repositories = sorted(origins.get(source, ()))
+    if len(repositories) != 1:
+        raise ValueError(f"{name}: source package {source} is in "
+                         f"{' and '.join(repositories) or 'no repository of the image'}")
+    return f"{APORTS}/{entry['c']}/{repositories[0]}/{quote(source, safe='')}"
+
+
+def module_address(item):
+    """Return the address of a module's archive on the public module proxy."""
+    path, version = item["name"], item.get("version")
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+incompatible)?", str(version)):
+        raise ValueError(f"{path}: {version} is no released version")
+    # The proxy spells an upper-case letter as "!" and its lower case.
+    path, version = (re.sub("[A-Z]", lambda letter: "!" + letter[0].lower(), text)
+                     for text in (path, version))
+    return f"{GO_PROXY}/{quote(path, safe='/!')}/@v/{quote(version, safe='!+')}.zip"
+
+
+def main_module(program, items, dependencies):
+    """Return the component of a Go program's main module."""
+    targets = dependencies.get(program.get("bom-ref"), [])
+    if len(targets) != 1 or targets[0] not in items:
+        raise ValueError(f"{program['name']}: want one main module, got {targets}")
+    return items[targets[0]]
+
+
+def name_sources(bom, packages, arch, repositories):
+    """Add to an image inventory the source address of every GPL and LGPL
+    Alpine package and of the main module of every Go program. An Alpine
+    package is under the GPL or LGPL when the inventory or the package database
+    says so; one that is missing from one of the two, or has no licence there,
+    is refused."""
+    components = bom["components"]
+    items = {item["bom-ref"]: item for item in components}
+    if len(items) != len(components):
+        raise ValueError("inventory: two components share a bom-ref")
+    dependencies = {entry["ref"]: entry.get("dependsOn", []) for entry in bom["dependencies"]}
+    origins = package_repositories(repositories, arch)
+    addresses = {}
+    listed = set()
+    for item in sorted(components, key=lambda item: item["name"]):
+        if item.get("components"):
+            raise ValueError(f"{item['name']}: holds components of its own")
+        if any(ref.get("type") == SOURCE_REFERENCE for ref in item.get("externalReferences", [])):
+            raise ValueError(f"{item['name']}: already has a source address")
+        gpl = is_gpl(item)
+        if trivy_property(item, "PkgType") == "alpine":
+            address = aports_address(item, packages, origins)
+            listed.add(item["name"])
+            if not item.get("licenses"):
+                raise ValueError(f"{item['name']}: the inventory gives no licence")
+            if gpl or names_gpl(packages[item["name"]]["L"]):
+                addresses[item["bom-ref"]] = address
+        elif item.get("type") == "application" and trivy_property(item, "Type") == "gobinary":
+            # The programs of the Go distribution are no module of the proxy.
+            # Their source is in the Go release the image names, under a BSD
+            # licence, so they are left out.
+            module = main_module(item, items, dependencies)
+            if module["name"] not in {"stdlib", "cmd"}:
+                addresses[module["bom-ref"]] = module_address(module)
+    for ref, item in items.items():
+        if is_gpl(item) and ref not in addresses:
+            raise ValueError(f"{item['name']}: has a GPL or LGPL licence and no source address")
+    for name in packages:
+        if name not in listed:
+            raise ValueError(f"{name}: in the package database and not in the inventory")
+    for ref, address in addresses.items():
+        items[ref].setdefault("externalReferences", []).append(
+            {"type": SOURCE_REFERENCE, "url": address})
+
+
+def image(inventory_file, packages_file, repositories_file, output):
+    if output.exists():
+        raise ValueError(f"{output}: already exists")
+    try:
+        bom = json.loads(inventory_file.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"inventory: not JSON: {error}") from error
+    if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX":
+        raise ValueError("inventory: not a CycloneDX document")
+    packages, arch = installed_packages(packages_file.read_text(encoding="utf-8"))
+    try:
+        name_sources(bom, packages, arch, repositories_file.read_text(encoding="utf-8"))
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError(f"inventory: malformed: {error!r}") from error
+    # No reader ever sees half a file, and a failure leaves none.
+    with tempfile.TemporaryDirectory(prefix=".release-image-", dir=output.parent) as temp:
+        complete = Path(temp) / output.name
+        complete.write_text(json.dumps(bom, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(complete, output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
@@ -270,10 +495,15 @@ def main():
     generate_parser.add_argument("commit")
     sign_parser = commands.add_parser("sign")
     sign_parser.add_argument("output", type=Path)
+    image_parser = commands.add_parser("image")
+    for name in ("inventory", "packages", "repositories", "output"):
+        image_parser.add_argument(name, type=Path)
     args = parser.parse_args()
     try:
         if args.operation == "generate":
             generate(args.output.resolve(), args.tag, args.commit)
+        elif args.operation == "image":
+            image(args.inventory, args.packages, args.repositories, args.output)
         else:
             sign(args.output.resolve())
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

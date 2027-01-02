@@ -1011,6 +1011,117 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// lowerCaseNameReadsKept decodes the kept bytes in a function go test does
+	// not run: the rune after "Test" is a lower-case letter outside ASCII.
+	lowerCaseNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func Testé(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// upperCaseNameReadsKept decodes the kept bytes in a test whose name goes
+	// on with an upper-case letter outside ASCII.
+	upperCaseNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestÉtat(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// emptyNameReadsKept decodes the kept bytes in a subtest with an empty
+	// name, which testing reports as "TestDecodesPrevious/#00".
+	emptyNameReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// numberShadowsEmpty starts a passing subtest "#00" before the subtest with
+	// an empty name that decodes the kept bytes and skips: the decoder runs as
+	// "#01" and the sibling's PASS line is the one named "#00".
+	numberShadowsEmpty = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("#00", func(t *testing.T) {})
+	t.Run("", func(t *testing.T) {
+		t.Skip("later")
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// emptyShadowsNumber starts a passing subtest with an empty name, reported
+	// as "#00", before the subtest "#00" that decodes the kept bytes and skips.
+	emptyShadowsNumber = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("", func(t *testing.T) {})
+	t.Run("#00", func(t *testing.T) {
+		t.Skip("later")
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -1183,6 +1294,8 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
 		{"kept copy decoded in a '/' subtest beside repeated unrelated siblings passes", true, true, flatBesideRepeatedSiblings, "", true},
 		{"skipped '/' decode subtest behind a generated parent suffix fails", true, true, generatedParentShadows, "", false},
+		{"kept copy decoded in a test named with an upper-case letter outside ASCII passes", true, true, upperCaseNameReadsKept, "", true},
+		{"kept copy decoded in a subtest with an empty name passes", true, true, emptyNameReadsKept, "", true},
 		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
 		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
@@ -1543,6 +1656,7 @@ func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
 		{"kept bytes read, other bytes decoded, is refused", nil, unrelatedDecodeReadsKept, false},
 		{"kept bytes fed to another package's function of the reader's name is refused",
 			map[string]string{"pkg/proto/extcodec/extcodec.go": extCodec}, otherPackageDecodeReadsKept, false},
+		{"kept bytes decoded in a function go test does not run are refused", nil, lowerCaseNameReadsKept, false},
 		{"kept bytes reaching the reader through local variables pass", nil, localFlowReadsKept, true},
 		{"kept bytes fed to a production method of a local value pass",
 			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
@@ -1811,6 +1925,12 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"'/' decode subtest skipped behind a passing child of a generated parent suffix fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", generatedParentShadows)
+		}},
+		{"decode subtest with an empty name skipped behind a passing \"#00\" subtest fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", numberShadowsEmpty)
+		}},
+		{"\"#00\" decode subtest skipped behind a passing subtest with an empty name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", emptyShadowsNumber)
 		}},
 		{"decode subtest skipped behind a passing subtest a helper starts fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", helperShadowsKept)

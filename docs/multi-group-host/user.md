@@ -449,6 +449,16 @@ that fills before `SnapshotEntries` more entries apply, or whose snapshots are
 disabled, can stay full until `RequestSnapshot`. A shard that holds nothing
 always takes one entry, however large.
 
+One rule decides when a shard with a `MaxInMemLogSize` is full: it refuses
+proposals once it holds more than the limit, and takes them again when it holds
+less than 70 percent of it, the release level. The leader applies the rule to
+its own log and to the size each follower reports, so one follower that cannot
+compact makes the whole shard refuse. A follower reports once per election
+timeout, and the leader forgets a report after two election timeouts without a
+new one. In a quiesced shard only a follower that went above the limit reports:
+it goes on until it holds less than the release level, sends that report twice
+in case one is lost, and is then silent. These reports do not wake the shard.
+
 A follower forwards a proposal to the leader, and the leader checks it against
 its own limits too. When the leader refuses it, the caller's `Propose` on the
 follower ends at its deadline (`ErrTimeout`, which also matches
@@ -483,7 +493,13 @@ proposals ends at its deadline.
   followers; raise it if followers often need full snapshots.
 - Transport limits (`MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives`,
   connection limits) are covered in
-  [quic-transport](../quic-transport/user.md).
+  [quic-transport](../quic-transport/user.md). `MaxSnapshotReceiveRate` paces
+  each inbound snapshot transfer on its own stream by sleeping after each
+  chunk, and one sleep is capped at 5 s, so at a rate too low to take one chunk
+  in 5 s the transfer runs faster than the rate set. The rate also sizes the
+  transfer's deadline: 16 times the time the declared chunks, each taken at the
+  largest chunk size, need at that rate, plus a grace period, kept between
+  5 minutes and 1 hour.
 
 ## Encrypt at rest
 
@@ -533,7 +549,11 @@ host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
   barrier is unsealed. The shard then carries on by itself; `OnShardFailed`
   does not fire and nothing needs a restart. Only the sealed refusal is held:
   a write that also hits a disk fault (a failed fsync, a poisoned log, a
-  rollback that did not complete) still fails the shard.
+  rollback that did not complete) still fails the shard. A snapshot recovery
+  that needs the sealed key waits the same way and runs after the unseal, with
+  one log line and no `OnSnapshotRejected`. A recovery refused for any other
+  reason, also while the barrier is sealed, is reported and still fails the
+  shard at the fifth attempt.
 - **Planned seal.** To seal a running shard with no log, apply or snapshot work
   in flight, call `host.PauseShard(ctx, shardID)`, seal the barrier once it
   returns, unseal it, then call `host.ResumeShard(ctx, shardID)`. If other shards

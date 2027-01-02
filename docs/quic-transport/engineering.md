@@ -63,8 +63,10 @@ Source files:
 | `heartbeat.go`        | Pre-serialized heartbeat fast path                          |
 | `frame.go`            | Frame wire format, send-side framing admission (`sendableGroup`) |
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
-| `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader |
-| `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
+| `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader, the steps both versions share, the exchange of the first version |
+| `peerauth.go`         | Peer verification, second version: the `PeerAuthenticator` hook and its exchange |
+| `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, the `VerifyConnection` callback |
+| `norevavail.go`       | Refuses a certificate that contradicts its `noRevAvail` extension (RFC 9608 §3) |
 | `tls_reload.go`       | In-place swap of the certificate, key and CA pool            |
 | `tls_curves_fips.go` / `tls_curves_nofips.go` | The key-exchange groups of a `-tags fips` build and of a standard build |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
@@ -122,7 +124,7 @@ getConnection(target, want)
     |   |-- clientTLS.ServerName = host
     |   |-- quicTr.Dial(ctx, addr, clientTLS, quicCfg)
     |   |-- peer identity == want, or close    // exact pin (see Identity pinning)
-    |   |-- PeerVerifier exchange, if one is set, or close   // calls the verifier
+    |   |-- verifyPeer, if a peer hook is set, or close   // calls the hook
     |   |-- Lock: re-check cache, then conns[target] = conn
     |   |             connEpoch[target] = dialEpoch
     |   |-- go preOpenHeartbeatStream(target, conn)
@@ -277,7 +279,7 @@ call ends is not counted or reported as a refusal: `refuseInboundPeer` skips the
 report when the connection was already closed locally with `QUICErrMemberClosed`.
 A connection not yet registered when the sweep runs (a dial before its identity
 pin passes, an inbound before `publishInboundConn`) is not closed. With a peer
-verifier configured, such a connection's `Verify` starts after the sweep, so a
+hook configured, such a connection's `Verify` starts after the sweep, so a
 caller that means to refuse the member changes what its hook answers first, then
 calls. `CloseMember` returns the number of connections it closed that were still
 open when it collected them, so a second call right after the first returns 0
@@ -316,11 +318,20 @@ unacceptable but the connection is fine; see
 
 ### Peer verification
 
-With `Config.PeerVerifier` set (the host's `WithPeerVerifier`), every
-connection runs one exchange, in both directions, after the TLS 1.3 handshake
-and before any stream carries a Raft message (`peerproof.go`). Without it the
-transport sends and reads nothing new, and a proof frame from a peer is an
-unknown flag.
+With a peer hook set, every connection runs one exchange, in both directions,
+after the TLS 1.3 handshake and before any stream carries a Raft message.
+Without one the transport sends and reads nothing new, and a proof frame from a
+peer is an unknown flag. The exchange has two versions, and the hook that is set
+picks the one the transport runs (`verifyPeer`):
+
+| Version | Hook | What each end sends | File |
+|---|---|---|---|
+| `0x01` | `Config.PeerVerifier` (the host's `WithPeerVerifier`) | one proof over a TLS exporter value | `peerproof.go` |
+| `0x02` | `Config.PeerAuthenticator` (the host's `WithPeerAuthenticator`) | one request and one authenticator, such as those of RFC 9261 | `peerauth.go` |
+
+`Config.Validate` refuses a config with both hooks (`ErrPeerHookConflict`).
+
+The first version:
 
 - **Two values per connection.** Each end reads two 32-byte TLS exporter
   values with an empty context: `EXPERIMENTAL quicraft peer proof v1 dialer`
@@ -333,6 +344,49 @@ unknown flag.
   reads it and calls `Verify` with the peer's verified chain, leaf first, and
   only then `Prove`, so a refused peer costs it no proof. The dialer reads the
   acceptor's frame and calls `Verify`.
+
+The second version, for a hook that answers a request of the peer. The transport
+carries the messages and never reads them:
+
+- **What the hook is told.** `Begin` gets a `PeerConnection`: which end this is,
+  and the TLS state of the completed handshake, with the exporter values, the
+  peer's verified chain and the certificate this end presented. A state without
+  one of the last two is refused before any hook call
+  (`PeerVerificationNoBinding`). `Begin` returns the `PeerAuthentication` of
+  that one connection, whose methods are called one after another.
+- **The order.** Four frames cross on the connection's first stream. The dialer
+  calls `Begin` and `Request` and sends its request. The acceptor waits for the
+  completed handshake, reads that frame, and only then calls `Begin` and
+  `Request` and sends its own. Before those calls it checks only the framing of
+  the first frame: the header, the length, the version byte and that a request
+  is there. A peer whose first frame fails that check costs it no hook call; a
+  well-framed request of any content costs it `Begin` and, only when `Begin`
+  returned without an error and the exchange has time left, `Request`. The
+  dialer calls `Authenticate` with the acceptor's request and sends its
+  authenticator.
+  The acceptor calls `Verify`. Its hook gets the dialer's request only after
+  that call returned nil, as the argument of `Authenticate`, and the result is
+  sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.
+- **Limits.** A request is 1 to `MaxPeerRequestSize` (65,535) bytes and an
+  authenticator 1 to `MaxPeerAuthenticatorSize` (262,144). A hook that returns
+  an empty or longer message refuses the peer (`PeerVerificationProveFailed`),
+  as does one whose `Begin`, `Request` or `Authenticate` fails.
+
+Both versions:
+
+- **The end of the stream.** Each end closes its side of the stream right after
+  its last frame and, before the exchange passes, reads the other side to its
+  end (`finish`). The dialer's last frame comes before its last `Verify`, so it
+  closes before that call and reads the end after it; the acceptor closes after
+  all its hook calls. So neither end waits for a hook of the other once it has
+  the other's last frame, and the acceptor's time limit does not cover the
+  dialer's last `Verify`. A byte after the last frame is refused, and so is a
+  frame its sender ended the stream inside (`PeerVerificationNoProof`).
+- **A refusal by the dialer comes last.** The acceptor has accepted the dialer
+  by the time the dialer calls its last `Verify`. When that call refuses, the
+  dialer reports the refusal and closes the connection with `QUICErrPeerProof`.
+  The acceptor reports no refusal: its exchange has passed, or passes when the
+  close reaches it while it still waits for the end of the stream.
 - **Dial side.** `dialAndPool` runs it after the identity check and before the
   connection enters the pool or the heartbeat stream is opened, under the
   dial's own `DialTimeout` context. A refusal returns a `DialError` wrapping the
@@ -343,7 +397,7 @@ unknown flag.
   stream loop: no stream reaches `handleStream` before the peer has passed. A
   first stream that holds anything but a proof frame, or a frame that does not
   arrive in time, is refused.
-- **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
+- **Bounds.** Every hook call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
   peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
   hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
@@ -372,8 +426,12 @@ unknown flag.
   delivered to `OnPeerVerificationFailed`. The exchange fails with
   `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
   `conn.Context()`, never by an error's text, and only for a step that was
-  waiting for the peer's proof or ran out of time; a proof that arrived and
-  failed, a malformed frame and this side's own hook failing stay refusals.
+  waiting for the peer's message or ran out of time; a message that arrived and
+  failed, a malformed frame, a frame cut short by the end of the stream rather
+  than of the connection, and this side's own hook failing stay refusals. A
+  stream that ended before the first byte of a frame is a lost connection when
+  the connection has ended too, and a refusal while it is open: a host without a
+  hook that is stopping ends the stream so.
   A close by the peer with `QUICErrPeerProof` is the peer refusing this host
   and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
   kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
@@ -382,7 +440,10 @@ unknown flag.
   proof, and a timeout with the connection still open, are refusals.
 - **Mixed pairs.** A node with a hook and a node without refuse each other in
   both directions, so a running cluster cannot be converted by rolling restart
-  without the two groups parting.
+  without the two groups parting. The same holds for two nodes whose hooks are
+  of different versions: the end that reads the other's frame refuses it with
+  `PeerVerificationUnknownVersion`, and the other end reports
+  `PeerVerificationRefusedByPeer`.
 - **Checked once.** A proof is not checked again during a connection's life.
   `ReloadMTLS` leaves live connections alone; a connection made after it runs
   the exchange under the new session.
@@ -813,7 +874,7 @@ acceptLoop(sem, ipTracker)  [scoped by shutdownCtx]
     v
 handleConnection(conn, activity)  [scoped by conn.Context()]
     |-- acquirePeerMsgBudgetRef(conn)             // per-PEER receive sub-budget
-    |-- verifyInboundPeer(conn), if a PeerVerifier is set   // refused: close, return
+    |-- verifyInboundPeer(conn), if a peer hook is set   // refused: close, return
     |-- streamSem = make(chan struct{}, MaxStreamsPerConnection)   // data streams
     |-- snapSem   = make(chan struct{}, MaxConcurrentSnapshotRecv) // snapshot streams
     |-- loop: conn.AcceptStream(connCtx) -> stream
@@ -957,8 +1018,8 @@ leave the pool locked for the restarted sweep and every sender.
 a slog handler (any log call), an `EventListener` callback or the revocation
 `OnCertRevoked` notification, a `MetricsCollector`, the host's identity resolver
 and refusal callbacks (`OnPeerRefused`, `OnWireVersionRefused`), and the
-`PeerVerifier` hook, which runs during connection setup on a contained
-goroutine. None of it runs between
+peer hook (`PeerVerifier` or `PeerAuthenticator`), which runs during connection
+setup on a contained goroutine. None of it runs between
 a state change and the cleanup or hand-off that settles it. Inside a window
 like that, a panic or `runtime.Goexit` would skip the settlement. Each window
 is closed one of three ways:
@@ -1335,7 +1396,7 @@ const (
 // flags.go
 const (
     FlagSnapshot  FrameFlags = 0x02  // opens a snapshot stream
-    FlagPeerProof FrameFlags = 0x04  // the one peer-proof frame (peerproof.go)
+    FlagPeerProof FrameFlags = 0x04  // a peer-proof frame (peerproof.go)
 )
 ```
 
@@ -1348,27 +1409,36 @@ carrying the `SnapshotHeader`. It is what routes the stream to
 with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` write it through
 `writeSnapshotChunkFrame`.
 
-`FlagPeerProof` marks the one peer-proof frame of the peer-verification
-exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
-first on a connection's first stream when the host supplies a hook. It is set
-alone. Only `readPeerProofFrame` accepts it; `ValidateFrameHeaderWindow` keeps
+`FlagPeerProof` marks a peer-proof frame of the peer-verification exchange (SPEC
+row `peer-verification-hook`, plans `docs/plans/1712.md` and
+`docs/plans/1944.md`), sent on a connection's first stream before anything else
+when the host supplies a hook: one frame from each end in the first version, two
+in the second. It is set alone. Only `readPeerFrame` accepts it, the reader of
+both versions; `ValidateFrameHeaderWindow` keeps
 refusing it with `ErrUnknownFrameFlags`, so a proof frame never reaches the
 message or snapshot handlers, and a node without a hook refuses a peer that
 sends one.
 
 The peer-proof frame is the 8-byte header (magic, a frame version the window
 accepts, `FlagPeerProof`, big-endian length) and a payload of one proof-version
-byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
-`MaxPeerProofSize` (65,535) bytes the transport never reads. The reader checks
-the length before it reads the payload, refuses a proof version it does not
-know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
-frame with no proof or any other flags (`errPeerProofMissing`). The writer
-refuses an empty or oversized proof and writes nothing, and stamps the
+byte followed by one message the transport never reads:
+
+| Version byte | Message | Largest size in bytes |
+|---|---|---|
+| `PeerProofVersion` (`0x01`) | a proof | `MaxPeerProofSize` (65,535) |
+| `PeerAuthenticatorVersion` (`0x02`) | a request | `MaxPeerRequestSize` (65,535) |
+| `PeerAuthenticatorVersion` (`0x02`) | an authenticator | `MaxPeerAuthenticatorSize` (262,144) |
+
+The reader checks the length before it reads the payload, refuses a version
+other than the one its exchange runs (`errPeerProofVersion`), a longer message
+(`errPeerProofTooLarge`) and a frame with no message or any other flags
+(`errPeerProofMissing`). The writer refuses an empty or oversized message and
+writes nothing, and stamps the
 window's previous frame version (`FramePrevious`), the one a build a version
 behind reads too, so the exchange passes between two adjacent builds during a
 wire version change.
 
-Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
+In the first version each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
 (RFC 8446 section 7.5) read with an empty context and one of two fixed,
 private-use labels (RFC 5705 section 4):
 
@@ -1383,8 +1453,8 @@ reads others, because an exporter value depends on the whole handshake
 is checked against the other value; a proof from another connection is checked
 against another handshake's value. The frame is no part of `MessageBatch` or
 `SnapshotChunk`, so it never moves `WireVersion`: a change to the frame or to a
-label is a new `PeerProofVersion`. `TestGolden_PeerProofFrame` and
-`TestPeerProof_LabelsPinned` pin both.
+label is a new version byte. `TestGolden_PeerProofFrame`,
+`TestGolden_PeerAuthenticatorFrame` and `TestPeerProof_LabelsPinned` pin them.
 
 ### Payload layouts
 
@@ -1491,8 +1561,8 @@ at-rest side.
   handshake, before and after `ReloadMTLS`, has tickets disabled
   (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
   chain the current pool did not verify: every handshake verifies the chain
-  against the current pool. When `RevocationConfig` is set, every handshake also
-  runs `VerifyConnection`, which refuses a leaf that the checker's current
+  against the current pool and runs `VerifyConnection`. When `RevocationConfig`
+  is set, that callback refuses a leaf that the checker's current
   verdict calls revoked. That verdict can lag the CA: a cached OCSP `good` is
   used for up to `OCSPCacheSeconds` (five minutes by default), less if the
   response's `NextUpdate` comes first, and a new CRL file counts from the next
@@ -1548,8 +1618,45 @@ holds a parsable certificate. The error is fatal because OCSP requests would
 otherwise name the wrong CA, which is a permanent silent no-op under soft-fail
 and a total handshake outage when revocation is enforced.
 
-**Certificate revocation.** When `RevocationConfig` is set, a `VerifyConnection`
-callback is installed on both the server and client `tls.Config`.
+**Certificates that contradict `noRevAvail`.** A certificate with the
+`noRevAvail` extension says that no revocation information exists for it. RFC
+9608 §3 makes it invalid when it also has the CA flag, a CRL distribution point,
+a freshest-CRL extension or an OCSP location. crypto/x509 does not check that, so
+`VerifyConnection` does, on the server and the client `tls.Config`, with and
+without `RevocationConfig`. The refusal is a `NoRevAvailContradictionError`; the
+peer sees the TLS alert `bad_certificate`.
+
+- **What is judged:** every certificate of every verified chain except the trust
+  anchor, which is the last one of a chain. Path validation does not judge an
+  anchor (RFC 5280 §6.1): the operator put it in `CACert` and vouches for it. The
+  peer's own certificate is judged always, also when it is itself in `CACert`. An
+  intermediate with `noRevAvail` is refused for its CA flag.
+- **One bad chain is enough.** When a peer has several verified chains, a single
+  one with such a certificate refuses it. The `PeerVerifier` hooks get the first
+  chain, and must not get one with an invalid certificate. So a CA certificate
+  with `noRevAvail` passes as an anchor, but not when the peer also presents it
+  as an intermediate under another anchor.
+- **Presence counts.** The rule looks for the extension or the OCSP access
+  method, not for a usable location, and it does not use the `x509.Certificate`
+  fields that list only URIs. An authority information access extension that
+  does not have the form of RFC 5280 §4.2.2.1 is refused too, because it can hide
+  an OCSP location. It must list at least one entry, and each entry must be one
+  object identifier and one `GeneralName`, with nothing after them. crypto/x509
+  accepts some certificates that break this rule.
+- **It comes before the revocation check.** A certificate it refuses is not
+  looked up, so `OnCertRevoked` does not fire for it. `noRevAvail` alone changes
+  nothing: the configured revocation check runs as for any other leaf.
+- A node does not judge its own certificate at start or in `ReloadMTLS`. Its
+  peers refuse it.
+
+Tests: `TestNoRevAvailContradiction_RefusedInHandshake`,
+`TestNoRevAvailContradiction_AccessInformationEntries`,
+`TestNoRevAvailContradiction_ProductionListener`,
+`TestNoRevAvailContradiction_ProductionDial`.
+
+**Certificate revocation.** When `RevocationConfig` is set, the
+`VerifyConnection` callback of both the server and client `tls.Config` also
+checks the leaf for revocation.
 `VerifyConnection` runs on every handshake, and every handshake is a full one
 (no session is resumed between members), so every connection, a reconnect
 included, is revocation-checked.
@@ -1818,10 +1925,10 @@ is dropped at Debug level and counted as `unresolved_target`.
 The internal `transport.Config` adds fields the public struct does not
 expose. The host supplies `ListenAddress`, `AdvertiseAddress` (its
 `RaftAddress`), `DeploymentID`, `EventListener` and `MaxSendQueueBytes` (its
-`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier` and `Metrics` from
-its host options; and `ReplicaIdentity` and `OnWireVersionRefused` from its own
-wiring. `DialTimeout` is left at its 5 s default, and `OnPeerRefused` is left
-nil. `AdvertiseAddress` takes priority over the OS-reported
+`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier`,
+`PeerAuthenticator` and `Metrics` from its host options; and `ReplicaIdentity`
+and `OnWireVersionRefused` from its own wiring. `DialTimeout` is left at its
+5 s default, and `OnPeerRefused` is left nil. `AdvertiseAddress` takes priority over the OS-reported
 socket address when stamping `MessageBatch.SourceAddress`, which is what lets a
 node behind NAT or in a container advertise a reachable external address rather
 than `0.0.0.0` or `[::]`.
