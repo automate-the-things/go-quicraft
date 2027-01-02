@@ -98,6 +98,10 @@ proposed, and the session is unchanged),
 `ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
 above. Registering and closing a session never return `ErrSessionBusy`,
 `*EntryTooLargeError` or `ErrDiskFull`.
+A `RegisterSession` or `CloseSession` refused before its entry is accepted (an
+ended context, a closed or draining host, a paused shard, no known leader)
+leaves the session's series and responded-to value as they were, so a session
+that could propose before the call still can.
 Unregistering a session the shard no longer has completes with
 `*SessionExpiredError`.
 
