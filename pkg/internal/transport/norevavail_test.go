@@ -278,14 +278,45 @@ func generalNameForms() []generalNameForm {
 		ediRefused = both(ediRefused, c.name, c.der)
 	}
 
+	// One element with others inside it, as the value of an otherName, as the
+	// value of an attribute and as an element of an x400Address.
+	nested := func(levels int) []byte {
+		der := text
+		for range levels {
+			der = derElement(0x30, der...)
+		}
+		return der
+	}
+	nestedAccepted := []nameContent{
+		{"nested value with a high tag number", derElement(0x30, join([]byte{0xbf, 31, byte(len(text))}, text, highTag)...)},
+		{"value nested 16 levels deep", nested(16)},
+	}
+	nestedRefused := []nameContent{
+		{"nested element cut short", derElement(0x30, cutShort...)},
+		{"second nested element cut short", derElement(0x30, join(text, cutShort)...)},
+		{"element cut short two levels down", derElement(0x30, join(text, derElement(0xa0, cutShort...))...)},
+		{"element cut short under a high tag number", derElement(0x30, join([]byte{0xbf, 31, byte(len(cutShort))}, cutShort)...)},
+		{"nested indefinite length", derElement(0x30, 0x30, 0x80, 0, 0)},
+		{"value nested 17 levels deep", nested(17)},
+	}
+	with := func(list, more []nameContent, wrap func(der []byte) []byte) []nameContent {
+		for _, c := range more {
+			list = append(list, nameContent{c.name, wrap(c.der)})
+		}
+		return list
+	}
+	asOtherName := func(der []byte) []byte { return join(oid, derElement(0xa0, der...)) }
+	asAttribute := func(der []byte) []byte { return dn(rdn(oid, der)) }
+	asAddress := func(der []byte) []byte { return join(derElement(0x30), der) }
+
 	return []generalNameForm{
 		{
 			name: "otherName", tag: 0xa0,
-			accepted: []nameContent{
+			accepted: with([]nameContent{
 				{"text", join(oid, derElement(0xa0, text...))},
 				{"value with a high tag number", join(oid, derElement(0xa0, highTag...))},
-			},
-			refused: []nameContent{
+			}, nestedAccepted, asOtherName),
+			refused: with([]nameContent{
 				{"empty", nil},
 				{"type missing", derElement(0xa0, text...)},
 				{"type with a padded component", join(padded, derElement(0xa0, text...))},
@@ -297,7 +328,7 @@ func generalNameForms() []generalNameForm {
 				{"value cut short", join(oid, derElement(0xa0, cutShort...))},
 				{"two values", join(oid, derElement(0xa0, join(text, text)...))},
 				{"element after the value", join(oid, derElement(0xa0, text...), text)},
-			},
+			}, nestedRefused, asOtherName),
 		},
 		{
 			name: "rfc822Name", tag: 0x81,
@@ -311,27 +342,27 @@ func generalNameForms() []generalNameForm {
 		},
 		{
 			name: "x400Address", tag: 0xa3,
-			accepted: []nameContent{
+			accepted: with([]nameContent{
 				// A country name and nothing else.
 				{"country", derElement(0x30, derElement(0x61, derElement(0x13, 'D', 'E')...)...)},
 				{"with domain attributes", join(derElement(0x30), derElement(0x30))},
-			},
-			refused: []nameContent{
+			}, nestedAccepted, asAddress),
+			refused: with([]nameContent{
 				{"element cut short", []byte{0x30, 3, 0x13, 0}},
 				{"second element cut short", []byte{0x30, 0, 0x30}},
-			},
+			}, nestedRefused, asAddress),
 		},
 		{
 			name: "directoryName", tag: 0xa4,
-			accepted: []nameContent{
+			accepted: with([]nameContent{
 				{"common name", dn(rdn(oid, text))},
 				{"two relative names", dn(rdn(oid, text), rdn(oid, text))},
 				{"two attributes in a relative name", dn(derElement(0x31, join(
 					derElement(0x30, join(oid, text)...), derElement(0x30, join(oid, text)...))...))},
 				{"value with a high tag number", dn(rdn(oid, highTag))},
 				{"no relative name", dn()},
-			},
-			refused: []nameContent{
+			}, nestedAccepted, asAttribute),
+			refused: with([]nameContent{
 				{"empty", nil},
 				{"set for the sequence", derElement(0x31, rdn(oid, text)...)},
 				{"two names", join(dn(rdn(oid, text)), dn(rdn(oid, text)))},
@@ -343,7 +374,7 @@ func generalNameForms() []generalNameForm {
 				{"attribute without a value", dn(rdn(oid))},
 				{"value cut short", dn(rdn(oid, cutShort))},
 				{"two values", dn(rdn(oid, text, text))},
-			},
+			}, nestedRefused, asAttribute),
 		},
 		{
 			name: "ediPartyName", tag: 0xa5,
