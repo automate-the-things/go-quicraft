@@ -110,6 +110,20 @@ func TestRefusedSessionOpLeavesSessionUsable(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 60*time.Second)
 	defer stop()
 
+	pause := func(t *testing.T, h *Host, _ *nodeState) {
+		if err := h.PauseShard(ctx, 1); err != nil {
+			t.Fatalf("PauseShard: %v", err)
+		}
+	}
+	// resume also waits for the new election: a pause gives up the leadership.
+	resume := func(t *testing.T, h *Host, _ *nodeState) {
+		_, term := h.engine.GetNode(1).LeaderAndTerm()
+		if err := h.ResumeShard(ctx, 1); err != nil {
+			t.Fatalf("ResumeShard: %v", err)
+		}
+		waitForLeaderReportAfter(t, h, 1, term)
+	}
+
 	refusals := []struct {
 		name   string
 		refuse func(*testing.T, *Host, *nodeState)
@@ -117,20 +131,7 @@ func TestRefusedSessionOpLeavesSessionUsable(t *testing.T) {
 		undo func(*testing.T, *Host, *nodeState)
 		want error
 	}{
-		{
-			name: "paused shard",
-			refuse: func(t *testing.T, h *Host, _ *nodeState) {
-				if err := h.PauseShard(ctx, 1); err != nil {
-					t.Fatalf("PauseShard: %v", err)
-				}
-			},
-			undo: func(t *testing.T, h *Host, _ *nodeState) {
-				if err := h.ResumeShard(ctx, 1); err != nil {
-					t.Fatalf("ResumeShard: %v", err)
-				}
-			},
-			want: ErrShardPaused,
-		},
+		{name: "paused shard", refuse: pause, undo: resume, want: ErrShardPaused},
 		{
 			name:   "draining host",
 			refuse: func(_ *testing.T, h *Host, _ *nodeState) { h.draining.Store(true) },
@@ -139,7 +140,11 @@ func TestRefusedSessionOpLeavesSessionUsable(t *testing.T) {
 		},
 		{
 			name: "no known leader",
-			refuse: func(_ *testing.T, _ *Host, ns *nodeState) {
+			refuse: func(t *testing.T, h *Host, ns *nodeState) {
+				// A leader report still on its way would name the leader again.
+				// After a new election every report has been handled.
+				pause(t, h, ns)
+				resume(t, h, ns)
 				ns.isLeader.Store(false)
 				ns.leaderID.Store(0)
 			},
