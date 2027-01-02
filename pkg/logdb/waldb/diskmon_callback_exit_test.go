@@ -109,6 +109,45 @@ func TestDiskMonitorPanickingCallbackDoesNotWedgeDrain(t *testing.T) {
 	})
 }
 
+// TestDiskMonitorNilPanicReachesCaller checks that a callback's panic(nil)
+// reaches the caller of the sample also with GODEBUG=panicnil=1, where recover
+// returns nil for it as it does for runtime.Goexit.
+func TestDiskMonitorNilPanicReachesCaller(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	checkCallbackExit(t, func() { panic(nil) }, []string{"full 95"}, func(sample func()) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("recovered %v, want the callback's nil panic value", r)
+			}
+		}()
+		sample()
+	})
+}
+
+// TestDiskMonitorPanicDuringGoexitReachesCaller checks that the panic of a
+// callback whose goroutine is already ending by runtime.Goexit reaches the
+// caller of the sample with its own value.
+func TestDiskMonitorPanicDuringGoexitReachesCaller(t *testing.T) {
+	boom := errors.New("deferred call of the full callback failed")
+	exit := func() {
+		defer func() { panic(boom) }()
+		runtime.Goexit()
+	}
+	checkCallbackExit(t, exit, []string{"full 95"}, func(sample func()) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() {
+				if r := recover(); r != boom {
+					t.Errorf("recovered %v, want the callback's panic value %v", r, boom)
+				}
+			}()
+			sample()
+		}()
+		<-done
+	})
+}
+
 // checkFreedInCallback takes one full sample whose full callback frees the
 // space, samples again with ForceCheck and calls runtime.Goexit. recovery and
 // published end the callbacks they are named after. It returns the monitor, the
