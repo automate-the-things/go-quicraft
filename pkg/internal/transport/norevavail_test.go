@@ -299,7 +299,7 @@ func generalNameForms() []generalNameForm {
 			},
 			refused: []nameContent{
 				{"empty", nil},
-				{"without its sequence", rdn(oid, text)},
+				{"set for the sequence", derElement(0x31, rdn(oid, text)...)},
 				{"two names", join(dn(rdn(oid, text)), dn(rdn(oid, text)))},
 				{"relative name that is no set", dn(derElement(0x30, derElement(0x30, join(oid, text)...)...))},
 				{"relative name without an attribute", dn(rdn(oid, text), derElement(0x31))},
