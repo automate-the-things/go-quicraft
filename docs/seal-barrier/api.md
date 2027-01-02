@@ -107,7 +107,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `ErrInvalidSealedParameters` (the record of algorithms is missing from an `HKDFV3` blob, present in an `HKDFV2` one or beside the strategy `none`, or does not fit its epochs or `Algorithm`), `*UnsupportedParameterError` (the record names an algorithm this build does not have; matches `ErrUnsupportedAlgorithm`), `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none and is not the marker of the strategy `none`, or records one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, the salt or the algorithms of an epoch whose cipher the barrier holds and the blob still names; an HKDF version this build does not read also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `ErrInvalidSealedParameters` (the record of algorithms is missing from an `HKDFV3` blob, present in an `HKDFV2` one or beside the strategy `none`, or does not fit its epochs or `Algorithm`), `*UnsupportedParameterError` (the record names an algorithm this build does not have; matches `ErrUnsupportedAlgorithm`), `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none and is not the marker of the strategy `none`, or records one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, the salt or the algorithms of an epoch whose cipher the barrier holds and the blob still names; an HKDF version this build does not read also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the write of a blob below the claim, or of the earlier form of the claimed generation, was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim, or in the earlier form of the claimed generation, of a barrier that is already superseded |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `ErrInvalidSealedKey` (a `StatePersister` is configured and the largest `LoadGeneration` has no successor to claim), `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
@@ -115,11 +115,16 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 blob's and the highest this barrier has held) before the barrier will encrypt,
 and usually rotates. Both need a `StatePersister`. A counted failed attempt also
 writes its backoff counters through the persister, and keeps the claim when the
-loaded blob is the claimed state from before it. An `Unseal` refused before the
-claim without a counted failure writes nothing. `SetSealedRootKey` writes only
-on an unsealed barrier, and only for a verified blob below the barrier's claim:
-it persists the blob with the claimed generation before it adopts it. A
-superseded barrier refuses that blob and writes nothing.
+loaded blob is the barrier's last state, from before the claim or in the earlier
+form: it then has the form and the epochs of the last rotation, purge or verified
+reload. An `Unseal` refused before the claim without a counted failure writes
+nothing. `SetSealedRootKey` writes only on an unsealed barrier, and only for a
+verified blob of two kinds: one below the barrier's claim, which it persists with
+the claimed generation, and one at the claimed generation in the earlier form
+(`HKDFV2`) when the barrier holds `HKDFV3` and encrypts itself, which it persists
+as `HKDFV3`. Both are persisted before the blob is adopted, and an error of the
+`StatePersister` is returned and leaves the barrier unchanged. A superseded
+barrier refuses both and writes nothing.
 
 ### Encrypt at rest
 

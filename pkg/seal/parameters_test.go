@@ -25,7 +25,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 )
 
 // defaultEpoch is an entry with the default key derivation.
@@ -1399,7 +1398,12 @@ func TestEarlierForm_WithoutAnAlgorithmKeepsItsForm(t *testing.T) {
 // same number writes, does not come back in place of the claimed one.
 func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 	ctx := context.Background()
-	current, s, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	plaintext := []byte("data")
+	current, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	other, err := newTestStrategy([]byte("another passphrase"))
+	if err != nil {
+		t.Fatalf("newTestStrategy: %v", err)
+	}
 	claimed := func(t *testing.T) (*Barrier, *recordingPersister, *SealedRootKey) {
 		t.Helper()
 		p := &recordingPersister{}
@@ -1432,14 +1436,33 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 		}
 	}
 
-	for name, change := range map[string]func(*SealedRootKey){
-		"the same state": func(*SealedRootKey) {},
-		"wrapped anew":   func(k *SealedRootKey) { k.CreatedAt = k.CreatedAt.Add(time.Hour) },
+	// rewrapped is k with its root key wrapped anew for the other passphrase.
+	rewrapped := func(t *testing.T, k *SealedRootKey) *SealedRootKey {
+		t.Helper()
+		rootKey, err := s.UnsealRootKey(ctx, k, Credentials{})
+		if err != nil {
+			t.Fatalf("UnsealRootKey: %v", err)
+		}
+		fresh, err := other.SealRootKey(ctx, rootKey, Credentials{})
+		if err != nil {
+			t.Fatalf("SealRootKey: %v", err)
+		}
+		fresh.Epoch, fresh.KnownEpochs, fresh.Salt = k.Epoch, k.KnownEpochs, k.Salt
+		fresh.Algorithm, fresh.LoadGeneration = k.Algorithm, k.LoadGeneration
+		return fresh
+	}
+	for _, tc := range []struct {
+		name   string
+		opens  SealingStrategy
+		change func(*testing.T, *SealedRootKey) *SealedRootKey
+	}{
+		{"the same state", s, func(_ *testing.T, k *SealedRootKey) *SealedRootKey { return k }},
+		{"wrapped anew", other, rewrapped},
 	} {
-		t.Run("unsealed, "+name, func(t *testing.T) {
+		t.Run("unsealed, "+tc.name, func(t *testing.T) {
 			b, p, own := claimed(t)
-			same := earlierForm(t, s, 1, own)
-			change(same)
+			_, before := p.snapshot()
+			same := earlierForm(t, tc.opens, 1, tc.change(t, own))
 			if err := b.SetSealedRootKey(same); err != nil {
 				t.Fatalf("SetSealedRootKey: %v", err)
 			}
@@ -1449,10 +1472,26 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 				t.Errorf("generation %d and version %d in force, want %d and %d",
 					held.LoadGeneration, b.hkdfVersion, own.LoadGeneration, held.HKDFVersion)
 			}
+			// What the reload persisted opens with the credential of the blob.
+			written, calls := p.snapshot()
+			if calls != before+1 {
+				t.Fatalf("the reload made %d writes, want 1", calls-before)
+			}
+			checkRecord(t, "the write of the reload", written, want)
+			if !bytes.Equal(written.Ciphertext, same.Ciphertext) || !bytes.Equal(held.Ciphertext, same.Ciphertext) {
+				t.Error("the reload did not keep the wrapped root key it was given")
+			}
+			mustDecrypt(t, unsealedWith(t, tc.opens, written), ct, plaintext)
 			if err := b.Seal(); err != nil {
 				t.Fatalf("Seal: %v", err)
 			}
+			if err := b.SetSealedRootKey(same); err != nil {
+				t.Fatalf("SetSealedRootKey on the sealed barrier: %v", err)
+			}
 			checkFailedUnseal(t, b, p)
+			if last, _ := p.snapshot(); !bytes.Equal(last.Ciphertext, same.Ciphertext) {
+				t.Error("the write of the failed unseal has another wrapped root key")
+			}
 		})
 	}
 	t.Run("sealed", func(t *testing.T) {
@@ -1489,6 +1528,79 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 
 // TestEarlierForm_DelegatedBarrierKeepsIt checks that a barrier whose strategy
 // encrypts for it writes the earlier form back as it was, with its claim.
+// TestEarlierForm_FailedUnsealAfterARotationOrPurge checks that the write of a
+// failed unseal has the form and the epochs of the last durable rotation or purge
+// when the earlier form of that state was loaded.
+func TestEarlierForm_FailedUnsealAfterARotationOrPurge(t *testing.T) {
+	ctx := context.Background()
+	current, s, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+	refuse := errors.New("test: disk full")
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, b *Barrier, p *recordingPersister)
+		known  []uint64
+	}{
+		{"a rotation", func(*testing.T, *Barrier, *recordingPersister) {}, []uint64{1, 2}}, // Unseal rotates
+		{"a purge", func(t *testing.T, b *Barrier, _ *recordingPersister) {
+			if n, err := b.PurgeEpochsBefore(ctx, 2); n != 1 || err != nil {
+				t.Fatalf("PurgeEpochsBefore = %d, %v, want 1 epoch purged", n, err)
+			}
+		}, []uint64{2}},
+		{"a rotation not written", func(t *testing.T, b *Barrier, p *recordingPersister) {
+			p.err = refuse
+			if _, err := b.Rotate(ctx); !errors.Is(err, refuse) {
+				t.Fatalf("Rotate = %v, want the error of the persister", err)
+			}
+		}, []uint64{1, 2}},
+		{"a purge not written", func(t *testing.T, b *Barrier, p *recordingPersister) {
+			p.err = refuse
+			if _, err := b.PurgeEpochsBefore(ctx, 2); !errors.Is(err, refuse) {
+				t.Fatalf("PurgeEpochsBefore = %v, want the error of the persister", err)
+			}
+		}, []uint64{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &recordingPersister{}
+			cfg := DefaultBarrierConfig(1)
+			cfg.StatePersister = p.persist
+			b := MustNewBarrier(cfg)
+			if err := b.SetSealedRootKey(current); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal: %v", err)
+			}
+			tc.change(t, b, p)
+			p.err = nil
+			held := b.SealedRootKeyData()
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			if err := b.SetSealedRootKey(earlierForm(t, s, 1, held)); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if err := b.Unseal(ctx, refusingStrategy{s}, Credentials{}); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("Unseal with a refusing strategy = %v, want ErrDecryptionFailed", err)
+			}
+			last, _ := p.snapshot()
+			checkRecord(t, "the write of the failed unseal", last, held.Parameters)
+			if last.FailedAttempts != 1 || last.Epoch != 2 || !slices.Equal(last.KnownEpochs, tc.known) ||
+				last.LoadGeneration != held.LoadGeneration {
+				t.Errorf("the write has %d failed attempts, epoch %d of %v and load generation %d, want 1, 2 of %v and %d",
+					last.FailedAttempts, last.Epoch, last.KnownEpochs, last.LoadGeneration, tc.known, held.LoadGeneration)
+			}
+			// The write opens with the key it names.
+			again := MustNewBarrier(DefaultBarrierConfig(1))
+			if err := again.SetSealedRootKey(last); err != nil {
+				t.Fatalf("SetSealedRootKey of the write: %v", err)
+			}
+			if err := again.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Errorf("Unseal of the write: %v", err)
+			}
+		})
+	}
+}
+
 func TestEarlierForm_DelegatedBarrierKeepsIt(t *testing.T) {
 	ctx := context.Background()
 	s := &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}}
