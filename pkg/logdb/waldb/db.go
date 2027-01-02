@@ -392,6 +392,10 @@ type DB struct {
 	// Tests set it before any writer runs, to hold the poison step and see
 	// what another writer does meanwhile; it is nil otherwise.
 	poisonHook func(cause error)
+	// syncHook, when set, is called at each syncStage of a batch over several
+	// shards. Tests set it before any writer runs, to hold the goroutine of
+	// SaveState and to learn of a result without sleeping; it is nil otherwise.
+	syncHook func(syncStage)
 }
 
 // errWriteDidNotReturn is the cause of the stop after a write that ended by a
@@ -4657,6 +4661,17 @@ func truncateClosedSegment(ds *walShard, segID uint64, size int64) error {
 	return f.Close()
 }
 
+// syncStage names a point of syncDirtyShardsLocked's parallel sync.
+type syncStage uint8
+
+const (
+	// syncSent is reached by a worker that has sent its result.
+	syncSent syncStage = iota
+	// syncReceive is reached by the goroutine of SaveState before it receives
+	// a result.
+	syncReceive
+)
+
 // shardSyncResult is one shard's result in syncDirtyShardsLocked's parallel
 // sync.
 type shardSyncResult struct {
@@ -4711,13 +4726,21 @@ func (db *DB) syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, d
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
 					r := shardSyncResult{shard: s, err: errWriteDidNotReturn}
-					defer func() { resCh <- r }()
+					defer func() {
+						resCh <- r
+						if db.syncHook != nil {
+							db.syncHook(syncSent)
+						}
+					}()
 					r.latency, r.synced, r.err = s.timedSync()
 				}(dirtyShards[i])
 			}
 		}
 		received := 0
 		receive := func() error {
+			if db.syncHook != nil {
+				db.syncHook(syncReceive)
+			}
 			r := <-resCh
 			received++
 			if r.synced {
