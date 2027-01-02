@@ -188,11 +188,11 @@ func TestSnapshotChunkPrefix_AcrossChunks(t *testing.T) {
 		{"one chunk", []string{whole}, whole[:10]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var chunks []*proto.SnapshotChunk
+			var chunks []proto.SnapshotChunk
 			for _, data := range tc.data {
-				chunks = append(chunks, &proto.SnapshotChunk{Data: []byte(data)})
+				chunks = append(chunks, proto.SnapshotChunk{Data: []byte(data)})
 			}
-			if got := string(snapshotChunkPrefix(chunks)); got != tc.want {
+			if got := string(snapshotChunkPrefix(receivedChunks(chunks))); got != tc.want {
 				t.Errorf("prefix = %q, want %q", got, tc.want)
 			}
 		})

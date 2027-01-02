@@ -171,7 +171,7 @@ func (p *peerRecorder) HandleMessage(_ proto.MessageBatch, peer transport.PeerAu
 	return nil
 }
 
-func (p *peerRecorder) HandleSnapshot(_ []proto.SnapshotChunk, peer transport.PeerAuth) error {
+func (p *peerRecorder) HandleSnapshot(_ *transport.SnapshotChunks, peer transport.PeerAuth) error {
 	p.snapshots <- peer.Certificate
 	return nil
 }

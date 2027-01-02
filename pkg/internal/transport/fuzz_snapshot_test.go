@@ -322,16 +322,17 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 		//   - the membership of the first chunk, decoded, and for another
 		//     chunk none;
 		//   - the path and the file record of the first chunk of each file;
-		//   - the data of each chunk, at its own length.
+		//   - the data of each chunk, at its own length;
+		//   - one block of records, for no more chunks than are declared.
 		//
 		// fuzzAllocations adds these up from the encoding alone. Memory for a
 		// length or a count that the frame does not hold or the budget refuses,
 		// or for a second copy of anything, lands past allocBound. allocSlack
-		// covers what does not grow with a frame, the chunk slice, the timer,
+		// covers what does not grow with a frame, the table of blocks, the timer,
 		// digests, errors and log records.
 		const allocSlack = 64 << 10
 		kept := fuzzAllocations(int(sr.maxPerPeerMemory), h.ChunkCount, data)
-		allocBound := uint64(proto.SnapshotChunkWindowBytes + kept + allocSlack)
+		allocBound := uint64(proto.SnapshotChunkWindowBytes+kept+allocSlack) + uint64(snapshotBlockBytes)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		sr.receiveChunks(&testChunkReader{data: data}, &h, fuzzSnapshotPeer, PeerAuth{}, stopC)
@@ -343,9 +344,6 @@ func FuzzSnapshotChunkStreamCrash(f *testing.F) {
 
 		if got := sr.memoryBudget.Load(); got != fuzzSnapshotMemory {
 			t.Fatalf("memory budget not restored: %d, want %d", got, fuzzSnapshotMemory)
-		}
-		if got := sr.recordsUsed.Load(); got != 0 {
-			t.Fatalf("the allowance for records still holds %d bytes", got)
 		}
 		sr.peerMu.Lock()
 		leftover := len(sr.peerUse)

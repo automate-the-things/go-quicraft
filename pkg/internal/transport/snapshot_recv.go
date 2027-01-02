@@ -47,47 +47,92 @@ const (
 )
 
 var (
-	// snapshotChunkStructBytes is the resident size of one retained
-	// proto.SnapshotChunk header. receiveChunks accumulates every accepted
-	// chunk in a slice for the whole transfer, so charging the frame length
-	// alone under-counts residency — by ~2.6x for minimum-size chunks — and
-	// lets concurrent transfers hold multiples of the configured budget.
+	// snapshotChunkStructBytes is the record of one chunk: what a
+	// proto.SnapshotChunk takes without its data, path and membership. The fixed
+	// fields of the encoded frame are not kept beside it.
 	snapshotChunkStructBytes = int64(unsafe.Sizeof(proto.SnapshotChunk{}))
 
-	// minSnapshotChunkResidentBytes is the least memory one admitted chunk can
-	// occupy: the smallest frame a valid chunk can arrive in, plus its
-	// retained struct header. It converts a memory budget into a chunk-count
-	// ceiling at admission time. It is also the record every chunk is charged,
-	// whatever else it holds (see transferMemory.reserveRecord).
-	minSnapshotChunkResidentBytes = int64((&proto.SnapshotChunk{}).Size()) + snapshotChunkStructBytes
+	// snapshotBlockBytes is what a block of records is charged: the records, and
+	// the room of one more for what the allocator rounds the block up by.
+	snapshotBlockBytes = (snapshotBlockChunks + 1) * snapshotChunkStructBytes
+
+	// snapshotSlotReserveBytes is what one transfer may hold that is charged to
+	// nothing: the window its frames are read through, what the largest
+	// membership takes decoded beyond its encoded length, the table of blocks for
+	// the largest declared count, and the first block. It is the same for every
+	// transfer and no other can use it up, so all receives of a host hold at most
+	// maxMemory, one part in snapshotRecordShare of it, and this for each receive
+	// slot.
+	snapshotSlotReserveBytes = proto.SnapshotChunkReserveBytes +
+		defaultMaxSnapshotChunkCount/snapshotBlockChunks*int64(unsafe.Sizeof((*snapshotChunkBlock)(nil))) +
+		snapshotBlockBytes
 
 	// maxSnapshotChunkResidentBytes is the most memory one admitted chunk can
-	// occupy: the smallest valid frame, plus the largest Data payload a chunk
-	// may carry, plus the longest filepath it may name. It is the FLOOR on the
-	// derived per-peer memory ceiling (see snapshotReceiver.maxPerPeerMemory),
-	// so an operator who configures a small MaxSnapshotReceiveMemory cannot end
-	// up with a per-peer ceiling too tight for a single legal chunk — which
-	// would refuse every transfer rather than only unfair ones.
-	maxSnapshotChunkResidentBytes = minSnapshotChunkResidentBytes +
+	// occupy: the smallest valid frame and its record, plus the largest Data
+	// payload a chunk may carry, plus the longest filepath it may name. It is the
+	// FLOOR on the derived per-peer memory ceiling (see
+	// snapshotReceiver.maxPerPeerMemory), so an operator who configures a small
+	// MaxSnapshotReceiveMemory cannot end up with a per-peer ceiling too tight for
+	// a single legal chunk — which would refuse every transfer rather than only
+	// unfair ones.
+	maxSnapshotChunkResidentBytes = int64((&proto.SnapshotChunk{}).Size()) + snapshotChunkStructBytes +
 		int64(maxSnapshotChunkDataLen) + int64(maxSnapshotFilepathLen)
 )
 
 const (
-	// snapshotRecordShare is the part of the receive memory budget, and of a
-	// peer's share of it, that is allowed on top for the records of the chunks.
-	// Without it a host that paces its snapshots, and sends the same bytes in up
-	// to 32 times the chunks, would use up a budget that admits them in large
-	// ones.
+	// snapshotRecordShare is the part of its own data that a transfer is allowed
+	// on top of the budget for the records of its chunks. Without it a host that
+	// paces its snapshots, and sends the same bytes in up to 32 times the chunks,
+	// would use up a budget that admits them in large ones.
 	snapshotRecordShare = 64
 
-	// snapshotSlotReserveBytes is what one transfer may hold that is charged to
-	// nothing: the window its frames are read through, and what the largest
-	// membership takes decoded beyond its encoded length. It is the same for
-	// every transfer and no other can use it up, so all receives of a host hold
-	// at most maxMemory, one part in snapshotRecordShare of it, and this for
-	// each receive slot.
-	snapshotSlotReserveBytes = proto.SnapshotChunkReserveBytes
+	// snapshotBlockChunks is how many records of chunks are allocated at once.
+	// A paced frame carries at least 32 KiB of data, so as many bring an
+	// allowance of 32 KiB, which covers the next block.
+	snapshotBlockChunks = 64
 )
+
+// snapshotChunkBlock holds the records of snapshotBlockChunks chunks.
+type snapshotChunkBlock [snapshotBlockChunks]proto.SnapshotChunk
+
+// SnapshotChunks is the list of the chunks of one snapshot. Their records lie in
+// blocks that are never copied: a table that is allocated once says which block
+// is which, and a block is allocated with its first record.
+type SnapshotChunks struct {
+	blocks []*snapshotChunkBlock
+	count  int
+}
+
+// NewSnapshotChunks returns an empty list with room for declared chunks, and for
+// no more than the protocol admits in one snapshot.
+func NewSnapshotChunks(declared uint64) *SnapshotChunks {
+	most := min(declared, defaultMaxSnapshotChunkCount)
+	return &SnapshotChunks{
+		blocks: make([]*snapshotChunkBlock, (most+snapshotBlockChunks-1)/snapshotBlockChunks),
+	}
+}
+
+// Len returns the number of chunks in the list.
+func (c *SnapshotChunks) Len() int { return c.count }
+
+// At returns the chunk at place i, which stays where it lies for as long as the
+// list does.
+func (c *SnapshotChunks) At(i int) *proto.SnapshotChunk {
+	return &c.blocks[i/snapshotBlockChunks][i%snapshotBlockChunks]
+}
+
+// Append puts a chunk at the end of the list. The list must have been made for
+// that many.
+func (c *SnapshotChunks) Append(chunk proto.SnapshotChunk) {
+	if c.nextStartsBlock() {
+		c.blocks[c.count/snapshotBlockChunks] = new(snapshotChunkBlock)
+	}
+	c.count++
+	*c.At(c.count - 1) = chunk
+}
+
+// nextStartsBlock reports whether the next chunk needs a block of its own.
+func (c *SnapshotChunks) nextStartsBlock() bool { return c.count%snapshotBlockChunks == 0 }
 
 // maxRateLimitChunkSleep caps the per-chunk rate-limit sleep. A pathologically
 // small MaxSnapshotReceiveRate (combined with a large chunk) could otherwise
@@ -261,10 +306,6 @@ type snapshotReceiver struct {
 	// operations provide lock-free updates.
 	memoryBudget atomic.Int64
 
-	// recordsUsed is what the records of all chunks hold of the allowance beside
-	// the budget (see transferMemory.reserveRecord).
-	recordsUsed atomic.Int64
-
 	// maxMemory is the total memory budget configured at construction.
 	maxMemory int64
 
@@ -353,13 +394,11 @@ func newSnapshotReceiver(
 type peerSnapshotUse struct {
 	slots    int
 	reserved int64
-	// records is held of the peer's share of the allowance for records.
-	records int64
 }
 
 // idle reports whether the peer holds nothing, so that its entry can go.
 func (u *peerSnapshotUse) idle() bool {
-	return u.slots == 0 && u.reserved == 0 && u.records == 0
+	return u.slots == 0 && u.reserved == 0
 }
 
 // perPeerSnapshotMemory derives the per-peer receive-memory ceiling from the
@@ -462,12 +501,6 @@ func (sr *snapshotReceiver) reservePeerMemory(peerKey string, n int64) bool {
 
 // releasePeerMemory returns n charged bytes to peerKey's memory budget.
 func (sr *snapshotReceiver) releasePeerMemory(peerKey string, n int64) {
-	sr.releasePeer(peerKey, n, 0)
-}
-
-// releasePeer returns n bytes to peerKey's memory budget and records bytes to
-// its share of the allowance.
-func (sr *snapshotReceiver) releasePeer(peerKey string, n, records int64) {
 	if peerKey == "" || sr.maxPerPeerMemory <= 0 {
 		return
 	}
@@ -478,40 +511,9 @@ func (sr *snapshotReceiver) releasePeer(peerKey string, n, records int64) {
 		return
 	}
 	use.reserved = max(use.reserved-n, 0)
-	use.records = max(use.records-records, 0)
 	if use.idle() {
 		delete(sr.peerUse, peerKey)
 	}
-}
-
-// allowHostRecord charges one record to the host's allowance, unless that is
-// full.
-func (sr *snapshotReceiver) allowHostRecord() bool {
-	if sr.recordsUsed.Add(minSnapshotChunkResidentBytes) > sr.maxMemory/snapshotRecordShare {
-		sr.recordsUsed.Add(-minSnapshotChunkResidentBytes)
-		return false
-	}
-	return true
-}
-
-// allowPeerRecord is allowHostRecord for the peer's share of the allowance. It
-// reports false for a peer that is not accounted, whose budget is not either.
-func (sr *snapshotReceiver) allowPeerRecord(peerKey string) bool {
-	if peerKey == "" || sr.maxPerPeerMemory < snapshotRecordShare*minSnapshotChunkResidentBytes {
-		return false
-	}
-	sr.peerMu.Lock()
-	defer sr.peerMu.Unlock()
-	use := sr.peerUse[peerKey]
-	if use == nil {
-		use = &peerSnapshotUse{}
-		sr.peerUse[peerKey] = use
-	}
-	if use.records+minSnapshotChunkResidentBytes > sr.maxPerPeerMemory/snapshotRecordShare {
-		return false // the peer holds records, so its entry stays
-	}
-	use.records += minSnapshotChunkResidentBytes
-	return true
 }
 
 // chunkMemoryRejection names the ceiling that refused one chunk's reservation,
@@ -520,8 +522,6 @@ func (sr *snapshotReceiver) allowPeerRecord(peerKey string) bool {
 type chunkMemoryRejection struct {
 	detail string
 	budget int64
-	// peer is set when the peer's share refused.
-	peer bool
 }
 
 // reserveChunkMemory charges n bytes for one inbound chunk against BOTH the
@@ -532,30 +532,22 @@ type chunkMemoryRejection struct {
 //
 // Both ceilings are needed and neither subsumes the other. The global budget
 // bounds host memory; the per-peer budget bounds one peer's share of it. Paired
-// with releaseChunkMemory.
+// with releaseChunkMemory. Nothing else charges the budget.
 func (sr *snapshotReceiver) reserveChunkMemory(peerKey string, n int64) *chunkMemoryRejection {
-	return sr.reserveShares(peerKey, n, n)
-}
-
-// reserveShares is reserveChunkMemory for a charge that is not the same for the
-// host and the peer, because only one of them has the rest in its allowance.
-// Nothing else charges the budget.
-func (sr *snapshotReceiver) reserveShares(peerKey string, host, peer int64) *chunkMemoryRejection {
-	if remaining := sr.memoryBudget.Add(-host); remaining < 0 && host > 0 {
-		sr.memoryBudget.Add(host)
+	if remaining := sr.memoryBudget.Add(-n); remaining < 0 && n > 0 {
+		sr.memoryBudget.Add(n)
 		return &chunkMemoryRejection{
 			detail: "receive memory budget exhausted: raise TransportConfig.MaxSnapshotReceiveMemory",
 			budget: sr.maxMemory,
 		}
 	}
-	if !sr.reservePeerMemory(peerKey, peer) {
-		sr.memoryBudget.Add(host)
+	if !sr.reservePeerMemory(peerKey, n) {
+		sr.memoryBudget.Add(n)
 		return &chunkMemoryRejection{
 			detail: "per-peer receive memory budget exhausted: one peer may use only " +
 				"its share, ceil(n/2)/n of TransportConfig.MaxSnapshotReceiveMemory for " +
 				"n = MaxConcurrentSnapshotReceives; raise MaxSnapshotReceiveMemory",
 			budget: sr.maxPerPeerMemory,
-			peer:   true,
 		}
 	}
 	return nil
@@ -567,25 +559,27 @@ func (sr *snapshotReceiver) releaseChunkMemory(peerKey string, n int64) {
 	sr.releasePeerMemory(peerKey, n)
 }
 
-// transferMemory is the memory one transfer is charged for, in the host's
-// account and in the peer's. Every charge is made before the memory is
-// allocated, and release returns all of them when the transfer ends, however it
-// ends.
+// transferMemory is the memory one transfer is charged for, by the host and by
+// its peer's share alike. Every charge is made before the memory is allocated,
+// and release returns all of them when the transfer ends, however it ends.
 //
 // The budget is charged the data of each chunk, and the encoded length of each
-// path, file record and membership that is kept. The record of each chunk goes
-// to the allowance, one part in snapshotRecordShare of the budget, and to the
-// budget once the allowance is full. Every part of a frame is counted once at
-// most, so no transfer costs the budget more than its whole frames and their
-// headers would.
+// path, file record and membership that is kept. Of the blocks of records after
+// the first, which the slot's reserve holds, it is charged what passes one part
+// in snapshotRecordShare of the data of this transfer. That allowance comes from
+// the transfer's own data, so no other can use it up, and all of them together
+// are never more than that part of the budget. A chunk costs at most its data,
+// what is kept of it and its share of a block, so no transfer costs the budget
+// more than its whole frames and their records would.
 type transferMemory struct {
-	sr         *snapshotReceiver
-	peerKey    string
-	host, peer heldMemory
-}
+	sr      *snapshotReceiver
+	peerKey string
 
-// heldMemory is what a transfer holds of one budget and of its allowance.
-type heldMemory struct{ budget, records int64 }
+	held    int64 // charged to the budget
+	data    int64 // the data of the chunks that are kept
+	blocks  int64 // what the blocks after the first take
+	records int64 // what of blocks is charged to the budget
+}
 
 // memoryRefusedError is a charge that a budget refused.
 type memoryRefusedError struct {
@@ -596,49 +590,50 @@ type memoryRefusedError struct {
 func (e *memoryRefusedError) Error() string { return e.detail }
 func (e *memoryRefusedError) Unwrap() error { return e.err }
 
-// reserve charges n bytes to both budgets.
-func (m *transferMemory) reserve(n int64) error { return m.charge(n, n) }
-
-// charge charges the host's budget and the peer's.
-func (m *transferMemory) charge(host, peer int64) error {
-	if rejection := m.sr.reserveShares(m.peerKey, host, peer); rejection != nil {
-		accumulated := m.host.budget + host
-		if rejection.peer {
-			accumulated = m.peer.budget + peer
-		}
+// reserve charges n bytes.
+func (m *transferMemory) reserve(n int64) error {
+	if rejection := m.sr.reserveChunkMemory(m.peerKey, n); rejection != nil {
 		return &memoryRefusedError{
 			detail: rejection.detail,
-			err:    &SnapshotMemoryBudgetExceededError{Accumulated: accumulated, Budget: rejection.budget},
+			err:    &SnapshotMemoryBudgetExceededError{Accumulated: m.held + n, Budget: rejection.budget},
 		}
 	}
-	m.host.budget += host
-	m.peer.budget += peer
+	m.held += n
 	return nil
 }
 
-// reserveRecord charges the record of one chunk, which the transfer keeps until
-// it ends. The host's allowance and the peer's fill up apart: a peer that has
-// room in its own pays nothing from its budget because others filled the host's.
-func (m *transferMemory) reserveRecord() error {
-	host, peer := minSnapshotChunkResidentBytes, minSnapshotChunkResidentBytes
-	if m.sr.allowHostRecord() {
-		m.host.records += host
-		host = 0
+// recordsOverAllowance is what of the blocks the data does not allow.
+func (m *transferMemory) recordsOverAllowance() int64 {
+	return max(m.blocks-m.data/snapshotRecordShare, 0)
+}
+
+// reserveBlock charges a further block of records. On refusal the transfer ends,
+// and release returns what it holds.
+func (m *transferMemory) reserveBlock() error {
+	m.blocks += snapshotBlockBytes
+	over := m.recordsOverAllowance()
+	if err := m.reserve(over - m.records); err != nil {
+		return err
 	}
-	if m.sr.allowPeerRecord(m.peerKey) {
-		m.peer.records += peer
-		peer = 0
-	}
-	// On refusal the transfer ends, and release returns what was allowed.
-	return m.charge(host, peer)
+	m.records = over
+	return nil
+}
+
+// allowData counts the n bytes of data of a chunk, which are charged, for the
+// allowance, and returns what the blocks no longer cost for it.
+func (m *transferMemory) allowData(n int64) {
+	m.data += n
+	over := m.recordsOverAllowance()
+	back := m.records - over
+	m.records = over
+	m.held -= back
+	m.sr.releaseChunkMemory(m.peerKey, back)
 }
 
 // release returns everything the transfer holds.
 func (m *transferMemory) release() {
-	m.sr.memoryBudget.Add(m.host.budget)
-	m.sr.recordsUsed.Add(-m.host.records)
-	m.sr.releasePeer(m.peerKey, m.peer.budget, m.peer.records)
-	m.host, m.peer = heldMemory{}, heldMemory{}
+	m.sr.releaseChunkMemory(m.peerKey, m.held)
+	*m = transferMemory{sr: m.sr, peerKey: m.peerKey}
 }
 
 // transferLimit returns how long ONE inbound transfer of the declared chunk
@@ -857,9 +852,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		// for rather than a flat ceiling every transfer inherits alike.
 		limit:  sr.transferLimit(hdr.ChunkCount),
 		memory: transferMemory{sr: sr, peerKey: peerKey},
-		// Cap initial allocation to prevent a malicious header from causing an
-		// oversized pre-allocation. The slice grows dynamically beyond this cap.
-		chunks: make([]proto.SnapshotChunk, 0, min(hdr.ChunkCount, maxInitialChunkCap)),
+		chunks: NewSnapshotChunks(hdr.ChunkCount),
 	}
 	// memory holds every charge of the transfer. A missed release would be a
 	// permanent leak that eventually rejects every inbound snapshot host-wide,
@@ -893,16 +886,12 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// hdr.ChunkCount == 0 is named explicitly: the count comparison alone
 	// (0 != 0) is false, so an empty transfer would otherwise reach the
 	// handler without a chunk.
-	if end == receiveTruncated || hdr.ChunkCount == 0 || uint64(len(r.chunks)) != hdr.ChunkCount {
+	if end == receiveTruncated || hdr.ChunkCount == 0 || uint64(r.chunks.Len()) != hdr.ChunkCount {
 		r.discardIncomplete()
 		return
 	}
 	r.deliver(peer)
 }
-
-// maxInitialChunkCap is how many chunks a transfer has room for before the
-// first one arrives.
-const maxInitialChunkCap = 1024
 
 // chunkReceive is the state of one transfer while receiveChunks runs it.
 type chunkReceive struct {
@@ -917,7 +906,7 @@ type chunkReceive struct {
 
 	memory transferMemory
 	reader *proto.SnapshotChunkReader
-	chunks []proto.SnapshotChunk
+	chunks *SnapshotChunks
 
 	// nfStream is the stream identity an integration build's sender stamps
 	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
@@ -1046,11 +1035,13 @@ func (r *chunkReceive) countZeroFrame() receiveEnd {
 
 // readChunk reads the chunk of a frame of length bytes and keeps it.
 func (r *chunkReceive) readChunk(length uint32) receiveEnd {
-	// The record of the chunk is retained in chunks until the transfer
-	// completes. Leaving it out of the account would let a flood of
-	// minimum-size chunks hold multiples of the accounted memory.
-	if err := r.memory.reserveRecord(); err != nil {
-		return r.rejectChunk(length, err)
+	// The records are kept until the transfer completes. Leaving them out of the
+	// account would let a flood of minimum-size chunks hold multiples of the
+	// accounted memory. The first block is the slot's reserve.
+	if r.chunks.Len() > 0 && r.chunks.nextStartsBlock() {
+		if err := r.memory.reserveBlock(); err != nil {
+			return r.rejectChunk(length, err)
+		}
 	}
 	chunk, trailer, err := r.reader.ReadChunk(int(length))
 	if err != nil {
@@ -1071,7 +1062,8 @@ func (r *chunkReceive) readChunk(length uint32) receiveEnd {
 		return r.reject(snapshotRejectMalformed, "chunk validation failed", err)
 	}
 
-	r.chunks = append(r.chunks, chunk)
+	r.chunks.Append(chunk)
+	r.memory.allowData(int64(len(chunk.Data)))
 	r.totalBytes += int64(length)
 	r.recent.add(time.Since(r.start), int64(length))
 
@@ -1080,7 +1072,7 @@ func (r *chunkReceive) readChunk(length uint32) receiveEnd {
 	// rate-limit sleep and before the handler, either of which can run
 	// past a rejoin. The leak check judges this report;
 	// SnapshotDelivered below counts recoveries.
-	if uint64(len(r.chunks)) == r.hdr.ChunkCount {
+	if uint64(r.chunks.Len()) == r.hdr.ChunkCount {
 		netFaultSnapshotReception(r.hdr.From, r.hdr.ReplicaID, r.nfStream)
 	}
 	return receiveGoesOn
@@ -1133,7 +1125,7 @@ func (r *chunkReceive) limitRate(length uint32) receiveEnd {
 // otherwise as malformed when the header declared no chunks, and otherwise as
 // an I/O failure (early EOF or a failed read deadline).
 func (r *chunkReceive) discardIncomplete() {
-	hdr, received := r.hdr, len(r.chunks)
+	hdr, received := r.hdr, r.chunks.Len()
 	reason := readFailureReason(r.stopC)
 	if reason != snapshotRejectShutdown && hdr.ChunkCount == 0 {
 		reason = snapshotRejectMalformed
@@ -1162,7 +1154,7 @@ func (r *chunkReceive) discardIncomplete() {
 
 // deliver hands a complete snapshot to the handler.
 func (r *chunkReceive) deliver(peer PeerAuth) {
-	sr, hdr, n := r.sr, r.hdr, len(r.chunks)
+	sr, hdr, n := r.sr, r.hdr, r.chunks.Len()
 	if err := sr.handler.HandleSnapshot(r.chunks, peer); err != nil {
 		// The transfer completed but the handler returned an error: a
 		// refused chunk set, a refusal (paused or stopped shard, sender
@@ -1468,19 +1460,18 @@ func (sr *snapshotReceiver) validateChunk(chunk *proto.SnapshotChunk, hdr *Snaps
 // maxAdmissibleChunkCount returns the largest declared ChunkCount this
 // receiver can admit: the fixed protocol ceiling, lowered to what the
 // configured memory budget could actually hold. The fixed ceiling alone is not
-// a memory bound — a peer declaring it and sending minimum-size chunks holds
-// ChunkCount * minSnapshotChunkResidentBytes, which for a small budget is
-// orders of magnitude past it — so the transfer is refused at the header
-// instead of after the memory has been committed.
+// a memory bound — a peer declaring it and sending chunks without data holds a
+// record for each, which for a small budget is orders of magnitude past it — so
+// the transfer is refused at the header instead of after the memory has been
+// committed.
 //
-// What the memory holds is the sum the chunks are charged to: as many records as
-// fit the allowance, and as many more as fit the budget (see
-// transferMemory.reserveRecord).
+// What the memory holds is the sum the chunks are charged to: the first block of
+// records, which is the slot's reserve, and as many more as fit the budget (see
+// transferMemory).
 func (sr *snapshotReceiver) maxAdmissibleChunkCount() uint64 {
 	limit := uint64(defaultMaxSnapshotChunkCount)
 	if sr.maxMemory > 0 {
-		allowed := sr.maxMemory / snapshotRecordShare / minSnapshotChunkResidentBytes
-		limit = min(limit, uint64(allowed+sr.maxMemory/minSnapshotChunkResidentBytes))
+		limit = min(limit, uint64(snapshotBlockChunks*(1+sr.maxMemory/snapshotBlockBytes)))
 	}
 	return limit
 }
