@@ -18,6 +18,8 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +113,86 @@ func runAbnormal(t *testing.T, what string, fn func()) {
 	case <-done:
 	case <-time.After(30 * time.Second):
 		t.Fatalf("%s did not return within 30s after a call it made ended abnormally", what)
+	}
+}
+
+// TestSaveState_FirstFailedSyncStopsStore fails the sync of one shard of a
+// batch while the sync of another one is held. The store is stopped meanwhile:
+// a write to a third shard is refused. The shards stay locked until the held
+// sync has returned, also when the log call of the stop ends abnormally.
+func TestSaveState_FirstFailedSyncStopsStore(t *testing.T) {
+	for _, exit := range []abnormalExit{0, exitPanic, exitGoexit} {
+		name := "log call returns"
+		if exit != 0 {
+			name = "log call ends by " + exit.String()
+		}
+		t.Run(name, func(t *testing.T) {
+			db := openReplacedDB(t, t.TempDir())
+			defer func() { _ = db.Close() }()
+			var updates []logdb.Update
+			for shardID := uint64(1); shardID <= 3; shardID++ {
+				if err := db.SaveEntries(shardID, 1, abnormalEntries(1, 5, 16)); err != nil {
+					t.Fatalf("SaveEntries: %v", err)
+				}
+				if shardID < 3 {
+					updates = append(updates, logdb.Update{ShardID: shardID, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)})
+				}
+			}
+			held, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var syncDone, doneAtEnd atomic.Bool
+			hookSegment(db, 1).sync = func() error {
+				<-held
+				return errAbnormalFault
+			}
+			var holdOnce sync.Once
+			hookSegment(db, 2).sync = func() error {
+				holdOnce.Do(func() {
+					close(held)
+					<-release
+					syncDone.Store(true)
+				})
+				return nil
+			}
+			trip := &tripOnce{exit: exit}
+			var stopOnce sync.Once
+			setLogHook(t, func(msg string) {
+				if strings.HasPrefix(msg, msgStoreStopped) {
+					stopOnce.Do(func() { close(stopped) })
+					if exit != 0 {
+						trip.trip()
+					}
+				}
+			})
+
+			var saveErr error
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				defer func() {
+					_ = recover()
+					doneAtEnd.Store(syncDone.Load())
+				}()
+				saveErr = db.SaveState(updates)
+			}()
+			var releaseOnce sync.Once
+			letGo := func() { releaseOnce.Do(func() { close(release) }) }
+			defer func() {
+				letGo()
+				<-ended
+			}()
+			runAbnormal(t, "the stop, with a sync held,", func() { <-stopped })
+			if err := db.SaveEntries(3, 1, abnormalEntries(6, 6, 16)); !errors.Is(err, ErrDBPoisoned) {
+				t.Errorf("SaveEntries on a third shard = %v, want ErrDBPoisoned", err)
+			}
+			letGo()
+			runAbnormal(t, "SaveState", func() { <-ended })
+			if !doneAtEnd.Load() {
+				t.Error("SaveState ended while a sync was still running")
+			}
+			if exit == 0 && (!errors.Is(saveErr, ErrDBPoisoned) || !errors.Is(saveErr, errAbnormalFault)) {
+				t.Errorf("SaveState = %v, want ErrDBPoisoned and the cause", saveErr)
+			}
+		})
 	}
 }
 
