@@ -184,7 +184,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 ```go
 type LogDBMetrics interface {
     ObserveWriteLatency(d time.Duration)      // per SaveState batch
-    ObserveFsyncLatency(d time.Duration)      // per sync of a commit, per sync and close at a rotation, and per segment close at Close
+    ObserveFsyncLatency(d time.Duration)      // per sync issued, the sync alone: of a commit, at a rotation, and at Close
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // record bytes after sealing, without framing or padding
 }
@@ -660,8 +660,12 @@ SaveState([]Update)
       stage in-memory changes in pendingMemUpdates
       any failure: roll every shard back to its checkpoint; a failed sync of a
           rotated segment also poisons the DB
+      a panic or runtime.Goexit, here or in phase 2: poison the DB before the
+          shard locks are released, keep the epochs of sealed records, truncate nothing;
+          this includes the creation of a shard's first segment
   Phase 2: fdatasync every dirty shard, in parallel when more than one
-      any failure: poison the DB, return ErrDBPoisoned joined with the cause
+      the first failure: poison the DB at once, wait for the other syncs, return
+          ErrDBPoisoned joined with the cause
   Phase 3: apply staged changes under each shard's dataMu   <- commit point
   unlock, descending index
 ```
@@ -730,7 +734,9 @@ and return a `recordLanding` naming the segment and the epoch.
   syncs the segment it closes, inside a batch too. Standalone writers (`RemoveEntriesTo`,
   `SaveSnapshot`, `SaveBootstrap`, `RelocateNode`, `SaveLogHold`,
   `ClearLogHold`) run with
-  `batchMode` off and `writeRecord` syncs inline; a failure poisons the DB.
+  `batchMode` off and `writeRecord` syncs inline; a failure poisons the DB. A
+  write that does not return (a log handler or `DiskMonitor` callback panics or
+  calls `runtime.Goexit`) poisons it too, before the shard lock is released.
 - **The landing is returned, not applied**, because the record is not durable
   yet. Each caller folds it into the epoch floor at its own commit point, so a
   rolled-back batch contributes nothing. The one exception: when the record was
@@ -951,7 +957,12 @@ highest-numbered segment anywhere. Tests only.
    finish, and so is a failed fsync of the WAL root or of the shard directory
    when a segment is created, and a failed flush of the shard directory after
    a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the
-   purge of retired replicas at open). After `poison`, every write
+   purge of retired replicas at open) or after publishing the retired-replica
+   registry or the compaction floors. The same holds for a write, a rollback,
+   such a flush or the publish of the registry that ends by a panic or
+   `runtime.Goexit`: its records may be on disk although nothing acknowledged
+   them. `Close` completes the cut of a rollback that did not finish, so its
+   batch does not return at the next open. After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -1068,13 +1079,23 @@ metadata-lazy filesystem could resurrect a deleted segment after a crash.
   the sync is tried again by the next compaction, which syncs the directory
   even when it deletes nothing.
 - A flush that fails stops the store (`ErrDBPoisoned`, joined to the returned
-  error) until the process restarts into recovery. The kernel may have dropped
-  the dirty directory state with the failed flush, so a later flush that
-  succeeds would wrongly be taken as proof that the unlinks are durable. The
+  error), before anything is logged and before the directory is closed, until the
+  process restarts into recovery. So does a flush that ends by a panic or
+  `runtime.Goexit`. The kernel may have dropped the dirty directory state with
+  it, so a later flush that succeeds would wrongly be taken as proof that the
+  unlinks are durable. The
   same holds for the reclaim after `RemoveNodeData`, which itself returns nil
   (the node is already retired) so that the next write reports
   `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
   flush fails the open.
+
+A pass that issues no removal, with no earlier unlink left to make durable,
+issues no flush and so cannot stop the store. A collection stops at the first
+removal that reports an error. The directory is flushed after it, also when it
+was the first of the pass: the error does not prove that the file is still
+there. A collection that could not list the directory, also when the call ended
+by a panic or `runtime.Goexit`, removed nothing and leaves no flush owed of its
+own.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
@@ -1082,7 +1103,9 @@ the segments actually on disk (never from the intended live set, since
 collection deletes one file at a time and can stop partway). The engine purges
 DEKs below that floor. Raising it on an unlink that a crash could undo would let
 the DEK go while the segment reappears, and the next restart would fail with
-`*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
+`*WALDecryptError`. Deferring the raise is always safe. A recompute that did not
+run, because the collection returned an error or the directory could not be
+read, stays owed: the next pass runs it even when it deletes nothing. A record that is sealed
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
 
@@ -1347,7 +1370,7 @@ These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement or the compaction floors, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed; or a write, one of these directory flushes or the publish of a retirement ended by a panic or `runtime.Goexit` | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 
@@ -1495,7 +1518,7 @@ Logging uses `log/slog` with the caller's handler:
 
 | Level | Event | Why it matters |
 |---|---|---|
-| ERROR | `fdatasync` failure poisoning the DB | the store has stopped accepting writes |
+| ERROR | the DB is poisoned; the `error` attribute names the cause | the store has stopped accepting writes |
 | ERROR | corruption under acknowledged data | the open is refused; see [Recovering from a refusal](#recovering-from-a-refusal) |
 | ERROR | a gap on the read path | a hole in the stored log; the read fails |
 | WARN | `replay merged a hard state that went back; writing the merged state` | the log held a hard state older than one before it |
