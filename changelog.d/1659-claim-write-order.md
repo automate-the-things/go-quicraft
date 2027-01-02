@@ -45,9 +45,10 @@
   `ReplaceAttr` function can recognise it by type. The record of a delegated
   encryptor that fails the AAD probe (`error`) holds the `*AADBindingProbeError`;
   a cause with a `slog.LogValuer` form shows that form there, with the members of
-  a group resolved to any depth. No method of these errors is called for a level
-  that is not enabled. The log handler is asked `Enabled` once for each record
-  that holds an error itself, and gets that record. (#1659)
+  a group resolved too, up to 100 nested `LogValue` calls and up to 1,000 calls
+  after the first member that is not resolved further. No method of these errors
+  is called for a level that is not enabled. The log handler is asked `Enabled`
+  once for each record that holds an error itself, and gets that record. (#1659)
 - The warning about a refused release of a key holds the error itself, under
   `error`. In `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
   `SetSealedRootKey` it is a record of the call and keeps its place among the
