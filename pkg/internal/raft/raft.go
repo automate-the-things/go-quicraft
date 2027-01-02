@@ -4688,27 +4688,30 @@ func (r *raft) tickRateLimit() {
 
 // tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
 // follower that has not been above its limit sends no report while quiesced.
-// One that has keeps reporting at the same interval until it has sent
-// server.ReportLifetime reports in a row that name less than the release
-// level (70 percent of the limit). The leader ticks its limiter while
-// quiesced too and drops a report older than that many intervals, so without
-// the reports above the limit it would admit proposals while this follower is
-// still full; and it releases only below the release level, so a report
-// between the two is not the last one it needs. A report is not activity: the
-// leader records it without leaving quiesce (handleLeaderRateLimit).
+// One that has keeps reporting until it has handed out server.ReportLifetime
+// reports in a row that name less than the release level (70 percent of the
+// limit). The leader ticks its limiter while quiesced too and drops a report
+// older than that many intervals, so without the reports above the limit it
+// would admit proposals while this follower is still full; and it releases
+// only below the release level, so a report between the two is not the last
+// one it needs. A report is not activity: the leader records it without
+// leaving quiesce (handleLeaderRateLimit).
 //
 // The first report below the release level is the one that releases the
 // leader. It is repeated because a full send queue can drop it and nothing
-// acknowledges it. The repeats end when the last report at or above the
-// release level has expired on the leader: from then on that report holds
-// nothing back, and one more would change nothing.
+// acknowledges it. The number of reports is a limit on attempts, not a promise
+// that one arrives: with all of them lost, the leader admits when the last
+// report at or above the release level expires. It expires by the leader's own
+// ticks, which do not wait for this follower's, so a repeat follows after half
+// an interval and not a whole one: the other half is the margin for a leader
+// that ticks ahead and for the time the repeat is on its way.
 //
-// The first report below the release level is sent within one election timeout
-// of the follower falling below it. The leader admits on its next tick after
-// that report, but not before it has refused for more than
-// server.ChangeTickThreshold ticks: with an election timeout shorter than
-// that, the limiter's own minimum decides. Only when every size it counts is
-// zero does it admit without that minimum.
+// The first report below the release level is due within one election timeout
+// of the follower falling below it, and leaves with the next drain of ordered
+// messages. The leader admits on its next tick after that report, but not
+// before it has refused for more than server.ChangeTickThreshold ticks: with
+// an election timeout shorter than that, the limiter's own minimum decides.
+// Only when every size it counts is zero does it admit without that minimum.
 func (r *raft) tickQuiescedRateLimit() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return
@@ -4717,8 +4720,13 @@ func (r *raft) tickQuiescedRateLimit() {
 	if !full && r.rateLimitReportsOwed == 0 {
 		return
 	}
+	interval := r.electionTimeout
+	if r.rateLimitReportsOwed > 0 && r.rateLimitReportsOwed < server.ReportLifetime {
+		// A report below the release level was handed out: this is its repeat.
+		interval /= 2
+	}
 	r.rateLimitTick++
-	if r.rateLimitTick >= r.electionTimeout {
+	if r.rateLimitTick >= interval {
 		r.rateLimitTick = 0
 		r.sendRateLimitMessage()
 	}

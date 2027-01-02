@@ -459,6 +459,13 @@ new one. In a quiesced shard only a follower that went above the limit reports:
 it goes on until it holds less than the release level, sends that report twice
 in case one is lost, and is then silent. These reports do not wake the shard.
 
+`*BusyError` can still come for a short time after the size fell below
+70 percent. The leader learns a follower's new size from its next report, which
+is due within one election timeout, and if the reports are lost it waits until
+the old one expires. A shard that has just begun to refuse also goes on for at
+least ten ticks (`RTTMillisecond` each), unless nothing is held any more. Back
+off and retry.
+
 A follower forwards a proposal to the leader, and the leader checks it against
 its own limits too. When the leader refuses it, the caller's `Propose` on the
 follower ends at its deadline (`ErrTimeout`, which also matches

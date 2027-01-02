@@ -15,6 +15,7 @@
 package raft
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -103,8 +104,7 @@ func quiescedReports(t *testing.T, r *raft) []uint64 {
 // TestTickQuiescedRateLimit_ReportsWhileFullThenTwice asserts the reports of a
 // quiesced follower: one per election timeout while it is above its limit,
 // two more once it is below the release level, then none. The second of the
-// two is the last that can reach the leader before the last report of a full
-// log expires there.
+// two follows the first after half an election timeout.
 func TestTickQuiescedRateLimit_ReportsWhileFullThenTwice(t *testing.T) {
 	r := newTestRaftRateLimited(1, 1000)
 	r.becomeFollower(1, 2)
@@ -148,13 +148,19 @@ func TestTickQuiescedRateLimit_RepeatsStartOver(t *testing.T) {
 			r.drainMessages()
 			r.quiesce.active = true
 
-			for i, held := range []uint64{5000, 10, tc.held, 10, 10} {
-				r.rl.Set(held)
-				if got := quiescedReports(t, r); len(got) != 1 || got[0] != held {
-					t.Fatalf("interval %d: reports %v, want one of %d", i+1, got, held)
+			// The third report takes the place of a repeat, half an interval
+			// after the second, so the last two share the fourth interval.
+			for i, step := range []struct {
+				held    uint64
+				reports int
+			}{{5000, 1}, {10, 1}, {tc.held, 1}, {10, 2}} {
+				r.rl.Set(step.held)
+				got := quiescedReports(t, r)
+				if want := slices.Repeat([]uint64{step.held}, step.reports); !slices.Equal(got, want) {
+					t.Fatalf("interval %d: reports %v, want %v", i+1, got, want)
 				}
 			}
-			for i := 6; i <= 8; i++ {
+			for i := 5; i <= 7; i++ {
 				if got := quiescedReports(t, r); len(got) != 0 {
 					t.Fatalf("interval %d: reports %v, want none", i, got)
 				}
