@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -170,7 +171,7 @@ func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) Cont
 func loggedProbeError(err error) error {
 	if e, ok := err.(*AADBindingProbeError); ok && e != nil {
 		if _, ok := e.Err.(slog.LogValuer); ok {
-			return &AADBindingProbeError{Stage: e.Stage, Err: &loggedCause{err: e.Err}}
+			return &AADBindingProbeError{Stage: e.Stage, Err: newLoggedCause(e.Err)}
 		}
 	}
 	return err
@@ -179,12 +180,25 @@ func loggedProbeError(err error) error {
 // loggedCause is a cause inside an error that a log record holds. slog resolves
 // the LogValue method of the outermost value only, so the text of a loggedCause
 // is that form of err, with the members of a group resolved too. It unwraps to
-// err, so errors.As finds err by its type.
-type loggedCause struct{ err error }
+// err, so errors.As finds err by its type. One log record holds a loggedCause, and
+// every output of the record gets the same text.
+type loggedCause struct {
+	err error
+	// text makes the text at its first call and keeps it. A panic is kept too:
+	// every call panics with the same value.
+	text func() string
+}
+
+// newLoggedCause returns a loggedCause of err without a call to err.
+func newLoggedCause(err error) *loggedCause {
+	return &loggedCause{err: err, text: sync.OnceValue(func() string {
+		return resolveMembers(slog.AnyValue(err)).String()
+	})}
+}
 
 // Error returns the logged form of the cause.
 func (e *loggedCause) Error() string {
-	return resolveMembers(slog.AnyValue(e.err)).String()
+	return e.text()
 }
 
 // maxLogValues is how many LogValue methods resolveMembers calls along one path
