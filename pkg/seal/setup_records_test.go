@@ -290,11 +290,55 @@ func (e *groupedError) LogValue() slog.Value {
 func TestLoggedCauseLeavesTheGroup(t *testing.T) {
 	member := slog.Any("cause", &redactedError{})
 	group := slog.GroupValue(member)
-	if got := resolveMembers(group).String(); got != "[cause=the text for logs]" {
+	cause := newLoggedCause(&formError{last: 1, form: func(*formError) slog.Value { return group }})
+	if got := cause.Error(); got != "[cause=the text for logs]" {
 		t.Fatalf("the resolved group is %q", got)
 	}
 	if kind := group.Group()[0].Value.Kind(); kind != slog.KindLogValuer {
 		t.Fatalf("the member of the group is now of kind %v, want it unresolved", kind)
+	}
+}
+
+// TestLoggedCauseWritesAsSlog pins that the text of a cause is the text slog
+// gives its logged form for a value of every kind, and that a member whose form
+// is an empty group is left out, as slog.GroupValue leaves it out.
+func TestLoggedCauseWritesAsSlog(t *testing.T) {
+	text := func(v slog.Value) string {
+		return newLoggedCause(&formError{last: 1, form: func(*formError) slog.Value { return v }}).Error()
+	}
+	plain := []slog.Attr{
+		slog.String("string", "two words"), slog.Int("int", -7), slog.Uint64("uint", 7), slog.Float64("float", 1e21),
+		slog.Bool("bool", true), slog.Duration("duration", time.Second), slog.Time("time", time.Unix(7, 7).UTC()),
+		slog.Any("nil", nil), slog.Any("slice", []any{1, "a", nil}), slog.Any("error", errors.New("text")),
+		slog.Any("nil pointer", (*epochReadingError)(nil)), slog.Any("panics", &panickingError{"no text"}),
+		slog.Group("group", slog.String("", "no key"), slog.Group("inner", slog.Int("a b", 1), slog.Int("c", 2))),
+	}
+	for _, a := range append(plain, slog.Attr{Key: "all", Value: slog.GroupValue(plain...)}) {
+		if got, want := text(a.Value), a.Value.String(); got != want {
+			t.Errorf("the text of %q alone is %q, want %q", a.Key, got, want)
+		}
+		if got, want := text(slog.GroupValue(a)), slog.GroupValue(a).String(); got != want {
+			t.Errorf("the text of %q in a group is %q, want %q", a.Key, got, want)
+		}
+	}
+
+	empty := func(key string) slog.Attr {
+		return slog.Any(key, &formError{last: 1, form: func(*formError) slog.Value { return slog.GroupValue() }})
+	}
+	for _, c := range []struct {
+		name  string
+		group slog.Value
+		want  string
+	}{
+		{"alone", slog.GroupValue(), "[]"},
+		{"only member", slog.GroupValue(empty("a")), "[]"},
+		{"first", slog.GroupValue(empty("a"), slog.Int("b", 1)), "[b=1]"},
+		{"between", slog.GroupValue(slog.Int("a", 1), empty("b"), slog.Int("c", 2)), "[a=1 c=2]"},
+		{"last, in a group", slog.GroupValue(slog.Int("a", 1), slog.Group("b", empty("c"), empty("d"))), "[a=1]"},
+	} {
+		if got := text(c.group); got != c.want {
+			t.Errorf("%s: the text with an empty group is %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
@@ -481,48 +525,87 @@ func TestProbeRecordOfAFormWithoutEnd(t *testing.T) {
 		{"through another error", first, "[second=[first=" + notResolvedFurther + " code=7]]"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			records := probeRecords(t, c.cause)
-			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
-			if len(records) != 3 || records[0] != want {
-				t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), want)
-			}
+			wantProbeText(t, c.cause, c.want)
 		})
 	}
 }
 
-// groupInItselfProcess is the environment variable that marks the process
-// TestProbeRecordOfAGroupInItself starts.
-const groupInItselfProcess = "QUICRAFT_SEAL_TEST_GROUP_IN_ITSELF"
+// ownProcess is the environment variable that marks a process inOwnProcess
+// starts.
+const ownProcess = "QUICRAFT_SEAL_TEST_OWN_PROCESS"
+
+// inOwnProcess runs the calling test in a process of its own with a small limit
+// on the stack, and fails it when that process fails. It returns true in that
+// process, where the test makes its check. A check that uses up the stack ends
+// its process, which no test can recover from.
+func inOwnProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(ownProcess) != "" {
+		debug.SetMaxStack(16 << 20)
+		return true
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), ownProcess+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the process ended with %v:\n%s", err, shorten(string(out)))
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("the process did not run the test:\n%s", shorten(string(out)))
+	}
+	return false
+}
 
 // TestProbeRecordOfAGroupInItself pins the record of a probe error whose logged
 // form is a group that is a member of itself. The group has no method that counts
 // and ends by itself, so the check runs in a process of its own.
 func TestProbeRecordOfAGroupInItself(t *testing.T) {
-	if os.Getenv(groupInItselfProcess) == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			t.Fatalf("Executable: %v", err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestProbeRecordOfAGroupInItself$")
-		cmd.Env = append(os.Environ(), groupInItselfProcess+"=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("the process ended with %v:\n%s", err, shorten(string(out)))
-		}
+	if !inOwnProcess(t) {
 		return
 	}
-
-	debug.SetMaxStack(16 << 20)
 	// GroupValue keeps the array of its members, so this group holds itself.
 	group := make([]slog.Attr, 2)
 	group[1] = slog.Int("code", 7)
 	group[0] = slog.Attr{Key: "group", Value: slog.GroupValue(group...)}
-	records := probeRecords(t, &formError{last: 1, form: func(*formError) slog.Value { return slog.GroupValue(group...) }})
-	text := "[group=" + notResolvedFurther + " code=7]"
+	wantProbeText(t, &formError{last: 1, form: func(*formError) slog.Value { return slog.GroupValue(group...) }},
+		"[group="+notResolvedFurther+" code=7]")
+}
+
+// TestProbeRecordOfVeryDeepGroups pins that the record of a probe error whose
+// logged form is a plain group nested very deep is written once, with the
+// innermost member, and needs no stack for the depth.
+func TestProbeRecordOfVeryDeepGroups(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
+	const depth = 200_000
+	wantProbeText(t, &formError{last: 1, form: func(*formError) slog.Value { return nestedGroups(depth) }},
+		strings.Repeat("[in=", depth)+"the text for logs"+strings.Repeat("]", depth))
+}
+
+// nestedGroups returns a redactedError inside depth groups.
+func nestedGroups(depth int) slog.Value {
+	v := slog.AnyValue(&redactedError{})
+	for range depth {
+		v = slog.GroupValue(slog.Attr{Key: "in", Value: v})
+	}
+	return v
+}
+
+// wantProbeText checks that an Initialize whose probe fails with cause writes its
+// three records, the first with text as the logged form of cause.
+func wantProbeText(t *testing.T, cause error, text string) {
+	t.Helper()
+	records := probeRecords(t, cause)
 	want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(text)}).Error())
 	if len(records) != 3 || records[0] != want {
-		t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), want)
+		t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), shorten(want))
 	}
 }
 
@@ -588,13 +671,7 @@ func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 		return slog.GroupValue(slog.Any("a", shared), slog.Any("b", shared))
 	}}
 	const depth = 3 * logValueLimit
-	deep := &formError{last: 1, form: func(*formError) slog.Value {
-		v := slog.AnyValue(&redactedError{})
-		for range depth {
-			v = slog.GroupValue(slog.Attr{Key: "in", Value: v})
-		}
-		return v
-	}}
+	deep := &formError{last: 1, form: func(*formError) slog.Value { return nestedGroups(depth) }}
 	for _, c := range []struct {
 		name  string
 		cause error
@@ -604,11 +681,7 @@ func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
 		{"deep groups", deep, strings.Repeat("[in=", depth) + "the text for logs" + strings.Repeat("]", depth)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			records := probeRecords(t, c.cause)
-			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
-			if len(records) != 3 || records[0] != want {
-				t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), shorten(want))
-			}
+			wantProbeText(t, c.cause, c.want)
 		})
 	}
 }
