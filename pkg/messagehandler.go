@@ -61,6 +61,10 @@ type hostMessageHandler struct {
 	// admitLeader is MemberAdmission.Leader; nil admits every sender.
 	admitLeader func(LeadershipClaim) error
 
+	// memberViews holds the last *memberView per shard ID, for the role
+	// admitLeader is told (claimantRole). It is empty without that check.
+	memberViews sync.Map
+
 	// dropLogStamp and dropsSinceLog rate-limit the per-message
 	// authorization warnings (see warnDrop).
 	dropLogStamp  atomic.Int64
@@ -672,13 +676,20 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 		return false
 	}
 
+	// The embedder's checks come after the binding, which proves who the sender
+	// is. This one comes before the address is learned: a refused message leaves
+	// nothing behind.
+	if h.admitLeader != nil && !h.admitLeadership(node, msg, peer) {
+		return false
+	}
+
 	// The PRE-LEARN routing mapping, read before learning can mutate it, so
 	// learnSourceAddress can tell a no-op from a genuine replacement. It is NOT
 	// an authorization input — see the gate above.
 	h.learnFromSource(node, msg, h.registeredAddress(msg.ShardID, msg.From), sourceAddress, peer)
 
-	// The embedder's check comes last: it is told who the sender is, so the
-	// binding above must have proved it.
+	// Entries are asked about one by one, and a message goes on without the
+	// refused ones, so this comes last.
 	if h.admitEntry != nil && msg.Type == proto.Propose {
 		h.admitForwardedEntries(node, msg, peer)
 	}
@@ -1190,7 +1201,14 @@ func (h *hostMessageHandler) admitSnapshotSender(shardID, replicaID, fromReplica
 	if _, reason := h.senderBinding(node, shardID, fromReplicaID, peer); reason != "" {
 		return reject(reason)
 	}
-	// The two refusals below are ordinary shard states, not authorization
+	// A snapshot is a leader's message: the embedder's check is asked as for one
+	// in authorizeInbound. It counts and logs the refusal itself, at the rate of
+	// the other messages it refuses.
+	if h.admitLeader != nil && !h.admitLeadership(node,
+		&proto.Message{Type: proto.InstallSnapshot, ShardID: shardID, From: fromReplicaID}, peer) {
+		return nil, h.countUnauthorizedSnapshot(countedShard, shardID, fromReplicaID)
+	}
+	// The refusals below are ordinary shard states, not authorization
 	// failures: a leader retransmits to a failed or restarting replica as a
 	// matter of course, so they are reported as such rather than through
 	// reject's security log, metric and error. They come AFTER every
@@ -1235,6 +1253,12 @@ func (h *hostMessageHandler) refuseUnauthorizedSnapshot(countedShard, shardID, f
 		"index", snapshotIndex,
 		"reason", reason,
 	)
+	return h.countUnauthorizedSnapshot(countedShard, shardID, fromReplicaID)
+}
+
+// countUnauthorizedSnapshot is refuseUnauthorizedSnapshot for a refusal that is
+// logged already.
+func (h *hostMessageHandler) countUnauthorizedSnapshot(countedShard, shardID, fromReplicaID uint64) error {
 	if h.host.metrics != nil {
 		h.host.metrics.IncUnauthorizedSnapshotDropped(countedShard, fromReplicaID)
 	}

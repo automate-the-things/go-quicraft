@@ -942,11 +942,11 @@ func TestMemberAdmission_PromotedAndAdmittedMemberLeads(t *testing.T) {
 	c.settle("promoted")
 
 	_, term := c.leadership(memberCheckLeader)
-	transferCtx, transferCancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer transferCancel()
-	// Its result is not what this test is about: the member may campaign and
-	// gets no vote.
-	_ = leader.RequestLeaderTransfer(transferCtx, observerShard, observerID)
+	// Not by a transfer: the leader takes no write until one ends, which with the
+	// election timeout of these voters is longer than the test.
+	member := c.host(observerID)
+	node := member.engine.GetNode(observerShard)
+	requestCampaign(member, node, node.Peer().Term())
 	if !waitUntil(memberCheckWait, func() bool { return c.refused.claims.Load() > 0 }) {
 		t.Fatal("no claim of the promoted member was refused")
 	}
@@ -959,6 +959,17 @@ func TestMemberAdmission_PromotedAndAdmittedMemberLeads(t *testing.T) {
 	}
 
 	admitted.Store(true)
+	// The member is at a term of its own and has not taken the write above, so no
+	// voter votes for it yet. Once it is admitted its term reaches the leader,
+	// which leads again above it; no replica here campaigns by timeout.
+	if !waitUntil(memberCheckWait, func() bool {
+		campaignUntilLeader(leader, observerShard, time.Second)
+		got, _ := c.leadership(observerID)
+		return got == memberCheckLeader
+	}) {
+		t.Fatal("the admitted member never followed the leader again")
+	}
+	c.settle("admitted")
 	if !campaignUntilLeader(c.host(observerID), observerShard, memberCheckWait) {
 		t.Fatal("the admitted member never became the leader")
 	}
