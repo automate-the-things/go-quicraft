@@ -279,10 +279,12 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 		type acked struct {
 			value int
 			index uint64
+			// next is closed when a later write is acknowledged.
+			next chan struct{}
 		}
 		var (
 			mu   sync.Mutex
-			last acked
+			last = acked{next: make(chan struct{})}
 			// unresolved holds the values of writes whose SyncPropose
 			// failed, keyed to the error.
 			unresolved = make(map[int]error)
@@ -328,7 +330,8 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 				_, index, err := c.tryPut(key, strconv.Itoa(v))
 				mu.Lock()
 				if err == nil {
-					last = acked{value: v, index: index}
+					close(last.next)
+					last = acked{value: v, index: index, next: make(chan struct{})}
 				} else {
 					unresolved[v] = err
 				}
@@ -349,6 +352,7 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 			go func() {
 				defer readers.Done()
 				prev := 0
+				var next <-chan struct{}
 				fail := func(format string, args ...any) {
 					failures[r] = append(failures[r], fmt.Sprintf("replica %d: ", fi+1)+fmt.Sprintf(format, args...))
 				}
@@ -358,7 +362,17 @@ func TestFollowerRead_RealFollowerReturnsEveryWriteCommittedBeforeTheRead(t *tes
 						return
 					default:
 					}
+					// A reader with its minimum reads once per acknowledged
+					// write, so it cannot hold up the writer.
+					if reads[r].Load() >= minReads {
+						select {
+						case <-stop:
+							return
+						case <-next:
+						}
+					}
 					snap := snapshot()
+					next = snap.next
 					if snap.value == 0 {
 						time.Sleep(time.Millisecond)
 						continue
