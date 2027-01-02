@@ -17,6 +17,9 @@ package transport
 import (
 	"context"
 	"errors"
+	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,9 +29,40 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
+// sendWriteWatchersEnd waits up to bound until no goroutine runs the write
+// watcher of a snapshot send, and reports whether that came. Once stopC is
+// closed a watcher that is still armed resets its stream before it ends, so
+// what it does to the stream is done when this returns true.
+func sendWriteWatchersEnd(bound time.Duration) bool {
+	arm := runtime.FuncForPC(reflect.ValueOf((*QUICTransport).cancelSnapshotWriteOnStop).Pointer()).Name()
+	deadline := time.NewTimer(bound)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		// A watcher's stack names the function that armed it.
+		if !strings.Contains(string(buf[:n]), arm) {
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
 // TestSendSnapshot_StopInsideOnSnapshotSent checks that a Stop that begins
 // while OnSnapshotSent runs neither fails the send nor resets its stream: every
-// chunk is written by then, and the receiver gets the whole snapshot.
+// chunk is written by then, and the receiver gets the whole snapshot. The
+// callback returns only once no write watcher is left that could still reset
+// the stream.
 func TestSendSnapshot_StopInsideOnSnapshotSent(t *testing.T) {
 	const (
 		chunkCount = 8
@@ -72,6 +106,9 @@ func TestSendSnapshot_StopInsideOnSnapshotSent(t *testing.T) {
 				case <-receiver.snapshotNotify:
 				case <-time.After(bound):
 					t.Error("the receiver did not get the snapshot while the sender was stopping")
+				}
+				if !sendWriteWatchersEnd(bound) {
+					t.Error("the write watcher of the send outlived the stop")
 				}
 			}}
 			t1, _, cleanup := transportPairWith(t, 42, newTestHandler(), receiver, func(c *Config) { c.EventListener = listener })
