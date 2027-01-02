@@ -45,6 +45,7 @@ var hostOptionsNeutralToDurability = map[string]string{
 	"WithPeerAuthenticator": "refuses unauthenticated peers; it does not change what a quorum persists",
 	"WithPeerVerifier":      "refuses unverified peers; it does not change what a quorum persists",
 	"WithNextWireWindow":    "changes the wire version window, refused outside test binaries; storage is unchanged",
+	"WithMemberAdmission":   "refuses entries other members forward; it does not change what a quorum persists",
 }
 
 // exportedHostOptions parses the non-test Go files in dir and returns the

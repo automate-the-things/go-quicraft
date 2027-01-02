@@ -6,7 +6,13 @@ package quicraft
 import (
 	"bytes"
 	"crypto/x509"
+	"fmt"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,6 +131,156 @@ func TestMemberAdmission_PanicRefuses(t *testing.T) {
 			t.Errorf("drop reason %q, want refused_entry", reason)
 		}
 	})
+}
+
+// A check that panics with nil refuses too, in a program that runs with
+// GODEBUG=panicnil=1, where recover returns nil for such a panic as it does
+// when nothing panicked.
+func TestMemberAdmission_NilPanicRefuses(t *testing.T) {
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",panicnil=1")
+	if r := func() (r any) {
+		defer func() { r = recover() }()
+		panic(nil)
+	}(); r != nil {
+		t.Fatalf("recover returned %v for panic(nil), want nil: the test proves nothing", r)
+	}
+
+	check := func(e ForwardedEntry) error {
+		if string(e.Command) == "panic" {
+			panic(nil)
+		}
+		return nil
+	}
+	deliver, metrics := admissionRig(t, check)
+	sent := commandEntries([]byte("first"), []byte("panic"), []byte("last"))
+	got := deliver(sent)
+	if len(got) != 1 || len(got[0].Entries) != 2 ||
+		string(got[0].Entries[0].Cmd) != "first" || string(got[0].Entries[1].Cmd) != "last" {
+		t.Errorf("delivered %+v, want one message with the first and the last entry", got)
+	}
+	if reason := metrics.lastReason(); reason != "refused_entry" {
+		t.Errorf("drop reason %q, want refused_entry", reason)
+	}
+
+	h := &hostMessageHandler{admitEntry: check}
+	if err := h.askEntry(ForwardedEntry{}, &sent[1]); err == nil || !strings.Contains(err.Error(), "panicked with nil") {
+		t.Errorf("the refusal is %v, want one that says the check panicked with nil", err)
+	}
+}
+
+// refusalCounter counts the entries refused on the hosts that share it.
+type refusalCounter struct {
+	NoOpMetricsCollector
+	refused atomic.Int64
+}
+
+func (c *refusalCounter) IncUnauthorizedMessageDropped(_, _ uint64, reason string) {
+	if reason == dropRefusedEntry {
+		c.refused.Add(1)
+	}
+}
+
+// hostileError is an error whose text ends the goroutine that asks for it.
+type hostileError struct{}
+
+func (hostileError) Error() string {
+	runtime.Goexit()
+	return ""
+}
+
+// abnormalEndings are the ways a check can end without a plain answer.
+var abnormalEndings = map[string]func() error{
+	"goexit": func() error {
+		runtime.Goexit()
+		return nil
+	},
+	"panic":               func() error { panic("a check with a defect") },
+	"goexit in the error": func() error { return hostileError{} },
+}
+
+// A check that does not end normally refuses the entry it was asked about and
+// nothing else: the goroutine that receives from the peer goes on.
+func TestMemberAdmission_AbnormalEndRefusesOneEntry(t *testing.T) {
+	for name, end := range abnormalEndings {
+		t.Run(name, func(t *testing.T) {
+			eng, h, _ := identityRig(t, proto.Membership{
+				Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+				Observers:  map[uint64]string{observerID: "10.0.0.4:5000"},
+				Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+			})
+			counter := &refusalCounter{}
+			h.host.metrics = counter
+			h.admitEntry = func(e ForwardedEntry) error {
+				if string(e.Command) == "end" {
+					return end()
+				}
+				return nil
+			}
+			message := func(cmds ...string) proto.Message {
+				var entries []proto.Entry
+				for _, cmd := range cmds {
+					entries = append(entries, commandEntries([]byte(cmd))...)
+				}
+				return proto.Message{Type: proto.Propose, ShardID: 1, From: observerID, To: 1, Entries: entries}
+			}
+
+			// Its own goroutine, as the transport has one for each connection:
+			// a Goexit that is not contained ends it before the last message.
+			received := make(chan bool, 1)
+			go func() {
+				normalReturn := false
+				defer func() { received <- normalReturn }()
+				peer := certCoveringAs("spki:four", "10.0.0.4:5000")
+				_ = h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{
+					message("first", "end", "end", "last"), message("same batch"),
+				}}, peer)
+				_ = h.HandleMessage(proto.MessageBatch{Requests: []proto.Message{message("later")}}, peer)
+				normalReturn = true
+			}()
+			if !<-received {
+				t.Error("the check ended the goroutine that receives")
+			}
+
+			var got []string
+			for _, msg := range eng.delivered {
+				for _, e := range msg.Entries {
+					got = append(got, string(e.Cmd))
+				}
+			}
+			if want := []string{"first", "last", "same batch", "later"}; !slices.Equal(got, want) {
+				t.Errorf("delivered %q, want %q", got, want)
+			}
+			if n := counter.refused.Load(); n != 2 {
+				t.Errorf("%d refusals counted, want 2", n)
+			}
+		})
+	}
+}
+
+// BenchmarkAskEntries measures what a check that answers at once costs, for a
+// message of one entry and one of 64, beside the same calls without the helper
+// goroutine.
+func BenchmarkAskEntries(b *testing.B) {
+	h := &hostMessageHandler{admitEntry: func(ForwardedEntry) error { return nil }}
+	for _, n := range []int{1, 64} {
+		entries := commandEntries(make([][]byte, n)...)
+		b.Run(fmt.Sprintf("entries=%d/contained", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				h.askEntries(ForwardedEntry{}, entries)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/entry")
+		})
+		b.Run(fmt.Sprintf("entries=%d/direct", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range entries {
+					_ = h.askEntry(ForwardedEntry{}, &entries[i])
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/entry")
+		})
+	}
 }
 
 // An entry whose type no member may forward is taken out before the check, and
@@ -294,15 +450,83 @@ func TestForwardedEntryKind(t *testing.T) {
 
 func TestForwarderRole(t *testing.T) {
 	ms := proto.Membership{
-		Addresses: map[uint64]string{1: "a"},
-		Observers: map[uint64]string{2: "b"},
-		Witnesses: map[uint64]string{3: "c"},
+		Addresses:  map[uint64]string{1: "a", 5: "e"},
+		Observers:  map[uint64]string{2: "b", 6: "f"},
+		Witnesses:  map[uint64]string{3: "c", 7: "g"},
+		Identities: map[uint64]string{1: "spki:one", 2: "spki:two", 3: "spki:three"},
 	}
-	for id, want := range map[uint64]ReplicaRole{
-		1: ReplicaRoleVoter, 2: ReplicaRoleObserver, 3: ReplicaRoleWitness, 4: ReplicaRoleUnknown,
+	for _, tc := range []struct {
+		name     string
+		id       uint64
+		identity string
+		want     ReplicaRole
+	}{
+		{"voter", 1, "spki:one", ReplicaRoleVoter},
+		{"observer", 2, "spki:two", ReplicaRoleObserver},
+		{"witness", 3, "spki:three", ReplicaRoleWitness},
+		{"voter with another identity", 1, "spki:old", ReplicaRoleUnknown},
+		{"observer with another identity", 2, "spki:old", ReplicaRoleUnknown},
+		{"witness with another identity", 3, "spki:old", ReplicaRoleUnknown},
+		{"identity of another member", 2, "spki:one", ReplicaRoleUnknown},
+		{"voter without a recorded identity", 5, "spki:five", ReplicaRoleUnknown},
+		{"observer without a recorded identity", 6, "spki:six", ReplicaRoleUnknown},
+		{"witness without a recorded identity", 7, "spki:seven", ReplicaRoleUnknown},
+		{"no identity on either side", 5, "", ReplicaRoleUnknown},
+		{"absent member", 4, "spki:four", ReplicaRoleUnknown},
+		{"absent member without an identity", 4, "", ReplicaRoleUnknown},
 	} {
-		if got := forwarderRole(ms, id); got != want {
-			t.Errorf("replica %d has role %q, want %q", id, got, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := forwarderRole(ms, tc.id, tc.identity); got != tc.want {
+				t.Errorf("replica %d with identity %q has role %q, want %q", tc.id, tc.identity, got, tc.want)
+			}
+		})
+	}
+}
+
+// A sender bound as an observer is not given the role of the voter that took
+// its replica ID, with another identity, before the role is looked up. The
+// check still sees the certificate the sender was bound with.
+func TestMemberAdmission_RoleBelongsToTheCertificate(t *testing.T) {
+	const addr = "10.0.0.4:5000"
+	before := proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+		Observers:  map[uint64]string{observerID: addr},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+	}
+	after := proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000", observerID: addr},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:new"},
+	}
+	eng, h, _ := identityRig(t, before)
+	r := &admissionRecorder{}
+	h.admitEntry = r.check
+	peer := certCoveringAs("spki:four", addr)
+	peer.Certificate = &x509.Certificate{}
+	if _, reason := h.senderBinding(eng.node, 1, observerID, peer); reason != "" {
+		t.Fatalf("the observer is not bound: %s", reason)
+	}
+
+	for name, tc := range map[string]struct {
+		ms   proto.Membership
+		want ReplicaRole
+	}{
+		"unchanged": {before, ReplicaRoleObserver},
+		"replaced":  {after, ReplicaRoleUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg := proto.Message{
+				Type: proto.Propose, ShardID: 1, From: observerID, To: 1,
+				Entries: commandEntries([]byte(name)),
+			}
+			h.admitForwardedEntries(newEngineNodeWithFullMembership(t, 1, 1, tc.ms), &msg, peer)
+			asked := r.about([]byte(name))
+			if len(asked) != 1 {
+				t.Fatalf("the check was asked %d times, want once", len(asked))
+			}
+			if asked[0].Role != tc.want || asked[0].Peer != peer.Certificate {
+				t.Errorf("asked with role %q and certificate %p, want %q and %p",
+					asked[0].Role, asked[0].Peer, tc.want, peer.Certificate)
+			}
+		})
 	}
 }

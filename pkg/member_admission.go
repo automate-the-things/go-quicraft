@@ -9,6 +9,8 @@ import (
 	"fmt"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -17,9 +19,9 @@ import (
 // everything it would be asked about.
 type MemberAdmission struct {
 	// Entry is asked about each entry another member forwards to this host,
-	// before any replica of this host takes it. A non-nil error, or a panic,
-	// refuses that entry alone: it is taken out of its message and the others
-	// go on in their order. The member that proposed a refused entry is not
+	// before any replica of this host takes it. A non-nil error, a panic or a
+	// runtime.Goexit refuses that entry alone: it is taken out of its message
+	// and the others go on in their order. The member that proposed a refused entry is not
 	// told; its proposal ends at its own deadline.
 	//
 	// It is asked on every replica, not only on the leader, because a follower
@@ -27,9 +29,9 @@ type MemberAdmission struct {
 	// receives an entry knows which member proposed it. It is never asked
 	// about this host's own proposals.
 	//
-	// It runs on the receive path and is called from several goroutines at
-	// once. It must answer from memory, must not wait, and must not call this
-	// Host.
+	// The receive path waits for it: the entries of a message are asked about
+	// one after the other, those of different connections at the same time. It
+	// must answer from memory, must not wait, and must not call this Host.
 	Entry func(ForwardedEntry) error
 }
 
@@ -43,9 +45,12 @@ type ForwardedEntry struct {
 	// against the node identity of the connection.
 	ReplicaID uint64
 
-	// Role is the sender's role in the configuration this replica has. A
-	// replica that lags can have an older role than the leader has, and
-	// ReplicaRoleUnknown for a member it does not know yet.
+	// Role is the sender's role in the configuration this replica has applied,
+	// when that configuration names the sender with the node identity of Peer.
+	// It is ReplicaRoleUnknown otherwise: for a member this replica does not
+	// know yet, and for one that was removed, or whose replica ID went to
+	// another identity, while the message was taken in. A replica that lags
+	// can have an older role than the leader has.
 	Role ReplicaRole
 
 	// Peer is the leaf certificate the transport verified on the connection
@@ -80,6 +85,10 @@ const (
 // forward, which Raft refuses too.
 var errForwardedEntryType = errors.New("the entry's type is not one a member may forward")
 
+// errEntryCheckNoReturn refuses an entry whose check neither returned nor
+// panicked with a value.
+var errEntryCheckNoReturn = errors.New("the entry check panicked with nil or called runtime.Goexit")
+
 // forwardedEntryKind returns the kind of a forwarded entry, and false for an
 // entry of a type Raft does not take from a proposer: one that carries the
 // compression flag or another reserved bit, or a type only a replica writes.
@@ -98,8 +107,21 @@ func forwardedEntryKind(e *proto.Entry) (EntryKind, bool) {
 	}
 }
 
-// forwarderRole returns the role ms gives replicaID.
-func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
+// forwarderRole returns the role ms gives replicaID when ms records identity,
+// the authenticated one of the sender's connection, for it. In every other case
+// it is ReplicaRoleUnknown: the sender was bound a moment before ms was read,
+// and a change committed in between can have given the replica ID to a member
+// with another identity. By what bound the sender (senderBinding):
+//
+//   - The committed configuration: the role there, unless the member was
+//     removed or replaced since.
+//   - A pending change, or the operator anchor: the committed configuration did
+//     not name the replica ID, so unknown, unless it names it with this same
+//     identity by now.
+func forwarderRole(ms proto.Membership, replicaID uint64, identity string) ReplicaRole {
+	if identity == "" || ms.Identities[replicaID] != identity {
+		return ReplicaRoleUnknown
+	}
 	if _, ok := ms.Addresses[replicaID]; ok {
 		return ReplicaRoleVoter
 	}
@@ -119,56 +141,91 @@ func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
 //
 // A message left without an entry goes on: a leader that a proposal does not
 // wake from quiesce would leave the member that forwarded it to campaign.
-func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto.Message, peer *x509.Certificate) {
+func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto.Message, peer transport.PeerAuth) {
 	if len(msg.Entries) == 0 {
 		return
 	}
 	asked := ForwardedEntry{
 		ShardID:   msg.ShardID,
 		ReplicaID: msg.From,
-		Role:      forwarderRole(node.Peer().GetMembership(), msg.From),
-		Peer:      peer,
+		Role:      forwarderRole(node.Peer().GetMembership(), msg.From, peer.Identity),
+		Peer:      peer.Certificate,
 	}
-	var kept []proto.Entry // set once an entry is refused
-	refused := false
-	for i := range msg.Entries {
-		err := h.askEntry(asked, &msg.Entries[i])
-		if err == nil {
-			if refused {
-				kept = append(kept, msg.Entries[i])
-			}
-			continue
-		}
-		if !refused {
-			refused = true
-			kept = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
-		}
+	refusals := h.askEntries(asked, msg.Entries)
+	if len(refusals) == 0 {
+		return
+	}
+	kept := make([]proto.Entry, 0, len(msg.Entries)-len(refusals))
+	next := 0 // the first entry not yet kept or refused
+	for _, r := range refusals {
+		kept = append(kept, msg.Entries[next:r.index]...)
+		next = r.index + 1
 		h.warnDrop("rejected forwarded entry: "+unauthorizedDropDescriptions[dropRefusedEntry],
 			"shard", msg.ShardID,
 			"from", msg.From,
 			"role", asked.Role,
 			"reason", dropRefusedEntry,
-			"error", err,
+			"error", r.err,
 		)
 		h.countUnauthorizedDrop(msg.ShardID, msg.From, dropRefusedEntry)
 	}
-	if refused {
-		msg.Entries = kept
-	}
+	msg.Entries = append(kept, msg.Entries[next:]...)
+}
+
+// entryRefusal is a refused entry of a message, by its index there.
+type entryRefusal struct {
+	index int
+	err   error
+}
+
+// askEntries asks the Entry check about each of entries, one after the other,
+// for the sender asked names, and returns the refusals in the entries' order.
+//
+// The check runs on a helper goroutine while this one waits: a check that calls
+// runtime.Goexit ends the goroutine it runs on, and the caller's is the one that
+// receives from the peer. One helper serves all entries, and only such a check
+// makes RunEach start another.
+func (h *hostMessageHandler) askEntries(asked ForwardedEntry, entries []proto.Entry) []entryRefusal {
+	var refusals []entryRefusal
+	supervise.RunEach(len(entries), func(i int) {
+		err := errEntryCheckNoReturn // stands when askEntry does not return
+		defer func() {
+			if err != nil {
+				refusals = append(refusals, entryRefusal{index: i, err: err})
+			}
+		}()
+		err = h.askEntry(asked, &entries[i])
+	})
+	return refusals
 }
 
 // askEntry asks the Entry check about e, for the sender asked names. A check
-// that panics refuses.
+// that panics refuses, whatever it panicked with: recover returns nil for
+// panic(nil) in a program that runs with GODEBUG=panicnil=1. After a
+// runtime.Goexit in the check, askEntry does not return.
 func (h *hostMessageHandler) askEntry(asked ForwardedEntry, e *proto.Entry) (err error) {
 	kind, ok := forwardedEntryKind(e)
 	if !ok {
 		return errForwardedEntryType
 	}
 	asked.Kind, asked.Command = kind, e.Cmd
+	normalReturn := false
 	defer func() {
-		if r := recover(); r != nil {
+		r, abnormal := supervise.ClassifyExit(recover(), normalReturn)
+		switch {
+		case !abnormal:
+		case r == any(supervise.ErrGoexit):
+			// recover returned nil, which does not tell the two apart.
+			err = errEntryCheckNoReturn
+		default:
 			err = fmt.Errorf("the entry check panicked: %v", r)
 		}
 	}()
-	return h.admitEntry(asked)
+	if err = h.admitEntry(asked); err != nil {
+		// Error is the embedder's code too, so it is called here and not by
+		// the log on the goroutine that receives.
+		err = errors.New(err.Error())
+	}
+	normalReturn = true
+	return err
 }

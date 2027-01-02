@@ -233,6 +233,8 @@ type hostOptions struct {
 	// set only by WithPeerAuthenticator, in the same way.
 	peerAuthenticator    transport.PeerAuthenticator
 	peerAuthenticatorSet bool
+	// memberAdmission holds the checks set by WithMemberAdmission.
+	memberAdmission MemberAdmission
 }
 
 // HostOption configures optional Host dependencies.
@@ -470,6 +472,24 @@ func WithPeerAuthenticator(a PeerAuthenticator) HostOption {
 	return func(o *hostOptions) {
 		o.peerAuthenticator = a
 		o.peerAuthenticatorSet = true
+	}
+}
+
+// WithMemberAdmission sets the host's checks of what the authenticated members
+// of its shards send it. The library lets every member, an observer included,
+// forward a command or a membership change; a host whose embedder trusts its
+// members differently refuses here what one of them may not send. A check runs
+// after the sender's node identity is verified and before any replica of this
+// host takes what was sent. Each refusal is counted by
+// IncUnauthorizedMessageDropped under the reason refused_entry.
+//
+// The checks are set once, for every shard of the host. Set the same ones on
+// every host of a shard: an entry is refused by the first host that receives
+// it, and a host without the check passes it on under its own replica ID. A
+// MemberAdmission with no check set is the same as no option.
+func WithMemberAdmission(a MemberAdmission) HostOption {
+	return func(o *hostOptions) {
+		o.memberAdmission = a
 	}
 }
 
@@ -4748,7 +4768,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		// Both are wired after creation below. The transport is started
 		// last (after all wiring) so no messages arrive before the
 		// handler's engine and host fields are fully initialized.
-		msgHandler = &hostMessageHandler{}
+		msgHandler = &hostMessageHandler{admitEntry: options.memberAdmission.Entry}
 		// Outbound traffic is held to the identity membership binds to the
 		// replica it is for, as inbound senders are (see replicaIdentity).
 		trCfg.ReplicaIdentity = msgHandler.replicaIdentity

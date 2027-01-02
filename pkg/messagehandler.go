@@ -677,7 +677,7 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 	// The embedder's check comes last: it is told who the sender is, so the
 	// binding above must have proved it.
 	if h.admitEntry != nil && msg.Type == proto.Propose {
-		h.admitForwardedEntries(node, msg, peer.Certificate)
+		h.admitForwardedEntries(node, msg, peer)
 	}
 	return true
 }
