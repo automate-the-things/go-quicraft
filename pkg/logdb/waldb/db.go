@@ -4192,7 +4192,7 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 	settled := false
 	defer func() {
 		if !settled {
-			db.stopUnsettledBatch(&checkpoints, &pending)
+			db.stopUnsettledBatch(&pending)
 		}
 	}()
 	err := db.writeBatchLocked(updates, &checkpoints, &pending)
@@ -4210,19 +4210,11 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 // stopUnsettledBatch stops the DB for a SaveState batch that ended by a panic
 // or by runtime.Goexit, and keeps the seal epochs of its staged records, as
 // after a failed sync (commitPendingEpochs). It truncates nothing and recovers
-// nothing. A batch without a checkpoint has written no record. The caller
-// holds every touched shard's mu.
-func (db *DB) stopUnsettledBatch(
-	checkpoints *[DefaultShardCount]shardCheckpoint,
-	pending *[DefaultShardCount]pendingMemUpdates,
-) {
-	for i := range checkpoints {
-		if checkpoints[i].valid {
-			db.commitPendingEpochs(pending)
-			db.poison(errWriteDidNotReturn)
-			return
-		}
-	}
+// nothing. A batch that had written no record stops it too: the first segment
+// of a shard may be half created. The caller holds every touched shard's mu.
+func (db *DB) stopUnsettledBatch(pending *[DefaultShardCount]pendingMemUpdates) {
+	db.commitPendingEpochs(pending)
+	db.poison(errWriteDidNotReturn)
 }
 
 // writeBatchLocked writes, syncs and commits a validated SaveState batch, or
@@ -4993,9 +4985,14 @@ func (s *walShard) writeEntryChunk(key nodeKey, shardID, replicaID uint64, entri
 // captures the segment position the write starts from. Paired with
 // DB.rollbackStandalone it gives SaveSnapshot/RemoveEntriesTo/SaveBootstrap
 // the same "a failed write leaves nothing durable" guarantee SaveState has.
+// The creation of the segment has the guard of a write (stopUnlessSettled).
 // The caller must hold s.mu.
 func captureShardCheckpoint(s *walShard, cp *shardCheckpoint) error {
-	if err := s.ensureActiveSegment(); err != nil {
+	settled := false
+	defer s.stopUnlessSettled(&settled, nil)
+	err := s.ensureActiveSegment()
+	settled = true
+	if err != nil {
 		return err
 	}
 	return captureCheckpointAfterEnsure(s, cp)
