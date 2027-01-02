@@ -842,8 +842,11 @@ func (l *raftLog) matchTerm(index, term uint64) bool {
 // firstIndexOfTerm returns the first log index that has the given term.
 // Uses binary search over the monotonically non-decreasing term sequence
 // to find the earliest entry with the specified term in O(log N) time.
-// If no entry with the given term exists or the term lookup encounters
-// an error (e.g., compacted entries), it returns 0.
+// It returns 0 if the log is empty, or if the final candidate has another
+// term or cannot be read. An entry that cannot be read during the search is
+// skipped with all entries below it, and the search goes on above it. After
+// such a skip the result can be a later index of the term, or 0 although the
+// term is in the log; for 0 the caller sends the rejected index as its hint.
 // This is used for fast log backtracking (Raft Section 5.3) so the leader
 // can skip entire conflicting terms rather than one index per round-trip.
 func (l *raftLog) firstIndexOfTerm(targetTerm uint64) uint64 {
@@ -882,8 +885,11 @@ func (l *raftLog) firstIndexOfTerm(targetTerm uint64) uint64 {
 // lastIndexOfTerm returns the last log index that has the given term.
 // Uses binary search over the monotonically non-decreasing term sequence
 // to find the latest entry with the specified term in O(log N) time.
-// If no entry with the given term exists or the term lookup encounters
-// an error, it returns 0.
+// It returns 0 if the log is empty, or if the final candidate has another
+// term or cannot be read. An entry that cannot be read during the search is
+// skipped with all entries above it, and the search goes on below it. After
+// such a skip the result can be an earlier index of the term, or 0 although
+// the term is in the log; for 0 the leader uses the follower's hint index.
 // This is used for fast log backtracking (Raft Section 5.3) on the leader
 // side to find where its entries at the conflicting term end.
 func (l *raftLog) lastIndexOfTerm(targetTerm uint64) uint64 {
