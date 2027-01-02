@@ -512,14 +512,22 @@ func IsNotLeaderRejection(err error) bool {
 }
 
 // proposalRefusal is the Retryable of Try and ToLeader: the not-leader
-// rejection, or ErrTransferInProgress. The package doc says why a leadership
-// transfer is a reason to ask again. The leader gives the second one before the
-// entry enters its log, so the retry cannot apply the command twice.
+// rejection, or the ErrTransferInProgress of a leader that refused the command.
+// The package doc says why a leadership transfer is a reason to ask again.
+//
+// The two differ when the command may already be applied
+// (quicraft.MaybeApplied). A leader refuses with ErrTransferInProgress before
+// the entry enters its log, so an ErrTransferInProgress in that form is no
+// refusal: it comes from somewhere else, such as the state machine that ran the
+// command, and it reaches the caller. A not-leader rejection in that form is
+// retried on purpose, so that retry can apply the command twice; Try says why
+// the suites accept it.
 //
 // Deliberately NARROW: every other error is a real result and must reach the
 // test.
 func proposalRefusal(err error) bool {
-	return IsNotLeaderRejection(err) || errors.Is(err, quicraft.ErrTransferInProgress)
+	return IsNotLeaderRejection(err) ||
+		(errors.Is(err, quicraft.ErrTransferInProgress) && !quicraft.MaybeApplied(err))
 }
 
 // readRefusal is the Retryable of the re-resolving read loops, TryRead and
