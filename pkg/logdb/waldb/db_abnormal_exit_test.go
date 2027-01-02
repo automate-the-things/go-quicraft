@@ -400,6 +400,75 @@ func TestSaveState_UnfinishedRollbackLeavesNoRecord(t *testing.T) {
 	}
 }
 
+// TestSaveState_UnfinishedRollbackOfFirstShardLeavesNoRecord fails a batch over
+// two shards and ends the rollback of the first one in its truncation, so that
+// the rollback of the second one never begins. Close runs on what is left, and
+// a reopened store holds no record of the batch on either shard.
+func TestSaveState_UnfinishedRollbackOfFirstShardLeavesNoRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cmdLen int   // of the last entry of the second shard
+		room   int64 // in the segment of the second shard; 0: all of it
+	}{
+		{"records in the open block", 16, 0},
+		{"records in the file", 3000, 0},
+		{"records in two segments", 3000, 400},
+	} {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(tc.name+"/"+exit.String(), func(t *testing.T) {
+				trip := &tripOnce{exit: exit}
+				dir := t.TempDir()
+				db := openReplacedDB(t, dir)
+				defer func() { _ = db.Close() }()
+				for _, shardID := range []uint64{1, 2} {
+					if err := db.SaveEntries(shardID, 1, abnormalEntries(1, abnormalAcked, 1000)); err != nil {
+						t.Fatalf("SaveEntries: %v", err)
+					}
+				}
+				if tc.room != 0 {
+					limitSegment(db, 2, tc.room)
+				}
+				first := db.getShard(2).activeSegmentID
+				f := hookSegment(db, 1)
+				var failed bool
+				f.writeAt = func() error {
+					if failed {
+						return nil
+					}
+					failed = true
+					return errAbnormalFault
+				}
+				f.truncate = func() error { trip.trip(); return nil }
+
+				runWriteAbnormal(t, db, abnormalWrite{name: "SaveState", run: func(db *DB) error {
+					return db.SaveState([]logdb.Update{
+						{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+						{ShardID: 2, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+						{ShardID: 2, ReplicaID: 1, Entries: abnormalEntries(7, 7, tc.cmdLen)},
+						{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(7, 7, 3000)},
+					})
+				}}, trip)
+				if rotated := db.getShard(2).activeSegmentID != first; rotated != (tc.room != 0) {
+					t.Fatalf("the batch rotated the second shard: %v, want %v", rotated, tc.room != 0)
+				}
+				if !db.poisoned.Load() {
+					t.Error("the store still takes writes")
+				}
+				runAbnormal(t, "Close", func() { _ = db.Close() })
+
+				reopened := openReplacedDB(t, dir)
+				defer func() { _ = reopened.Close() }()
+				for _, shardID := range []uint64{1, 2} {
+					if _, last, err := reopened.EntryRange(shardID, 1); err != nil || last != abnormalAcked {
+						t.Errorf("shard %d: last entry after the reopen = %d, %v; want %d, nil", shardID, last, err, abnormalAcked)
+					}
+					checkEntries(t, reopened, shardID, abnormalAcked)
+				}
+			})
+		}
+	}
+}
+
 // TestSaveState_AbnormalExitOfStopLogCall fails the sync of a batch that
 // touches one shard or two and ends the log call of the stop abnormally. The
 // exit reaches the goroutine that called SaveState, which waits for nothing.
