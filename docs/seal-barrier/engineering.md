@@ -472,8 +472,8 @@ frame whose byte differs from the AEAD of its epoch is refused with
 `ErrDecryptionFailed`. The algorithm is also an HKDF domain separator. Nothing in
 the WAL or a snapshot names it in a form a reader can act on. `Initialize`
 records the choice in `SealedRootKey.Algorithm` and, by name and epoch, in
-`SealedRootKey.Parameters`. Today every epoch of a barrier has the same
-algorithms, because nothing changes them after `Initialize`.
+`SealedRootKey.Parameters`. Every epoch of a barrier has the same AEAD; its key
+derivation can change [from one epoch to the next](#the-configured-kdf-and-mac).
 
 **An unset `BarrierConfig.Algorithm` follows the data.** A new barrier uses
 AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
@@ -482,7 +482,8 @@ that differs from the record is refused by `SetSealedRootKey` with
 "unrecorded": an `HKDFV2` blob loads under the configured algorithm, and is
 refused with `ErrUnsupportedAlgorithm` when none is configured. An `HKDFV3` blob
 is refused, because its record names an algorithm. `StampSealedStateMAC` writes
-the barrier's algorithm into an `HKDFV2` blob that records none.
+the barrier's algorithm into an `HKDFV2` blob that records none only when the
+barrier's own sealed root key records one.
 
 The marker of the strategy `none` never records an algorithm and is the one
 exception: it loads with none configured. `SealedRootKey.Strategy` is not
@@ -515,8 +516,8 @@ Names are matched exactly against closed lists in the build:
 | Field | Names |
 |---|---|
 | `aead` | `SymmetricAlgorithm.String()` of an algorithm of the build |
-| `kdf` | `HKDF-SHA-256` |
-| `mac` | `HMAC-SHA-256` |
+| `kdf` | `HKDF-SHA-256`, `HKDF-SHA-384`, `HKDF-SHA-512` |
+| `mac` | `HMAC-SHA-256`, `HMAC-SHA-384`, `HMAC-SHA-512` |
 
 `SetSealedRootKey` checks the record before the strategy, the `AEADProvider` or
 a derivation is called:
@@ -543,6 +544,34 @@ changed name never verifies, and no epoch key is derived from it.
 The marker of the strategy `none` has no record: it holds no key, and it keeps
 `HKDFV2`.
 
+### The configured KDF and MAC
+
+`BarrierConfig.KDF` and `BarrierConfig.MAC` take a name of the table above. Every
+build has all of them, a FIPS build included. Unset means the recorded name, and
+`HKDF-SHA-256` and `HMAC-SHA-256` for a new barrier. `Validate`, and so
+`NewBarrier`, refuses another name with `*UnsupportedParameterError`.
+
+| Field | Used from | Until then |
+|---|---|---|
+| `KDF` | the next epoch: `Initialize`, `Rotate`, and the rotation `Unseal` makes after a restart | every epoch that exists keeps the name of its entry, and its key keeps its bytes |
+| `MAC` | the next write of the sealed root key by the barrier: `Initialize`, the claim of an `Unseal`, a rotation, a purge, or a live reload that carries the claim | the blob is verified with the MAC it names |
+
+Neither field refuses a start. A directory written with either reads back under
+default settings, which keep the recorded names; to return to the defaults, set
+them by name. Without a `StatePersister` a loaded barrier writes nothing, so both
+fields have no effect on it.
+
+Nor do they have one while a blob keeps the form `HKDFV2`, which has no place for
+the names. `writeFormLocked` decides both with the form: it takes the names only
+when it writes `HKDFV3`, and a rotation derives the new epoch's key with the
+algorithms it returns. A key is thus never derived with a name its blob does not
+record. The marker of the strategy `none` leaves the barrier with the default names.
+
+`state_mac.kdf`, the derivation of the MAC's key, takes the configured `KDF` in
+the write that creates the next epoch. A failed write changes no name.
+`StampSealedStateMAC` fills in and accepts the names the barrier holds, not the
+configured ones.
+
 ### HKDF info layout
 
 | Version | Length | Layout |
@@ -558,6 +587,9 @@ DEK, and ChaCha20-Poly1305 and AES-256-GCM share a key outright, so the
 unauthenticated `algID` header byte could select a key that is a prefix of
 another. The suffix makes an algorithm change yield unrelated keys.
 
+The layout is the same for every `kdf` name. HKDF runs on the hash the epoch's
+entry names, so two names give unrelated keys.
+
 The two versions differ in the sealed root key, not in the derivation: `HKDFV3`
 has the record of algorithms and `HKDFV2` has none. An epoch's key has the same
 bytes under both, so data written before the record existed stays readable.
@@ -565,6 +597,18 @@ bytes under both, so data written before the record existed stays readable.
 The write that claims the load generation turns `HKDFV2` into `HKDFV3`. Only an
 unseal that gives the barrier a software epoch key makes that claim, and it
 writes only with a `StatePersister`. A delegated unseal keeps the form it read.
+
+One rule, `writesCurrentFormLocked`, decides the form for every writer: the
+claim, a rotation, a purge and a live reload that carries the claim on. A blob in
+`HKDFV3` stays in it. An `HKDFV2` blob takes the new form only with a
+`StatePersister`, on a barrier that is not delegated, and when an `Algorithm` is
+recorded. An `Algorithm` of 0 is not proven by an unseal: the root key opens
+under any configured algorithm, and only a frame shows a wrong one. A record of
+the configured algorithm would then refuse the right one, so the blob keeps its
+form and its 0.
+
+A live reload of the claimed load generation in `HKDFV2` carries the claim on, as
+one of a lower generation does, so that the next write has the claimed form.
 
 `Initialize` stamps `HKDFV3`, except in the marker of the strategy `none`. `SetSealedRootKey` rejects a value that is neither
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
@@ -631,12 +675,12 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of an epoch whose cipher the barrier holds and the blob still names; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
 | `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier, or names one for which the barrier has neither a record nor a cipher |
-| `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
+| `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have, or the configuration such a KDF or MAC; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
 | `ErrPlaintextTooLarge` | frame exceeds the algorithm's maximum message size |
 | `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently, and so does a live reload of a blob below the barrier's claim |
-| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not as long as the MAC it names (32 bytes for HMAC-SHA-256), or one that does not verify |
+| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not as long as the MAC it names (32, 48 or 64 bytes), or one that does not verify |
 | `ErrSealedEpochRollback` | blob `Epoch` below the effective floor |
 | `ErrTooManyKnownEpochs` | `KnownEpochs` exceeds `MaxKnownEpochs` |
 | `ErrKnownEpochAboveCurrent` | `KnownEpochs` names an epoch above `Epoch` |
@@ -692,7 +736,8 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
 - **A `StateMAC` that is missing or has the wrong length** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
-  The length is that of the MAC the blob names: 32 bytes for HMAC-SHA-256.
+  The length is that of the MAC the blob names: 32 bytes for HMAC-SHA-256, 48 for
+  HMAC-SHA-384 and 64 for HMAC-SHA-512.
   A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
   the tag; an unsealed one checks it before it adopts anything and refuses a
   blob without a tag of that length, before it opens the root key, with
@@ -720,6 +765,8 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
+| `KDF` | `string` | unset: `HKDF-SHA-256` for a new barrier, the recorded name for a loaded one | the derivation of epoch keys, from the next epoch on; no effect while the sealed root key is `HKDFV2`. See [§2](#the-configured-kdf-and-mac) |
+| `MAC` | `string` | unset: `HMAC-SHA-256` for a new barrier, the recorded name for a loaded one | the MAC over the sealed root key, from its next write on; no effect while the sealed root key is `HKDFV2`. See [§2](#the-configured-kdf-and-mac) |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |

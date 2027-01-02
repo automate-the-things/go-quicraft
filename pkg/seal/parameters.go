@@ -16,6 +16,7 @@ package seal
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
 	"fmt"
 	"hash"
 	"slices"
@@ -61,7 +62,11 @@ type MACParameters struct {
 
 const (
 	kdfNameHKDFSHA256 = "HKDF-SHA-256"
+	kdfNameHKDFSHA384 = "HKDF-SHA-384"
+	kdfNameHKDFSHA512 = "HKDF-SHA-512"
 	macNameHMACSHA256 = "HMAC-SHA-256"
+	macNameHMACSHA384 = "HMAC-SHA-384"
+	macNameHMACSHA512 = "HMAC-SHA-512"
 )
 
 // The values of UnsupportedParameterError.Kind.
@@ -83,15 +88,39 @@ type keyDerivation struct {
 }
 
 // keyDerivations and stateMACs are the closed lists a recorded name selects
-// from. Nothing outside them can be reached by a sealed root key.
+// from. Nothing outside them can be reached by a sealed root key. Every build has
+// all of them: FIPS 140 approves each.
 var (
 	keyDerivations = map[string]keyDerivation{
 		kdfNameHKDFSHA256: {hash: sha256.New, epochKey: deriveDEK},
+		kdfNameHKDFSHA384: {hash: sha512.New384, epochKey: epochKeyWith(sha512.New384)},
+		kdfNameHKDFSHA512: {hash: sha512.New, epochKey: epochKeyWith(sha512.New)},
 	}
 	stateMACs = map[string]func() hash.Hash{
 		macNameHMACSHA256: sha256.New,
+		macNameHMACSHA384: sha512.New384,
+		macNameHMACSHA512: sha512.New,
 	}
 )
+
+// epochKeyWith returns deriveDEK with the hash h in place of SHA-256.
+func epochKeyWith(h func() hash.Hash) epochKeyDerivation {
+	return func(rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAlgorithm, version HKDFVersion) ([]byte, error) {
+		return deriveEpochKey(h, rootKey, salt, deploymentID, epoch, alg, version)
+	}
+}
+
+// checkParameterNames refuses a configured name the build does not have with an
+// *UnsupportedParameterError. An empty name is an unset one.
+func checkParameterNames(kdf, mac string) error {
+	if _, ok := keyDerivations[kdf]; !ok && kdf != "" {
+		return &UnsupportedParameterError{Kind: parameterKindKDF, Name: kdf}
+	}
+	if _, ok := stateMACs[mac]; !ok && mac != "" {
+		return &UnsupportedParameterError{Kind: parameterKindMAC, Name: mac}
+	}
+	return nil
+}
 
 // epochAlgorithms is an entry of Parameters.Epochs with its names resolved.
 type epochAlgorithms struct {
@@ -118,6 +147,47 @@ func defaultParameters(alg SymmetricAlgorithm, from uint64) *sealAlgorithms {
 		}},
 		stateMAC: MACParameters{MAC: macNameHMACSHA256, KDF: kdfNameHKDFSHA256},
 	}
+}
+
+// withKDF returns a with the key derivation kdf for the epoch from, which is not
+// below the last entry, and those after it. The key of the state MAC takes it in
+// the same write. Earlier epochs keep theirs. An empty name, which is an unset
+// BarrierConfig.KDF, changes nothing; Validate has checked every other one.
+func (a *sealAlgorithms) withKDF(kdf string, from uint64) *sealAlgorithms {
+	if kdf == "" {
+		return a
+	}
+	next := &sealAlgorithms{epochs: slices.Clone(a.epochs), stateMAC: MACParameters{MAC: a.stateMAC.MAC, KDF: kdf}}
+	e := next.epochs[len(next.epochs)-1]
+	if e.KDF == kdf {
+		return next
+	}
+	if e.From == from { // a new barrier: no epoch has the default yet
+		next.epochs = next.epochs[:len(next.epochs)-1]
+	}
+	e.From, e.KDF, e.deriveKey = from, kdf, keyDerivations[kdf].epochKey
+	next.epochs = append(next.epochs, e)
+	return next
+}
+
+// withEpochOf returns a with the algorithms other has for epoch, which is above
+// every epoch a has an entry for, and those after it. Earlier epochs keep theirs.
+func (a *sealAlgorithms) withEpochOf(other *sealAlgorithms, epoch uint64) *sealAlgorithms {
+	e, ok := other.at(epoch)
+	if !ok || a.sameAt(epoch, other) {
+		return a
+	}
+	e.From = epoch
+	return &sealAlgorithms{epochs: append(slices.Clone(a.epochs), e), stateMAC: a.stateMAC}
+}
+
+// withMAC returns a with the state MAC mac. An empty name, which is an unset
+// BarrierConfig.MAC, keeps the recorded one; Validate has checked every other.
+func (a *sealAlgorithms) withMAC(mac string) *sealAlgorithms {
+	if mac == "" || mac == a.stateMAC.MAC {
+		return a
+	}
+	return &sealAlgorithms{epochs: a.epochs, stateMAC: MACParameters{MAC: mac, KDF: a.stateMAC.KDF}}
 }
 
 // resolveParameters looks every name of p up in the build's closed lists. The
@@ -265,12 +335,52 @@ func (p *Parameters) equal(q *Parameters) bool {
 	return p.StateMAC == q.StateMAC && slices.Equal(p.Epochs, q.Epochs)
 }
 
-// sameParameters reports whether loaded names the algorithms claimed names.
-// loaded may be the earlier form of claimed: an unseal writes the record
-// together with its claim, so the state from before the claim has none.
+// sameButMAC reports whether p and q hold the same record apart from the name of
+// the state MAC.
+func (p *Parameters) sameButMAC(q *Parameters) bool {
+	if p == nil || q == nil {
+		return p == q
+	}
+	other := *q
+	other.StateMAC.MAC = p.StateMAC.MAC
+	return p.equal(&other)
+}
+
+// sameFor reports whether p and q name the same state MAC and, for every known
+// epoch, the same algorithms. Where an entry starts is not compared. The entries of
+// both must be in ascending order.
+func (p *Parameters) sameFor(known []uint64, q *Parameters) bool {
+	if p == nil || q == nil || p.StateMAC != q.StateMAC || len(p.Epochs) == 0 || len(q.Epochs) == 0 {
+		return false
+	}
+	i, j := 0, 0
+	for _, epoch := range slices.Sorted(slices.Values(known)) {
+		i, j = entryFor(p.Epochs, i, epoch), entryFor(q.Epochs, j, epoch)
+		x, y := p.Epochs[i], q.Epochs[j]
+		if x.From > epoch || y.From > epoch || x.AEAD != y.AEAD || x.KDF != y.KDF {
+			return false
+		}
+	}
+	return true
+}
+
+// entryFor returns the index of the entry that holds for epoch, searching up
+// from entry i.
+func entryFor(entries []EpochParameters, i int, epoch uint64) int {
+	for i+1 < len(entries) && entries[i+1].From <= epoch {
+		i++
+	}
+	return i
+}
+
+// sameParameters reports whether loaded names the algorithms claimed names for
+// every epoch and for the key of the state MAC. The state MAC itself may differ: the
+// write of a claim takes the configured one. loaded may also be the earlier form of claimed: an unseal
+// writes the record together with its claim, so the state from before the claim
+// has none.
 func sameParameters(loaded, claimed *SealedRootKey) bool {
 	if loaded.HKDFVersion == claimed.HKDFVersion {
-		return loaded.Algorithm == claimed.Algorithm && loaded.Parameters.equal(claimed.Parameters)
+		return loaded.Algorithm == claimed.Algorithm && loaded.Parameters.sameButMAC(claimed.Parameters)
 	}
 	if loaded.HKDFVersion != HKDFV2 || claimed.HKDFVersion != HKDFV3 || loaded.Parameters != nil || len(loaded.KnownEpochs) == 0 {
 		return false
@@ -279,7 +389,7 @@ func sameParameters(loaded, claimed *SealedRootKey) bool {
 	if loaded.Algorithm != 0 && loaded.Algorithm != claimed.Algorithm {
 		return false
 	}
-	return defaultParameters(claimed.Algorithm, slices.Min(loaded.KnownEpochs)).record().equal(claimed.Parameters)
+	return defaultParameters(claimed.Algorithm, slices.Min(loaded.KnownEpochs)).record().sameButMAC(claimed.Parameters)
 }
 
 // stateMACSize returns the length the StateMAC of s must have: that of the MAC
