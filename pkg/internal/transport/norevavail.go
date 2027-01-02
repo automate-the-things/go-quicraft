@@ -5,7 +5,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/binary"
 	"net"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/cryptobyte"
 	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
@@ -219,8 +223,10 @@ func isEDIPartyName(name cryptobyte.String) bool {
 }
 
 // isDirectoryString reports whether der is one DirectoryString (RFC 5280
-// Section 4.1.2.4). Its type asks for at least one character. Which characters
-// there are is not checked.
+// Section 4.1.2.4). Its type asks for at least one character, and its contents
+// must be in the encoding of that type. The contents of a teletexString are not
+// checked: issuers use more than one character set in it, Latin-1 among them, so
+// no check holds for all of them.
 func isDirectoryString(der cryptobyte.String) bool {
 	var text cryptobyte.String
 	var tag cryptobyte_asn1.Tag
@@ -228,14 +234,53 @@ func isDirectoryString(der cryptobyte.String) bool {
 		return false
 	}
 	switch tag {
-	case cryptobyte_asn1.T61String, // teletexString
-		cryptobyte_asn1.PrintableString,
-		cryptobyte_asn1.Tag(28), // universalString
-		cryptobyte_asn1.UTF8String,
-		cryptobyte_asn1.Tag(asn1.TagBMPString):
+	case cryptobyte_asn1.T61String: // teletexString
 		return true
+	case cryptobyte_asn1.PrintableString:
+		return isPrintableString(text)
+	case cryptobyte_asn1.Tag(28): // universalString
+		return isUniversalString(text)
+	case cryptobyte_asn1.UTF8String:
+		return utf8.Valid(text)
+	case cryptobyte_asn1.Tag(asn1.TagBMPString):
+		return isBMPString(text)
 	}
 	return false
+}
+
+// isPrintableString reports whether content has only characters of a
+// PrintableString (X.680 Section 41.4). It also accepts '*' and '&', which are
+// not in that set: certificates in use have them, and crypto/x509 accepts both.
+func isPrintableString(content []byte) bool {
+	for _, b := range content {
+		letterOrDigit := 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9'
+		if !letterOrDigit && strings.IndexByte(" '()+,-./:=?*&", b) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// isUniversalString reports whether content is a row of code points of four
+// bytes each, none of them a surrogate.
+func isUniversalString(content []byte) bool {
+	for ; len(content) >= 4; content = content[4:] {
+		if point := binary.BigEndian.Uint32(content); point > utf8.MaxRune || !utf8.ValidRune(rune(point)) {
+			return false
+		}
+	}
+	return len(content) == 0
+}
+
+// isBMPString reports whether content is a row of code points of two bytes
+// each, none of them a surrogate.
+func isBMPString(content []byte) bool {
+	for ; len(content) >= 2; content = content[2:] {
+		if utf16.IsSurrogate(rune(binary.BigEndian.Uint16(content))) {
+			return false
+		}
+	}
+	return len(content) == 0
 }
 
 // readOID reads one object identifier and reports whether there was one that is
