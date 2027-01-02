@@ -1029,15 +1029,17 @@ func TestRecoveryRedrive_HeldWriteReleasedDuringRecovery(t *testing.T) {
 }
 
 // blockingSaveLogDB keeps every SaveState from returning until release is
-// closed. entered receives once the save has started.
+// closed. entered is closed by the first save, so a repeated one does not wait
+// for a reader of it.
 type blockingSaveLogDB struct {
 	logdb.LogDB
-	entered chan struct{}
-	release chan struct{}
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
 }
 
 func (db *blockingSaveLogDB) SaveState(updates []logdb.Update) error {
-	db.entered <- struct{}{}
+	db.enteredOnce.Do(func() { close(db.entered) })
 	<-db.release
 	return db.LogDB.SaveState(updates)
 }
@@ -1053,7 +1055,7 @@ func TestRecoveryRedrive_WaitsForWriteInProgress(t *testing.T) {
 	h, item := newPendingWriteFixture(t, f)
 	db := &blockingSaveLogDB{
 		LogDB:   h.hold.ldb,
-		entered: make(chan struct{}, 1),
+		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
 	h.hold.cw.logdb = db
