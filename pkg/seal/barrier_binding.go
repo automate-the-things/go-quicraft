@@ -16,9 +16,11 @@ package seal
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
-	"slices"
+	"reflect"
+	"sync"
 
 	"github.com/jeremyhahn/go-enclave"
 )
@@ -169,7 +171,7 @@ func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) Cont
 func loggedProbeError(err error) error {
 	if e, ok := err.(*AADBindingProbeError); ok && e != nil {
 		if _, ok := e.Err.(slog.LogValuer); ok {
-			return &AADBindingProbeError{Stage: e.Stage, Err: &loggedCause{err: e.Err}}
+			return &AADBindingProbeError{Stage: e.Stage, Err: newLoggedCause(e.Err)}
 		}
 	}
 	return err
@@ -178,27 +180,213 @@ func loggedProbeError(err error) error {
 // loggedCause is a cause inside an error that a log record holds. slog resolves
 // the LogValue method of the outermost value only, so the text of a loggedCause
 // is that form of err, with the members of a group resolved too. It unwraps to
-// err, so errors.As finds err by its type.
-type loggedCause struct{ err error }
+// err, so errors.As finds err by its type. One log record holds a loggedCause, and
+// every output of the record gets the same text.
+type loggedCause struct {
+	err error
+	// text makes the text at its first call and keeps it. A panic is kept too:
+	// every call panics with the same value.
+	text func() string
+}
+
+// newLoggedCause returns a loggedCause of err without a call to err.
+func newLoggedCause(err error) *loggedCause {
+	return &loggedCause{err: err, text: sync.OnceValue(func() string {
+		return loggedText(slog.AnyValue(err))
+	})}
+}
 
 // Error returns the logged form of the cause.
 func (e *loggedCause) Error() string {
-	return resolveMembers(slog.AnyValue(e.err)).String()
+	return e.text()
 }
 
-// resolveMembers resolves v and, when that is a group, its members to any depth,
-// as the handlers of slog do. The group the cause returned stays as it is.
-func resolveMembers(v slog.Value) slog.Value {
-	v = v.Resolve()
+// maxLogValues is how many LogValue methods loggedText calls along one path into
+// a value, as many as slog calls for one value.
+const maxLogValues = 100
+
+// maxLogValuesAfterCut is how many LogValue methods loggedText calls in all after
+// the first member it did not resolve further. Without it a form whose groups
+// branch would have too many paths to follow each to its limit.
+const maxLogValuesAfterCut = 1000
+
+// unresolvedText stands for a member that loggedText does not resolve further.
+const unresolvedText = "(logged form not resolved further)"
+
+// loggedText returns the text of v as slog.Value.String writes it, with v and,
+// when that is a group, its members resolved as the handlers of slog do. Groups
+// may be nested to any depth: the open groups are on a stack of their own, not on
+// that of the goroutine. unresolvedText stands in place of a member that leads
+// back to a value or group it is part of (see enter), that more than maxLogValues
+// LogValue calls lead to, or that is left when maxLogValuesAfterCut is used up.
+func loggedText(v slog.Value) string {
+	w := formWriter{path: make(map[any]struct{}), left: maxLogValuesAfterCut}
+	v, calls := w.resolve(v, 0)
 	if v.Kind() != slog.KindGroup {
-		return v
+		return v.String()
 	}
-	members := slices.Clone(v.Group())
-	for i := range members {
-		members[i].Value = resolveMembers(members[i].Value)
+	w.open(openGroup{members: v.Group(), calls: calls})
+	for len(w.groups) > 0 {
+		group := &w.groups[len(w.groups)-1]
+		if len(group.members) == 0 {
+			w.closeGroup()
+			continue
+		}
+		member := group.members[0]
+		group.members = group.members[1:]
+		start, entered := len(w.text), len(w.entered)
+		if group.written > 0 {
+			w.text = append(w.text, ' ')
+		}
+		group.written++
+
+		v, calls := w.resolve(member.Value, group.calls)
+		if v.Kind() == slog.KindGroup {
+			w.text = append(append(w.text, member.Key...), '=')
+			w.open(openGroup{members: v.Group(), calls: calls, start: start, entered: entered})
+			continue
+		}
+		w.text = fmt.Append(w.text, slog.Attr{Key: member.Key, Value: v})
+		w.leave(entered)
 	}
-	return slog.GroupValue(members...)
+	return string(w.text)
 }
+
+// formWriter is the state of one loggedText call.
+type formWriter struct {
+	text []byte
+	// groups holds the groups that are being written, the innermost last.
+	groups []openGroup
+	// path holds the identity of each value and group that is being resolved,
+	// and entered the same in the order they were met.
+	path    map[any]struct{}
+	entered []any
+	// cut is set once a member was not resolved further; left is how many
+	// LogValue calls may follow.
+	cut  bool
+	left int
+}
+
+// openGroup is a group that is being written.
+type openGroup struct {
+	members []slog.Attr // those still to write
+	written int         // how many members the text holds
+	calls   int         // how many LogValue calls led to the group
+	// start and entered are the lengths of the text and of the path before the
+	// member that is this group.
+	start, entered int
+}
+
+// open starts the text of group.
+func (w *formWriter) open(group openGroup) {
+	w.groups = append(w.groups, group)
+	w.text = append(w.text, '[')
+}
+
+// closeGroup ends the text of the innermost group. A member that is an empty
+// group is left out of the group around it, as slog.GroupValue does.
+func (w *formWriter) closeGroup() {
+	outer := len(w.groups) - 1
+	group := w.groups[outer]
+	w.groups = w.groups[:outer]
+	w.leave(group.entered)
+	if group.written == 0 && outer > 0 {
+		w.text = w.text[:group.start]
+		w.groups[outer-1].written--
+		return
+	}
+	w.text = append(w.text, ']')
+}
+
+// resolve calls the LogValue method of v, which calls LogValue calls led to, and
+// that of each result that has one. It returns the last result and the number of
+// calls that led to it. Each value it met is on the path then.
+func (w *formWriter) resolve(v slog.Value, calls int) (slog.Value, int) {
+	for v.Kind() == slog.KindLogValuer {
+		if !w.enter(v.Any()) || calls == maxLogValues || w.cut && w.left == 0 {
+			return w.unresolved(), calls
+		}
+		if w.cut {
+			w.left--
+		}
+		v = callLogValue(v.LogValuer())
+		calls++
+	}
+	if v.Kind() == slog.KindGroup {
+		if group := v.Group(); len(group) > 0 && !w.enter(groupIdentity{first: &group[0], size: len(group)}) {
+			return w.unresolved(), calls
+		}
+	}
+	return v, calls
+}
+
+// groupIdentity identifies a group by the array that holds its members. Two
+// groups of one array with the same length have the same members.
+type groupIdentity struct {
+	first *slog.Attr
+	size  int
+}
+
+// enter puts identity on the path. It reports false when it is there already. Only
+// a pointer, a channel and a groupIdentity tell one value from every other one. Two
+// values of another type may be equal and differ in their logged form, as 0.0 and
+// -0.0 do, and so may pointers to two variables of a type without a size. These
+// have the limit on calls only.
+func (w *formWriter) enter(identity any) bool {
+	if _, ok := identity.(groupIdentity); !ok {
+		switch t := reflect.TypeOf(identity); t.Kind() {
+		case reflect.Chan:
+		case reflect.Pointer:
+			if t.Elem().Size() == 0 {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	if _, ok := w.path[identity]; ok {
+		return false
+	}
+	w.path[identity] = struct{}{}
+	w.entered = append(w.entered, identity)
+	return true
+}
+
+// leave takes what was entered after the first kept identities off the path.
+func (w *formWriter) leave(kept int) {
+	for _, identity := range w.entered[kept:] {
+		delete(w.path, identity)
+	}
+	w.entered = w.entered[:kept]
+}
+
+// unresolved returns what stands for a member that is not resolved further.
+func (w *formWriter) unresolved() slog.Value {
+	w.cut = true
+	return slog.StringValue(unresolvedText)
+}
+
+// callLogValue calls the LogValue method of v once. A panic of the method gives
+// the error that slog makes of it.
+func callLogValue(v slog.LogValuer) slog.Value {
+	result := slog.AnyValue(singleLogValue{v}).Resolve()
+	if single, ok := result.Any().(singleResult); ok {
+		return single.value
+	}
+	return result
+}
+
+// singleLogValue is a slog.LogValuer that hides the result of another one in a
+// singleResult, so that slog does not resolve it further.
+type singleLogValue struct{ of slog.LogValuer }
+
+// LogValue returns the result of the other LogValue method in a singleResult.
+func (s singleLogValue) LogValue() slog.Value {
+	return slog.AnyValue(singleResult{s.of.LogValue()})
+}
+
+// singleResult holds the result of one LogValue call.
+type singleResult struct{ value slog.Value }
 
 // Unwrap returns the cause.
 func (e *loggedCause) Unwrap() error {

@@ -395,8 +395,11 @@ log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
 `ReadIndex`.
 
-A sealed replica refuses a snapshot transfer: it stores nothing of it, and the
-leader sends the snapshot again later. A replica that had already received and
+A sealed replica refuses a snapshot transfer that would write a new snapshot: it
+stores nothing of it, and the leader sends the snapshot again later. It accepts
+a transfer whose index is not above the snapshot it already recorded, because it
+uses the recorded snapshot and writes no new one. Neither case needs any action
+from you. A replica that had already received and
 recorded an encrypted snapshot when its barrier was sealed, but had not yet
 restored it, applies nothing above it until the unseal, then restores it by
 itself. That wait uses up none of the five recovery attempts, which still limit

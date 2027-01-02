@@ -157,10 +157,7 @@ func authenticatePeerOutbound(ctx context.Context, conn *quic.Conn, a PeerAuthen
 	if err := x.authenticate(auth, peerRequest); err != nil {
 		return err
 	}
-	if err := x.verify(auth); err != nil {
-		return err
-	}
-	return x.finish()
+	return x.finish(func() error { return x.verify(auth) })
 }
 
 // authenticatePeerInbound runs the acceptor's side of the second version on
@@ -201,7 +198,7 @@ func authenticatePeerInbound(ctx context.Context, conn *quic.Conn, a PeerAuthent
 	if err := x.authenticate(auth, peerRequest); err != nil {
 		return err
 	}
-	return x.finish()
+	return x.finish(nil)
 }
 
 // send writes one frame of the second version carrying msg, 1 to limit bytes.
