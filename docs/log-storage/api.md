@@ -250,7 +250,7 @@ func Open(dir string, opts ...Option) (*DB, error)
 | `WithMaxFileSize(n)` | segment rotation threshold, at most 4 GiB − 1 (`ErrInvalidMaxFileSize` above, or at 0 or less) and at least two blocks (`ErrSegmentTooSmallForEntry` below) | 64 MiB. Safe to change on a populated directory: recovery never reads it, so it only moves future rotations. |
 | `WithNoSync(true)` | skip every fsync and every directory sync | off. Tests and container benchmarks only. Nothing in such a segment is ever acknowledged, so recovery is always free to truncate it. |
 | `WithBarrier(b WALBarrier)` | at-rest encryption | none. The barrier must be initialized and unsealed before `Open`; a sealed one fails with `ErrBarrierContextUnresolved`. |
-| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (also of the sync and the close at a segment rotation, and of each segment close at `Close`), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
+| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (each sync of a segment, also those of a segment rotation and the one that closes a segment at `Close`), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
 | `WithFS(fs FS)` | filesystem abstraction | `DefaultFS()`. The fault-injection seam. An `FS` that also implements `DirLocker` (as `DefaultFS()` does) is used to lock the directory; one that does not opens unlocked, so a wrapper around the real filesystem should forward `LockDir`. |
 | `WithDiskMonitorOpts(maxBytes, ...DiskMonitorOption)` | disk-usage ceiling | none |
 
@@ -470,6 +470,11 @@ offset the caller gave.
 `IsCleanRefusal(err, cause error) bool` reports whether `err` is a write refused
 because of `cause` with nothing left behind: the error wraps `cause` and carries
 no poisoned store, failed rollback or failed segment recovery.
+
+`ErrDBPoisoned` means that the store takes no more writes until it is opened
+again: a flush failed, a rollback could not finish, or a write did not return
+because a log handler or a `DiskMonitor` callback panicked or called
+`runtime.Goexit`. Records that were acknowledged before are kept.
 
 When each is raised, and which fail closed:
 [engineering.md](engineering.md#recovery-error-reference).

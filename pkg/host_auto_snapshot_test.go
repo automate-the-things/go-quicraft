@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -199,15 +200,29 @@ func proposeAutoSnap(t *testing.T, h *Host, from, to int) {
 	}
 }
 
+// autoSnapPollInterval is the pause between two looks at a condition.
+const autoSnapPollInterval = 5 * time.Millisecond
+
+// pollAutoSnap polls cond until it holds or deadline has come, and reports
+// whether it held before the deadline. It does not look at cond from the
+// deadline on, and a look that ends only then does not count.
+func pollAutoSnap(deadline time.Time, cond func() bool) bool {
+	for time.Now().Before(deadline) {
+		holds := cond()
+		left := time.Until(deadline)
+		if holds {
+			return left > 0
+		}
+		time.Sleep(min(autoSnapPollInterval, left))
+	}
+	return false
+}
+
 // waitAutoSnap polls cond until it holds or the wait ends (autoSnapWaitEnd).
 func waitAutoSnap(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := autoSnapWaitEnd(t)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
+	if !pollAutoSnap(autoSnapWaitEnd(t), cond) {
+		t.Fatalf("timed out waiting for %s", what)
 	}
 }
 
@@ -231,21 +246,66 @@ func settleAutoSnap(t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64
 	if node == nil {
 		t.Fatalf("shard %d has no engine node", autoSnapShardID)
 	}
-	deadline := autoSnapWaitEnd(t)
-	for {
-		saves := s.saveIndices()
-		if len(saves) >= minSaves &&
-			(len(saves) == 0 || node.LastSnapshotIndex() >= saves[len(saves)-1]) &&
-			node.TryStartSnapshot() {
-			node.ClearSnapshotting()
-			return saves
+	var saves []uint64
+	if !pollAutoSnap(autoSnapWaitEnd(t), func() bool {
+		saves = s.saveIndices()
+		if len(saves) < minSaves ||
+			(len(saves) > 0 && node.LastSnapshotIndex() < saves[len(saves)-1]) ||
+			!node.TryStartSnapshot() {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d completed snapshots: saves %v, last "+
-				"snapshot index %d, applied %d", minSaves, saves,
-				node.LastSnapshotIndex(), s.lastApplied())
-		}
-		time.Sleep(5 * time.Millisecond)
+		node.ClearSnapshotting()
+		return true
+	}) {
+		t.Fatalf("timed out waiting for %d completed snapshots: saves %v, last "+
+			"snapshot index %d, applied %d", minSaves, s.saveIndices(),
+			node.LastSnapshotIndex(), s.lastApplied())
+	}
+	return saves
+}
+
+// TestPollAutoSnap_NothingIsAcceptedAfterTheDeadline checks that a condition
+// counts only if it holds before the deadline, and that the wait ends at the
+// deadline and not one poll interval after it. It runs on synctest's clock,
+// which moves only while the test waits, so the times are exact.
+func TestPollAutoSnap_NothingIsAcceptedAfterTheDeadline(t *testing.T) {
+	const wait = 2*autoSnapPollInterval + autoSnapPollInterval/2
+	for _, tc := range []struct {
+		name  string
+		wait  time.Duration
+		holds time.Duration // the condition holds from then on
+		slow  bool          // each look at the condition lasts until the deadline
+		want  bool
+		ends  time.Duration
+		looks int
+	}{
+		{"holds at once", wait, 0, false, true, 0, 1},
+		{"holds at a later look", wait, autoSnapPollInterval, false, true, autoSnapPollInterval, 2},
+		{"never holds", wait, time.Hour, false, false, wait, 3},
+		{"holds from the deadline on", wait, wait, false, false, wait, 3},
+		{"the look ends at the deadline", wait, 0, true, false, wait, 1},
+		{"the wait is over at its start", 0, 0, false, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				deadline := start.Add(tc.wait)
+				ctx, cancel := context.WithDeadline(t.Context(), deadline)
+				defer cancel()
+				looks := 0
+				got := pollAutoSnap(deadline, func() bool {
+					looks++
+					if tc.slow {
+						<-ctx.Done()
+					}
+					return time.Since(start) >= tc.holds
+				})
+				if took := time.Since(start); got != tc.want || took != tc.ends || looks != tc.looks {
+					t.Errorf("pollAutoSnap = %v after %v and %d looks, want %v after %v and %d looks",
+						got, took, looks, tc.want, tc.ends, tc.looks)
+				}
+			})
+		})
 	}
 }
 
