@@ -195,23 +195,103 @@ func importTermWrite(ctx context.Context, t *testing.T, c *removeDataCluster, li
 	keys := make([]string, 0, n)
 	for k := range n {
 		key := fmt.Sprintf("%s%03d", importTermAckedPrefix, k)
-		cmd, err := kv.EncodePut([]byte(key), []byte("answered"))
-		if err != nil {
-			t.Fatalf("EncodePut: %v", err)
-		}
-		for {
-			l := c.leaderCtx(ctx, live)
-			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_, err = c.hosts[l].SyncPropose(pctx, removeDataShard, cmd)
-			cancel()
-			if err == nil {
-				break
-			}
-			c.pollTick(ctx, "the write of "+key, err)
-		}
+		importTermPut(ctx, t, c, live, key)
 		keys = append(keys, key)
 	}
 	return keys
+}
+
+// importTermPut writes key through the leader among live and returns once the
+// shard answered the write.
+func importTermPut(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, key string) {
+	t.Helper()
+	cmd, err := kv.EncodePut([]byte(key), []byte("answered"))
+	if err != nil {
+		t.Fatalf("EncodePut: %v", err)
+	}
+	for {
+		l := c.leaderCtx(ctx, live)
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err = c.hosts[l].SyncPropose(pctx, removeDataShard, cmd)
+		cancel()
+		if err == nil {
+			return
+		}
+		c.pollTick(ctx, "the write of "+key, err)
+	}
+}
+
+// importTermSnapshotIndex returns the index of the snapshot host i's store
+// records, which must be there.
+func importTermSnapshotIndex(t *testing.T, c *removeDataCluster, i int) uint64 {
+	t.Helper()
+	snap, err := c.hosts[i].logdb.GetSnapshot(removeDataShard, uint64(i+1))
+	if err != nil || snap.Index == 0 {
+		t.Fatalf("host %d records no snapshot (index %d, err %v)", i, snap.Index, err)
+	}
+	return snap.Index
+}
+
+// importTermSnapshotOnlyVoter brings host i, a voter that holds no data for
+// the shard yet, to a stopped replica holding a snapshot and no entry past it,
+// and returns the snapshot's index.
+//
+// A new leader among live appends an empty entry of its own term, and an
+// election can come at any time on a loaded machine, so that entry can reach
+// host i between the snapshot and the stop. The state is therefore looked at
+// after every stop, and an attempt that met such an entry is made again. Each
+// attempt writes one entry and then snapshots every live host with no log kept
+// below the snapshot: whichever host leads, it no longer has the entry host i
+// needs next, so host i is caught up by InstallSnapshot, which drops the log
+// host i held.
+func importTermSnapshotOnlyVoter(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) uint64 {
+	t.Helper()
+	id := uint64(i + 1)
+	for attempt := 0; ; attempt++ {
+		importTermPut(ctx, t, c, live, fmt.Sprintf("setup-%03d", attempt))
+		want := uint64(math.MaxUint64)
+		for _, j := range live {
+			importTermWaitCaughtUp(ctx, t, c, j, live)
+			if _, err := c.hosts[j].SyncRequestSnapshot(ctx, removeDataShard,
+				SnapshotOption{CompactionOverhead: 0, OverrideCompactionOverhead: true}); err != nil {
+				t.Fatalf("SyncRequestSnapshot (host %d): %v", j, err)
+			}
+			want = min(want, importTermSnapshotIndex(t, c, j))
+		}
+
+		// The first start joins; a later one restarts the replica from its store.
+		members, join := map[uint64]string(nil), true
+		if attempt > 0 {
+			members, join = c.members(), false
+		}
+		if err := c.hosts[i].StartShard(members, join, kv.NewMemoryCreateFunc(),
+			importTermShardConfig(c, id, i)); err != nil {
+			t.Fatalf("StartShard(%d, attempt %d): %v", id, attempt, err)
+		}
+		for {
+			snap, err := c.hosts[i].logdb.GetSnapshot(removeDataShard, id)
+			if err == nil && snap.Index >= want {
+				var info *ShardInfo
+				if info, err = c.hosts[i].ShardInfo(removeDataShard); err == nil && info.LastApplied >= snap.Index {
+					break
+				}
+			}
+			c.pollTick(ctx, fmt.Sprintf("host %d to install a snapshot at index %d or above", i, want),
+				fmt.Errorf("snapshot index %d (err %v)", snap.Index, err))
+		}
+		importTermStop(t, c, i)
+
+		snapIndex := importTermSnapshotIndex(t, c, i)
+		first, n, err := c.hosts[i].logdb.EntryRange(removeDataShard, id)
+		if err != nil {
+			t.Fatalf("EntryRange (host %d): %v", i, err)
+		}
+		if n == 0 || first+n-1 <= snapIndex {
+			return snapIndex
+		}
+		c.pollTick(ctx, fmt.Sprintf("host %d to stop with no entry past its snapshot", i),
+			fmt.Errorf("attempt %d: entries %d..%d past snapshot index %d", attempt, first, first+n-1, snapIndex))
+	}
 }
 
 // importTermRequireAnswered reads, linearizably through the leader among live,
@@ -410,28 +490,16 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	}
 
 	// Host 2 joins as a voter holding only a snapshot taken before the
-	// acknowledged writes: the leader snapshots after the membership change
-	// names host 2 and before host 2 starts, so InstallSnapshot is all host 2
-	// receives and no entry lies past it.
+	// acknowledged writes: the running hosts snapshot after the membership
+	// change names host 2, and host 2 stops before the writes, so it holds
+	// only the snapshot when the election below needs its vote.
 	c.changeMembership(ctx, []int{0, 1}, "SyncRequestAddNodeWithIdentity(3)",
 		func(actx context.Context, lead int) error {
 			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, 3,
 				c.addrs[2], c.hosts[2].NodeIdentity(), 0)
 		},
 		func(m *Membership) bool { _, ok := m.Nodes[3]; return ok }, nil)
-	snapIndex, err := c.hosts[0].SyncRequestSnapshot(ctx, removeDataShard, SnapshotOption{})
-	if err != nil {
-		t.Fatalf("SyncRequestSnapshot (host 0): %v", err)
-	}
-	importTermJoin(ctx, t, c, []int{0, 1}, 2)
-	snap, err := c.hosts[2].logdb.GetSnapshot(removeDataShard, 3)
-	if err != nil || snap.Index < snapIndex {
-		t.Fatalf("host 2 holds snapshot index %d (err %v), want at least %d: it was not "+
-			"caught up by InstallSnapshot", snap.Index, err, snapIndex)
-	}
-	// Host 2 stops before the writes, so it holds only the snapshot when the
-	// election below needs its vote.
-	importTermStop(t, c, 2)
+	snapIndex := importTermSnapshotOnlyVoter(ctx, t, c, []int{0, 1}, 2)
 
 	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
 	// Either of the two running voters may lead: the writes are answered on a
@@ -442,9 +510,9 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	if err != nil {
 		t.Fatalf("EntryRange (host 2): %v", err)
 	}
-	if n > 0 && first+n-1 > snap.Index {
+	if n > 0 && first+n-1 > snapIndex {
 		t.Fatalf("host 2 holds entries %d..%d past its snapshot index %d: it is not a "+
-			"snapshot-only voter", first, first+n-1, snap.Index)
+			"snapshot-only voter", first, first+n-1, snapIndex)
 	}
 
 	// Stopping the leader and restarting host 2 leaves two of the three
