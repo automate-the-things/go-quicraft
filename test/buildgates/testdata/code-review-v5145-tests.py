@@ -1,5 +1,5 @@
 """code-review-v5145-tests.py -- the regression tests for code-review.yml
-v5.14.5 (owner decisions of 2026-12-01 and 12-02): five review rounds, no
+v5.14.5: five review rounds, no
 `needs-coordinator`, and a gate that names the true cause of no approval.
 
   V. Version: line 1 is v5.14.5 or later, with its changelog entry.
@@ -63,7 +63,7 @@ _CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
 CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 
 
-# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# v5.19.0 (B1): the head approval's env, HEAD_APPROVAL_JQ and
 # its inputs, read from the workflow; every approval_of reads it.
 def head_env(src):
     out = {}
@@ -93,7 +93,7 @@ def head_env(src):
 
 
 HEAD_ENV = head_env(WORKFLOW.read_text())
-# The Tenant as GitHub's review API names it: its App's bot account, by id.
+# The second approver as GitHub's review API names it: an App's bot account, by id.
 TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 FAILS = []
 HEAD = "a" * 40
@@ -250,7 +250,7 @@ def section_v(src):
 
 
 def round_block(src):
-    a = src.index("          # THE ROUND LIMIT (v5.9.8")
+    a = src.index("          # THE ROUND LIMIT")
     b = src.index('echo "Codex round $round of $limit on PR $PR_NUM."', a)
     b = src.index("\n", b)
     return dedent10(src[a:b])
@@ -408,7 +408,7 @@ def section_g(src):
         check(rc == 3 and "task:in-progress" in out and "skip=claimed" in out and "take task:in-progress off" in out
               and "re-apply task:ready" in out and "label the PR" not in out,
               f"G1 {name}: code-review, task:ready and task:in-progress, no approval: names the claim and how to clear it (rc={rc}, {out[-400:]})")
-        # v5.21.0 (Tenant): on GitHub no label is needed for a round; Gitea still names the missing ones.
+        # v5.21.0: on GitHub no label is needed for a round; Gitea still names the missing ones.
         rc, out, _ = gate(script, ("code-review",))
         check(rc == 3 and "label the PR" not in out and "no review of this head has reported" in out,
               f"G2 {name}: task:ready missing on GitHub: no label named, the missing verdict is (rc={rc})")
@@ -419,7 +419,7 @@ def section_g(src):
         check(rc == 3 and "label the PR code-review and task:ready (ruling 589)" in out,
               f"G3b {name}: both request labels missing on Gitea: names both (rc={rc}, {out[-300:]})")
         same = [rv(1, OLD, "CHANGES_REQUESTED", marker(OLD, P, X, 1))]
-        # v5.16.0 (ruling 590): a change request stands across heads, so a
+        # v5.16.0: a change request stands across heads, so a
         # standing rejection on an older head fails the gate before the
         # same-patch reason is read (G4, G5, G8, G9). The same-patch reason
         # is reached only when the same login's later verdict on another

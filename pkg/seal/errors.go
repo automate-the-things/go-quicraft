@@ -206,12 +206,12 @@ var (
 	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an unsealed
 	// barrier when the loaded root key does not verify the blob's StateMAC (the
 	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
-	// when the blob changes what derives the active data key (Epoch,
-	// Salt or HKDFVersion). Nothing changes. The barrier keeps encrypting under the keys it
-	// derived at Unseal, so adopting new derivation inputs live would label
-	// ciphertext with an epoch whose key it was not written under. Seal, load
-	// the blob, then Unseal.
-	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, salt or HKDF version; seal first")
+	// when the blob changes what derives a data key the barrier holds: Epoch,
+	// Salt, an HKDFVersion this build does not read, or the algorithms of a known
+	// epoch. Nothing changes. The barrier keeps the keys it derived at Unseal, so
+	// adopting new derivation inputs live would describe ciphertext by a key or
+	// cipher it was not written under. Seal, load the blob, then Unseal.
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, the salt, the HKDF version or the algorithms of a known epoch; seal first")
 
 	// ErrEpochExhausted is returned (wrapped) by Rotate when the current epoch is
 	// the largest representable one (math.MaxUint64): one more would wrap to
@@ -252,6 +252,14 @@ var (
 	// ErrUnsupportedHKDFVersion is returned when a SealedRootKey names a
 	// DEK-derivation info layout this build does not implement.
 	ErrUnsupportedHKDFVersion = errors.New("quicraft/seal: unsupported HKDF info version")
+
+	// ErrInvalidSealedParameters is returned when the record of algorithms in a
+	// SealedRootKey is missing, is present where the version or StrategyNone
+	// allows none, or does not fit the epochs and the Algorithm beside it. A stamp
+	// returns it for a blob, with a record or without, that describes the epochs
+	// otherwise than the barrier. A name this build does not have is an
+	// *UnsupportedParameterError instead.
+	ErrInvalidSealedParameters = errors.New("quicraft/seal: sealed root key has invalid algorithm parameters")
 
 	// ErrKDFInvalidPassphrase is returned when DeriveKey receives an
 	// empty passphrase.
@@ -389,11 +397,30 @@ type StatePersistError struct {
 	Epoch uint64
 	// Err is the underlying persistence error.
 	Err error
+
+	// text is the finished text of an error a Barrier method returned. It is
+	// empty in a value built elsewhere.
+	text string
+	// unfinished marks a value whose text the running Barrier method still has to
+	// build (Barrier.finishPersistError). It is false in every returned value.
+	unfinished bool
 }
 
-// Error returns a human-readable description of the persistence failure.
+// Error returns a human-readable description of the persistence failure. In an
+// error returned by a Barrier method the text is fixed, so any number of
+// goroutines may read it at once, whatever the text method of Err does. In a
+// value built elsewhere each call formats Err.
 func (e *StatePersistError) Error() string {
-	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", e.Op, e.Epoch, e.Err)
+	if e.text != "" {
+		return e.text
+	}
+	return statePersistText(e.Op, e.Epoch, e.Err)
+}
+
+// statePersistText is the text of a StatePersistError; cause is its Err, or the
+// text of it.
+func statePersistText(op string, epoch uint64, cause any) string {
+	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", op, epoch, cause)
 }
 
 // Unwrap returns the underlying error.
@@ -442,10 +469,9 @@ func (e *SupersededError) Unwrap() error { return ErrBarrierSuperseded }
 // key for a different primitive, and every read fails with the deliberately
 // generic ErrDecryptionFailed — indistinguishable from tampering.
 //
-// The message names both algorithms so the operator can pin the right one
-// explicitly via BarrierConfig.Algorithm rather than guessing (the usual cause
-// is a restore onto a host whose CPU makes SelectOptimalAlgorithm choose
-// differently; see its documentation).
+// The message names both algorithms so the operator can set
+// BarrierConfig.Algorithm to the right one rather than guess. A barrier with no
+// configured algorithm follows the sealed root key and never returns it.
 type AlgorithmMismatchError struct {
 	// Sealed is the algorithm recorded in the persisted sealed root key.
 	Sealed SymmetricAlgorithm
@@ -460,6 +486,23 @@ func (e *AlgorithmMismatchError) Error() string {
 			"set BarrierConfig.Algorithm to %s to read this data",
 		e.Sealed.String(), e.Configured.String(), e.Sealed.String())
 }
+
+// UnsupportedParameterError is returned when a sealed root key names an algorithm
+// this build does not have. It matches ErrUnsupportedAlgorithm.
+type UnsupportedParameterError struct {
+	// Kind is what the name stands for: "aead", "kdf" or "mac".
+	Kind string
+	// Name is the name as it was recorded.
+	Name string
+}
+
+// Error returns a description that names the unknown algorithm.
+func (e *UnsupportedParameterError) Error() string {
+	return fmt.Sprintf("quicraft/seal: sealed root key names the %s %q, which this build does not have", e.Kind, e.Name)
+}
+
+// Unwrap returns ErrUnsupportedAlgorithm.
+func (e *UnsupportedParameterError) Unwrap() error { return ErrUnsupportedAlgorithm }
 
 // AADBindingProbeError reports why the one-shot behavioural probe of a
 // delegated encryptor's AAD binding did not hold. The barrier classifies such

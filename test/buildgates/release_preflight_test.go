@@ -237,6 +237,7 @@ func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
 // makeEnv runs make in the fixture with extra added to its environment.
 func (f *releaseFixture) makeEnv(extra []string, target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
@@ -251,6 +252,7 @@ func (f *releaseFixture) makeEnv(extra []string, target string, vars ...string) 
 // makeWithPath runs make in the fixture with dir first on PATH.
 func (f *releaseFixture) makeWithPath(dir, target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)

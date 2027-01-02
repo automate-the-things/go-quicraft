@@ -21,14 +21,14 @@ import (
 )
 
 // TestDefaultBarrierConfig verifies that DefaultBarrierConfig returns sane defaults:
-// a valid algorithm, the provided DeploymentID, nonce tracking enabled, and default
+// no algorithm, the provided DeploymentID, nonce tracking enabled, and default
 // invocation limit.
 func TestDefaultBarrierConfig(t *testing.T) {
 	cfg := DefaultBarrierConfig(12345)
 
-	// Verify algorithm is valid and set
-	if !cfg.Algorithm.Valid() {
-		t.Fatalf("Algorithm is invalid: %v", cfg.Algorithm)
+	// Verify no algorithm is set
+	if cfg.Algorithm != 0 {
+		t.Fatalf("Algorithm = %v, want it unset", cfg.Algorithm)
 	}
 
 	// Verify DeploymentID is passed through
@@ -45,6 +45,21 @@ func TestDefaultBarrierConfig(t *testing.T) {
 	// at counter creation time).
 	if cfg.InvocationLimit != 0 {
 		t.Fatalf("expected InvocationLimit=0 (default), got %d", cfg.InvocationLimit)
+	}
+}
+
+// TestDefaultBarrierConfig_LeavesTheAlgorithmUnset checks that the defaults
+// name no algorithm and that a barrier can be built from them.
+func TestDefaultBarrierConfig_LeavesTheAlgorithmUnset(t *testing.T) {
+	cfg := DefaultBarrierConfig(1)
+	if cfg.Algorithm != 0 {
+		t.Fatalf("Algorithm = %v, want it unset", cfg.Algorithm)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil", err)
+	}
+	if _, err := NewBarrier(cfg); err != nil {
+		t.Fatalf("NewBarrier() = %v, want nil", err)
 	}
 }
 

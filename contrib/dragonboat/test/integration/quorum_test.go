@@ -18,6 +18,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -28,6 +29,7 @@ import (
 	dragonboat "github.com/jeremyhahn/go-quicraft/contrib/dragonboat"
 	dbClient "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/client"
 	dbConfig "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
+	dbSM "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/statemachine"
 )
 
 // raftView is what one node reports about shard 1.
@@ -222,10 +224,17 @@ func waitForSuccessor(t *testing.T, cluster *dbTestCluster, stoppedIdx int, term
 	return successor
 }
 
-// commitBeforeCut commits one entry on the incumbent while it still has its
-// quorum. loseQuorum then finds the first entry of the term below the index it
-// reads at the cut. Without it that index can miss the first entry: the engine
-// publishes a new leader before the log reader counts what the leader appended.
+// syncProposer is the call commitBeforeCut makes on the incumbent, a
+// *dragonboat.NodeHost.
+type syncProposer interface {
+	SyncPropose(ctx context.Context, session *dbClient.Session, cmd []byte) (dbSM.Result, error)
+}
+
+// commitBeforeCut commits one entry on the incumbent, proposer, while it still
+// has its quorum. loseQuorum then finds the first entry of the term below the
+// index it reads at the cut. Without it that index can miss the first entry:
+// the engine publishes a new leader before the log reader counts what the
+// leader appended.
 //
 // One committed entry is enough. The log reader counts an entry before the
 // entry is handed to the state machine, and SyncPropose returns only after the
@@ -237,7 +246,7 @@ func waitForSuccessor(t *testing.T, cluster *dbTestCluster, stoppedIdx int, term
 //
 // The proposal ends after defaultTimeout, or at the caller's deadline if that
 // comes first.
-func commitBeforeCut(incumbent *dragonboat.NodeHost, deadline time.Time) error {
+func commitBeforeCut(deadline time.Time, proposer syncProposer) error {
 	if own := time.Now().Add(defaultTimeout); own.Before(deadline) {
 		deadline = own
 	}
@@ -246,8 +255,56 @@ func commitBeforeCut(incumbent *dragonboat.NodeHost, deadline time.Time) error {
 	//quicraft:direct-propose the INCUMBENT of this attempt is the subject: an entry
 	// that another leader commits says nothing about the incumbent's term. The
 	// caller starts the attempt again when this fails.
-	_, err := incumbent.SyncPropose(ctx, dbClient.NewNoOPSession(1, nil), encodeKVPut("before-cut", "committed"))
+	_, err := proposer.SyncPropose(ctx, dbClient.NewNoOPSession(1, nil), encodeKVPut("before-cut", "committed"))
 	return err
+}
+
+// proposerFunc is a syncProposer that only looks at the context it receives.
+type proposerFunc func(ctx context.Context) error
+
+func (f proposerFunc) SyncPropose(ctx context.Context, _ *dbClient.Session, _ []byte) (dbSM.Result, error) {
+	return dbSM.Result{}, f(ctx)
+}
+
+// TestIntegration_DB_QuorumLoss_ProposalBeforeCutDeadline verifies that the
+// context commitBeforeCut gives to SyncPropose ends at the caller's deadline
+// when that comes first, and after defaultTimeout otherwise. The proposer checks
+// the context it receives, so a call with another context fails the test. It
+// compares deadlines and measures no duration, so a slow machine cannot fail it.
+func TestIntegration_DB_QuorumLoss_ProposalBeforeCutDeadline(t *testing.T) {
+	t.Run("caller first", func(t *testing.T) {
+		deadline := time.Now().Add(50 * time.Millisecond)
+		err := commitBeforeCut(deadline, proposerFunc(func(ctx context.Context) error {
+			if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) {
+				t.Fatalf("deadline of the proposal = %v (set: %t), want the caller's %v", got, ok, deadline)
+			}
+			// The proposal stays open until its context ends.
+			<-ctx.Done()
+			return ctx.Err()
+		}))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("commitBeforeCut with an open proposal = %v, want %v", err, context.DeadlineExceeded)
+		}
+	})
+
+	t.Run("defaultTimeout first", func(t *testing.T) {
+		var got time.Time
+		var ok bool
+		before := time.Now()
+		err := commitBeforeCut(before.Add(time.Hour), proposerFunc(func(ctx context.Context) error {
+			got, ok = ctx.Deadline()
+			return nil
+		}))
+		after := time.Now()
+		if err != nil {
+			t.Fatalf("commitBeforeCut = %v, want no error", err)
+		}
+		// commitBeforeCut read the clock between before and after.
+		earliest, latest := before.Add(defaultTimeout), after.Add(defaultTimeout)
+		if !ok || got.Before(earliest) || got.After(latest) {
+			t.Fatalf("deadline of the proposal = %v (set: %t), want one from %v to %v", got, ok, earliest, latest)
+		}
+	})
 }
 
 // loseQuorum proposes on the incumbent, whose last follower has just stopped,
@@ -382,7 +439,7 @@ func TestIntegration_DB_QuorumLoss_ProposalFails(t *testing.T) {
 		t.Logf("incumbent leader is node[%d] in term %d", leaderIdx, term)
 
 		leaderHost = cluster.hosts[leaderIdx]
-		if err := commitBeforeCut(leaderHost, deadline); err != nil {
+		if err := commitBeforeCut(deadline, leaderHost); err != nil {
 			retryReason = fmt.Sprintf("node[%d] did not commit an entry in term %d before the cut: %v", leaderIdx, term, err)
 			t.Logf("trying again: %s", retryReason)
 			if time.Now().After(deadline) {

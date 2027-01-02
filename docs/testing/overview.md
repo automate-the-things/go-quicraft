@@ -226,6 +226,7 @@ election budget and the WAL-sync mode.
 | `propose_to_leader_netfault_test.go` | `quicraft_netfault`: a proposal resolves past an isolated incumbent leader |
 | `grow_shrink_test.go` | a cluster grown from one replica to five and shrunk back to one |
 | `peer_verifier_test.go` | an application peer verifier: the cluster elects and replicates; a node without the hook stays out |
+| `peer_authenticator_test.go` | the second version of the peer check, with a request and an authenticator: the cluster elects and replicates; a member on the first version stays out |
 | `member_close_test.go` | closing one member's connections leaves the others connected; a refused member cannot reconnect |
 | `relocate_test.go` | replica directories moved under load, each in turn, and one moved there and back |
 
@@ -368,7 +369,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `check-tool-versions` | `check-lint-toolchain`, then fails if a `golangci-lint` pin in `.github`, the devcontainer or the Makefile differs from `GOLANGCI_VERSION` |
 | `lint-gates` | `actionlint`, then `api-check` |
 | `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
-| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; an incompatible change is printed and passes while `VERSION` and the tag are both pre-releases up to v1.1.0, the first stable version; otherwise it fails unless `VERSION` is a new major or the change is approved against that tag ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
+| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; an incompatible change is printed and passes while `VERSION` and the tag are both pre-releases up to v1.1.0, the first stable version, and against a tag of major 0 whatever `VERSION` is; otherwise it fails unless `VERSION` is a new major or the change is approved against that tag ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |

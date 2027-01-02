@@ -229,6 +229,10 @@ type hostOptions struct {
 	// peerVerifierSet so NewHost can refuse WithPeerVerifier(nil).
 	peerVerifier    transport.PeerVerifier
 	peerVerifierSet bool
+	// peerAuthenticator is the hook of the second version of that exchange,
+	// set only by WithPeerAuthenticator, in the same way.
+	peerAuthenticator    transport.PeerAuthenticator
+	peerAuthenticatorSet bool
 }
 
 // HostOption configures optional Host dependencies.
@@ -342,15 +346,15 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
-// isNilPeerVerifier reports whether v is nil or a typed-nil interface
-// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
-// nil would pass a plain nil check and then fail, or panic, on the first
-// connection.
-func isNilPeerVerifier(v PeerVerifier) bool {
-	if v == nil {
+// isNilPeerHook reports whether hook, a PeerVerifier or a PeerAuthenticator,
+// is nil or a typed-nil interface wrapping a nil pointer/map/etc., as
+// isNilMetricsCollector does: a typed nil would pass a plain nil check and
+// then fail, or panic, on the first connection.
+func isNilPeerHook(hook any) bool {
+	if hook == nil {
 		return true
 	}
-	rv := reflect.ValueOf(v)
+	rv := reflect.ValueOf(hook)
 	switch rv.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
 		return rv.IsNil()
@@ -431,12 +435,41 @@ func withWireWindow(w transport.WireWindow) HostOption {
 // this option no proof is sent or expected. A host with a hook and a host
 // without one refuse each other, so a running cluster is converted with every
 // node at once, not by rolling restart (docs/quic-transport/user.md, "Peer
-// verification"). NewHost refuses a nil v (ErrNilPeerVerifier) and the
-// option on a host without a transport (ErrPeerVerifierWithoutTransport).
+// verification"). NewHost refuses a nil v (ErrNilPeerVerifier), the option on
+// a host without a transport (ErrPeerVerifierWithoutTransport) and the option
+// together with WithPeerAuthenticator (ErrPeerHookConflict).
 func WithPeerVerifier(v PeerVerifier) HostOption {
 	return func(o *hostOptions) {
 		o.peerVerifier = v
 		o.peerVerifierSet = true
+	}
+}
+
+// WithPeerAuthenticator sets the host's peer-verification hook for the second
+// version of the exchange, in which each end sends a request and answers the
+// request of the other, as the exported authenticators of RFC 9261 need. It
+// runs on every transport connection, in both directions, after the TLS 1.3
+// handshake and before any Raft message is accepted. a.Begin gets the
+// connection's role and TLS state and returns the calls of that connection:
+// Request makes this end's request, Authenticate answers the peer's request
+// and Verify checks the peer's answer. A peer whose answer is missing or
+// refused is refused with a *PeerVerificationError and none of its Raft
+// messages is processed; EventListener.OnPeerVerificationFailed reports it.
+// The transport treats requests and authenticators as bytes: it names no
+// algorithm, and it is the hook that binds an authenticator to its connection.
+//
+// The hook is set once and is never changed while the host runs. A host takes
+// this option or WithPeerVerifier, not both. A host with this hook refuses a
+// host with a PeerVerifier and a host without a hook, so a running cluster is
+// converted with every node at once, not by rolling restart
+// (docs/quic-transport/user.md, "Peer verification"). NewHost refuses a nil a
+// (ErrNilPeerAuthenticator), both hooks together (ErrPeerHookConflict) and
+// the option on a host without a transport
+// (ErrPeerAuthenticatorWithoutTransport).
+func WithPeerAuthenticator(a PeerAuthenticator) HostOption {
+	return func(o *hostOptions) {
+		o.peerAuthenticator = a
+		o.peerAuthenticatorSet = true
 	}
 }
 
@@ -1966,13 +1999,26 @@ type nodeState struct {
 	// proposal of this incarnation registered before its change applied. The
 	// proposal whose record is in the map owns the registry entry; the records
 	// it displaced hang off it (see speculativeAddress.displaced). A record goes
-	// with its rollback; all of a replica's go with the apply of a change of
+	// with its rollback, or with its entry if that is in the log; all of a replica's go with the apply of a change of
 	// that replica and with the teardown of the shard. Guarded by lifecycleMu.
 	speculativeAddrs map[uint64]*speculativeAddress
 	// speculativeCount is len(speculativeAddrs), written under lifecycleMu.
 	// The apply path reads it first, so that with no proposal in flight it
 	// never waits for a RegisterShard that holds lifecycleMu.
 	speculativeCount atomic.Int64
+	// loggedAddrs is, per replica, the record whose address the highest
+	// uncommitted entry of this replica's log gives it. The record of a
+	// proposal of this host is the one its entry uses, so the two are one
+	// owner. A record that no proposal of this host holds and that displaced
+	// nothing is only here and not in speculativeAddrs. See
+	// followPendingAddresses. Guarded by lifecycleMu.
+	loggedAddrs map[uint64]*speculativeAddress
+	// loggedCount is len(loggedAddrs), written under lifecycleMu and read as
+	// speculativeCount is.
+	loggedCount atomic.Int64
+	// pendingAddrs is the view followPendingAddresses was last given. Guarded
+	// by lifecycleMu.
+	pendingAddrs map[uint64]raft.PendingAddress
 	// metricsRegistering is set while registerShardMetrics runs, from before
 	// it reads stopped. Host.Close, which sets stopped first, reads it to
 	// leave the shard to its start instead of waiting for lifecycleMu: the
@@ -2075,8 +2121,8 @@ type pendingProposal struct {
 	// deadline sweep). It is NOT run on the applied path: an applied entry
 	// committed, so any speculative side effect it owns is now legitimate.
 	// Used by requestConfigChange to undo its speculative address
-	// pre-registration for an entry that was appended but never committed
-	// (leader deposed, log truncated). Nil for ordinary proposals.
+	// pre-registration, unless the entry is still in this replica's log
+	// (rollbackPreRegisteredAddress). Nil for ordinary proposals.
 	onFailure func()
 
 	// node is the engine node the proposal was registered on, and enqueuedAt
@@ -2639,11 +2685,14 @@ func (c *hostEngineCallback) applyMembershipRouting(ns *nodeState, shardID uint6
 		case proto.AddNode, proto.AddNonVoting, proto.AddWitness:
 			// Before the address is published: a rollback in progress ends
 			// first, and a later one finds no record and does nothing.
-			ns.dropSpeculativeAddress(cc.ReplicaID)
+			superseded := ns.settleSpeculativeAddress(cc.ReplicaID, entry.Index, cc.Address)
 			ns.nodesMu.Lock()
 			ns.nodes[cc.ReplicaID] = cc.Address
 			ns.nodesMu.Unlock()
-			c.h.publishCommittedAddress(shardID, cc.ReplicaID, cc.Address)
+			if !superseded {
+				c.h.publishCommittedAddress(shardID, cc.ReplicaID, cc.Address)
+				c.h.reassertLoggedAddress(ns, cc.ReplicaID, entry.Index, cc.Address)
+			}
 			// The entry that binds THIS replica's identity is learned here
 			// when it was committed after the snapshot a restart recovered
 			// from — the one window checkRecoveredIdentities cannot see. A
@@ -2736,9 +2785,10 @@ func (c *hostEngineCallback) registerBootstrapAddresses(ns *nodeState, shardID u
 		return false
 	}
 	groups := []map[uint64]string{ms.Addresses, ms.Observers, ms.Witnesses}
+	superseded := make(map[uint64]bool)
 	for _, group := range groups {
-		for id := range group {
-			ns.dropSpeculativeAddress(id)
+		for id, addr := range group {
+			superseded[id] = ns.settleSpeculativeAddress(id, entry.Index, addr)
 		}
 	}
 	ns.nodesMu.Lock()
@@ -2750,7 +2800,10 @@ func (c *hostEngineCallback) registerBootstrapAddresses(ns *nodeState, shardID u
 	ns.nodesMu.Unlock()
 	for _, group := range groups {
 		for id, addr := range group {
-			c.h.publishCommittedAddress(shardID, id, addr)
+			if !superseded[id] {
+				c.h.publishCommittedAddress(shardID, id, addr)
+				c.h.reassertLoggedAddress(ns, id, entry.Index, addr)
+			}
 		}
 	}
 	return true
@@ -3317,8 +3370,9 @@ func (c *hostEngineCallback) reconcileMembershipFromPeer(shardID uint64, ns *nod
 
 	// A record of a replica the snapshot does not name stays: its proposal may
 	// still fail and must then take its address back.
-	for replicaID := range newNodes {
-		ns.dropSpeculativeAddress(replicaID)
+	superseded := make(map[uint64]bool)
+	for replicaID, addr := range newNodes {
+		superseded[replicaID] = ns.settleSpeculativeAddress(replicaID, pm.ConfigChangeID, addr)
 	}
 
 	ns.nodesMu.Lock()
@@ -3332,9 +3386,14 @@ func (c *hostEngineCallback) reconcileMembershipFromPeer(shardID uint64, ns *nod
 	// Add or update nodes from the snapshot membership.
 	for replicaID, addr := range newNodes {
 		ns.nodes[replicaID] = addr
-		c.h.publishCommittedAddress(shardID, replicaID, addr)
+		if !superseded[replicaID] {
+			c.h.publishCommittedAddress(shardID, replicaID, addr)
+		}
 	}
 	ns.nodesMu.Unlock()
+	for replicaID, addr := range newNodes {
+		c.h.reassertLoggedAddress(ns, replicaID, pm.ConfigChangeID, addr)
+	}
 
 	// Seed the config-change guard from the reconciled membership. A snapshot
 	// compacts the config-change entries that produced this membership out of
@@ -4484,16 +4543,21 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
-	// transport would check nothing. Both are refused before anything
-	// touches the disk.
-	if options.peerVerifierSet {
-		switch {
-		case isNilPeerVerifier(options.peerVerifier):
-			return nil, ErrNilPeerVerifier
-		case transportDisabled:
-			return nil, ErrPeerVerifierWithoutTransport
-		}
+	// nil one, or a nil pointer in the interface, would silently run no
+	// exchange, one on a host without a transport would check nothing, and of
+	// two hooks one would not run. All are refused before anything touches the
+	// disk.
+	switch {
+	case options.peerVerifierSet && isNilPeerHook(options.peerVerifier):
+		return nil, ErrNilPeerVerifier
+	case options.peerAuthenticatorSet && isNilPeerHook(options.peerAuthenticator):
+		return nil, ErrNilPeerAuthenticator
+	case options.peerVerifierSet && options.peerAuthenticatorSet:
+		return nil, ErrPeerHookConflict
+	case options.peerVerifierSet && transportDisabled:
+		return nil, ErrPeerVerifierWithoutTransport
+	case options.peerAuthenticatorSet && transportDisabled:
+		return nil, ErrPeerAuthenticatorWithoutTransport
 	}
 
 	cfg.SetDefaults()
@@ -4672,6 +4736,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
 		trCfg.PeerVerifier = options.peerVerifier
+		trCfg.PeerAuthenticator = options.peerAuthenticator
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
@@ -6579,6 +6644,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	if hook := testHookStartShardBeforeLoad; hook != nil {
 		hook(cfg.ShardID)
 	}
+	// Before the load, so that the addresses of a recovered uncommitted tail
+	// are registered before the replica can send anything.
+	engNode.SetNotifyPendingAddresses(func(addrs map[uint64]raft.PendingAddress) {
+		h.followPendingAddresses(ns, addrs)
+	})
 	h.engine.LoadNode(engNode)
 
 	// Close-vs-Start TOCTOU guard. The entry check above can be passed
@@ -6790,15 +6860,37 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 	}
 	// Register all members in the registry for address resolution.
 	for replicaID, addr := range members {
+		if rec := ns.addressOwnerLocked(replicaID); rec != nil {
+			// An uncommitted change has the entry already; addr is what
+			// returns if the change does not commit.
+			for ; rec != nil; rec = rec.displaced {
+				rec.prior, rec.hadPrior = addr, true
+			}
+			continue
+		}
 		h.registry.Register(shardID, replicaID, addr)
 	}
 	return true
 }
 
-// speculativeAddress is what one membership proposal registered before its
-// change applied, and what to put back if the proposal fails.
+// speculativeAddress is what one membership proposal of this host, or one entry
+// in this replica's log, registered before its change applied, and what to put
+// back if the proposal fails or the entry leaves the log uncommitted.
 type speculativeAddress struct {
 	addr string
+	// key is the key of the proposal, by which its entry finds this record. It
+	// is zero in a record made for a log entry, which no other entry uses.
+	key uint64
+	// proposed is set while a proposal of this host holds the address. It is not
+	// set for an entry from another host, and no longer for the entry of a
+	// proposal that failed.
+	proposed bool
+	// replaced is set while the entry of a proposal of this host no longer gives
+	// the replica its address, because another entry does. No rollback returns
+	// to a replaced record: holdLoggedAddressLocked clears replaced when the
+	// entry of the same proposal, found by its key, gives the address again. The owner of the registry entry and the
+	// records in loggedAddrs are never replaced.
+	replaced bool
 	// prior is the address the registry held before any speculative one, valid
 	// when hadPrior is set. It is never itself speculative: a proposal that
 	// takes the entry over from an uncommitted one inherits that one's prior.
@@ -6808,29 +6900,48 @@ type speculativeAddress struct {
 	// prior was read, empty when it was no member.
 	committed string
 	// displaced is the record this one took the entry over from, nil if none
-	// is left or if that record's address was the committed one. Only records whose proposal has not failed are linked: a
-	// rollback unlinks its own, so the list is no longer than the number of
-	// unfinished proposals for the replica.
+	// is left or if that record's address was the committed one. Only the
+	// records of unfinished proposals and of the logged entry are linked: a
+	// rollback unlinks its own unless its entry is still in the log, so the
+	// list is no longer than the number of those proposals and one. A replaced
+	// record can be in the list; heir passes over it.
 	displaced *speculativeAddress
 }
 
+// heir returns the record that owns the registry entry when rec gives it up:
+// the last one rec displaced that is not replaced, nil if there is none.
+func (rec *speculativeAddress) heir() *speculativeAddress {
+	next := rec.displaced
+	for next != nil && next.replaced {
+		next = next.displaced
+	}
+	return next
+}
+
 // preRegisterAddress registers cc's address before cc commits and records the
-// caller as the owner of the registry entry. It registers nothing and returns
+// proposal with the given key as the owner of the registry entry. It registers nothing and returns
 // ErrShardNotFound when ns is stopped.
-func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.ConfigChange) (*speculativeAddress, error) {
+func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.ConfigChange, key uint64) (*speculativeAddress, error) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return nil, ErrShardNotFound
 	}
-	rec := &speculativeAddress{addr: cc.Address}
-	if member, ok := peer.MemberBinding(cc.ReplicaID); ok {
+	rec := &speculativeAddress{addr: cc.Address, key: key, proposed: true}
+	h.takeAddressLocked(ns, peer, cc.ReplicaID, rec)
+	return rec, nil
+}
+
+// takeAddressLocked makes rec the owner of replicaID's registry entry and
+// registers its address. The caller holds lifecycleMu.
+func (h *Host) takeAddressLocked(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
+	if member, ok := peer.MemberBinding(replicaID); ok {
 		rec.committed = member.Address
 	}
-	if addr, err := h.registry.Resolve(ns.shardID, cc.ReplicaID); err == nil && addr != "" {
+	if addr, err := h.registry.Resolve(ns.shardID, replicaID); err == nil && addr != "" {
 		rec.prior, rec.hadPrior = addr, true
 	}
-	if last := ns.speculativeAddrs[cc.ReplicaID]; last != nil && rec.prior == last.addr {
+	if last := ns.addressOwnerLocked(replicaID); last != nil && rec.prior == last.addr {
 		// When last's address is the committed one, the chain ends here and
 		// prior is that address: no older proposal's address may replace it.
 		if rec.committed != last.addr {
@@ -6838,56 +6949,212 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 			rec.prior, rec.hadPrior, rec.committed = last.prior, last.hadPrior, last.committed
 		}
 	}
+	ns.setAddressOwnerLocked(replicaID, rec)
+	h.registry.Register(ns.shardID, replicaID, rec.addr)
+}
+
+// addressOwnerLocked returns the record that owns replicaID's registry entry,
+// nil if only the committed configuration does. The caller holds lifecycleMu.
+func (ns *nodeState) addressOwnerLocked(replicaID uint64) *speculativeAddress {
+	if rec := ns.speculativeAddrs[replicaID]; rec != nil {
+		return rec
+	}
+	return ns.loggedAddrs[replicaID]
+}
+
+// setAddressOwnerLocked records rec as the owner of replicaID's registry entry.
+// The record of a logged entry that displaced nothing is left to loggedAddrs.
+// The caller holds lifecycleMu.
+func (ns *nodeState) setAddressOwnerLocked(replicaID uint64, rec *speculativeAddress) {
+	if rec == nil || (!rec.proposed && rec.displaced == nil) {
+		ns.deleteSpeculativeAddressLocked(replicaID)
+		return
+	}
 	if ns.speculativeAddrs == nil {
 		ns.speculativeAddrs = make(map[uint64]*speculativeAddress)
 	}
-	ns.speculativeAddrs[cc.ReplicaID] = rec
+	ns.speculativeAddrs[replicaID] = rec
 	ns.speculativeCount.Store(int64(len(ns.speculativeAddrs)))
-	h.registry.Register(ns.shardID, cc.ReplicaID, cc.Address)
-	return rec, nil
+}
+
+// followPendingAddresses registers the address of every member an uncommitted
+// entry of this replica's log adds, and takes it back when the entry leaves the
+// log uncommitted. addrs is the whole view; only a replica whose entry changed
+// since the last call is touched. raft calls it before it hands out a message
+// (raft.Peer.SetPendingAddressNotify), on the shard's step or commit worker: it
+// does no I/O and calls no user code. An address the installed certificate
+// covers is reported when it commits (publishCommittedAddress).
+func (h *Host) followPendingAddresses(ns *nodeState, addrs map[uint64]raft.PendingAddress) {
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if ns.stopped.Load() {
+		return
+	}
+	h.peerAdmitMu.Lock()
+	defer h.peerAdmitMu.Unlock()
+	before := ns.pendingAddrs
+	ns.pendingAddrs = addrs
+	for replicaID, next := range addrs {
+		if before[replicaID] != next {
+			h.holdLoggedAddressLocked(ns, replicaID, next)
+		}
+	}
+	for replicaID := range before {
+		if _, pending := addrs[replicaID]; !pending {
+			h.releaseLoggedAddressLocked(ns, replicaID)
+		}
+	}
+	ns.loggedCount.Store(int64(len(ns.loggedAddrs)))
+}
+
+// holdLoggedAddressLocked makes next, the log entry that now gives replicaID its
+// address, the holder of a record, in place of the entry that held one before:
+// the record of the proposal of this host with the key of next, or else a new
+// one. If the entry before was the one of a proposal of this host, the record of
+// that proposal no longer gives an address back: it is marked replaced, or
+// dropped if it owns the registry entry. The caller holds lifecycleMu and
+// peerAdmitMu.
+func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, next raft.PendingAddress) {
+	last := ns.loggedAddrs[replicaID]
+	// The address does not tell which proposal the entry is of: two can give the
+	// replica the same one. A key is of one proposal, and zero is of none.
+	rec := ns.addressOwnerLocked(replicaID)
+	for rec != nil && (!rec.proposed || rec.key != next.Key) {
+		rec = rec.displaced
+	}
+	if rec == nil {
+		rec = &speculativeAddress{addr: next.Address}
+		h.takeAddressLocked(ns, ns.peer, replicaID, rec)
+	}
+	if ns.loggedAddrs == nil {
+		ns.loggedAddrs = make(map[uint64]*speculativeAddress)
+	}
+	ns.loggedAddrs[replicaID] = rec
+	rec.replaced = false
+	if last == nil || last == rec {
+		return
+	}
+	if ns.addressOwnerLocked(replicaID) == last {
+		// rec is a proposal that last displaced, and its entry now gives the
+		// address. It is not replaced, so last has an heir.
+		heir := last.heir()
+		h.registry.CompareAndRegister(ns.shardID, replicaID, last.addr, heir.addr)
+		ns.setAddressOwnerLocked(replicaID, heir)
+		return
+	}
+	if last.proposed {
+		// Linked until the proposal ends, so that its entry finds the record in
+		// its place if it returns to the log.
+		last.replaced = true
+		return
+	}
+	ns.unlinkAddressLocked(replicaID, last)
+}
+
+// releaseLoggedAddressLocked ends the hold of a log entry on replicaID's
+// address: the entry was folded into the configuration, or left the log. The
+// caller holds lifecycleMu and peerAdmitMu.
+func (h *Host) releaseLoggedAddressLocked(ns *nodeState, replicaID uint64) {
+	rec := ns.loggedAddrs[replicaID]
+	if rec == nil {
+		return
+	}
+	// Once committed, the record of a proposal of this host stays until the
+	// change applies or the proposal fails, as for any proposal.
+	member, isMember := ns.peer.MemberBinding(replicaID)
+	if !rec.proposed || !isMember || member.Address != rec.addr {
+		h.takeBackAddressLocked(ns, ns.peer, replicaID, rec)
+	}
+	delete(ns.loggedAddrs, replicaID)
+}
+
+// unlinkAddressLocked takes rec out of the records replicaID's owner displaced.
+// The caller holds lifecycleMu.
+func (ns *nodeState) unlinkAddressLocked(replicaID uint64, rec *speculativeAddress) {
+	owner := ns.addressOwnerLocked(replicaID)
+	for r := owner; r != nil; r = r.displaced {
+		if r.displaced == rec {
+			r.displaced = rec.displaced
+			ns.setAddressOwnerLocked(replicaID, owner)
+			return
+		}
+	}
 }
 
 // rollbackPreRegisteredAddress takes back the address rec registered for
 // replicaID. When rec displaced the address of a proposal that has not failed,
-// that proposal gets the entry back, because its change can still commit;
+// that proposal gets the entry back, because its change can still commit,
+// unless another entry replaced its own in the log (speculativeAddress.replaced);
 // otherwise the address from before the proposals returns. An entry that
 // already holds the committed address keeps it in either case. It changes no
 // address when ns is stopped, because the teardown removes the speculative
 // ones, or when rec no longer owns the entry: a later proposal took it over, or
 // a change of the replica applied. It may run more than once.
+//
+// While the entry of the proposal is in the log and not committed, its change
+// can still commit: the address stays, and rec is from then on the record of
+// that entry alone, as for an entry from another host
+// (releaseLoggedAddressLocked, settleSpeculativeAddress). If the entry leaves
+// the log and returns, it gets a new record.
 func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return
 	}
-	if owner := ns.speculativeAddrs[replicaID]; owner != rec {
+	logged := ns.loggedAddrs[replicaID] == rec
+	// The membership is published at the commit, before the entry leaves
+	// pendingAddrs, so an entry at or below its index can no longer be replaced.
+	if logged && ns.pendingAddrs[replicaID].Index > peer.GetMembership().ConfigChangeID {
+		rec.proposed = false
+		ns.setAddressOwnerLocked(replicaID, ns.addressOwnerLocked(replicaID))
+		return
+	}
+	h.takeBackAddressLocked(ns, peer, replicaID, rec)
+	if logged {
+		delete(ns.loggedAddrs, replicaID)
+		ns.loggedCount.Store(int64(len(ns.loggedAddrs)))
+	}
+}
+
+// takeBackAddressLocked is rollbackPreRegisteredAddress for a record whose entry
+// is not in the log, has committed, or is leaving the log. The caller holds
+// lifecycleMu and has found ns not stopped.
+func (h *Host) takeBackAddressLocked(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
+	if ns.addressOwnerLocked(replicaID) != rec {
 		// Failed before the proposals that displaced it: unlinked, so that none
 		// of them puts its address back.
-		for ; owner != nil; owner = owner.displaced {
-			if owner.displaced == rec {
-				owner.displaced = rec.displaced
-				return
-			}
-		}
+		ns.unlinkAddressLocked(replicaID, rec)
 		return
 	}
 
 	// The peer publishes the membership when a change commits, before the
 	// change applies, so a committed member is seen here ahead of ns.nodes.
 	member, isMember := peer.MemberBinding(replicaID)
+	logged := ns.loggedAddrs[replicaID]
+	next := rec.heir()
 	switch {
 	case !isMember && peer.IsRemoved(replicaID):
 		h.registry.CompareAndRemove(ns.shardID, replicaID, rec.addr)
+	case logged != nil && logged != rec && (next == nil ||
+		(isMember && (member.Address != rec.committed || member.Address == rec.addr))):
+		// None of the cases below may take the entry from an add that is still
+		// in the log and can commit.
+		if isMember && member.Address != logged.committed {
+			logged.rebase(member.Address)
+		}
+		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, logged.addr)
+		ns.setAddressOwnerLocked(replicaID, logged)
+		return
 	case isMember && member.Address != rec.committed:
 		// A change of the replica committed since: its address stays.
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
 	case isMember && member.Address == rec.addr:
 		// The entry holds the committed address, which a committed change of
 		// role leaves equal to rec.committed: it stays.
-	case rec.displaced != nil:
-		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.displaced.addr)
-		ns.speculativeAddrs[replicaID] = rec.displaced
+	case next != nil:
+		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, next.addr)
+		ns.setAddressOwnerLocked(replicaID, next)
 		return
 	case isMember && !rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
@@ -6901,22 +7168,90 @@ func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, repl
 	ns.deleteSpeculativeAddressLocked(replicaID)
 }
 
+// rebase makes addr, which has committed, the address that returns if the
+// change of the record does not commit.
+func (rec *speculativeAddress) rebase(addr string) {
+	rec.prior, rec.hadPrior, rec.committed, rec.displaced = addr, true, addr, nil
+}
+
+// settleSpeculativeAddress ends the speculative addresses of replicaID when the
+// entry at index has committed addr for it, as dropSpeculativeAddress does. It
+// reports true, and leaves the registry entry as it is, when an uncommitted
+// entry above index changes the address again: addr is then what returns if
+// that entry leaves the log. The locks are those of dropSpeculativeAddress.
+func (ns *nodeState) settleSpeculativeAddress(replicaID, index uint64, addr string) bool {
+	if ns.speculativeCount.Load() == 0 && ns.loggedCount.Load() == 0 {
+		return false
+	}
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if ns.rebaseLoggedAddressLocked(replicaID, index, addr) {
+		return true
+	}
+	ns.forgetAddressLocked(replicaID)
+	return false
+}
+
+// reassertLoggedAddress registers the address of an uncommitted entry above
+// index again. The caller has just published addr for the entry at index, and
+// the other entry may have come between settleSpeculativeAddress and that. The
+// caller holds neither lifecycleMu nor nodesMu.
+func (h *Host) reassertLoggedAddress(ns *nodeState, replicaID, index uint64, addr string) {
+	if ns.loggedCount.Load() == 0 {
+		return
+	}
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if ns.stopped.Load() || !ns.rebaseLoggedAddressLocked(replicaID, index, addr) {
+		return
+	}
+	h.peerAdmitMu.Lock()
+	defer h.peerAdmitMu.Unlock()
+	h.registry.Register(ns.shardID, replicaID, ns.addressOwnerLocked(replicaID).addr)
+}
+
+// rebaseLoggedAddressLocked makes addr, committed by the entry at index, the
+// address that returns if the uncommitted entry above index that changes
+// replicaID's address leaves the log. It reports false, and changes nothing,
+// when there is no such entry. The caller holds lifecycleMu.
+func (ns *nodeState) rebaseLoggedAddressLocked(replicaID, index uint64, addr string) bool {
+	logged := ns.loggedAddrs[replicaID]
+	if logged == nil || ns.pendingAddrs[replicaID].Index <= index {
+		return false
+	}
+	owner := ns.addressOwnerLocked(replicaID)
+	for r := owner; r != nil && r != logged; r = r.displaced {
+		r.prior, r.hadPrior, r.committed = addr, true, addr
+	}
+	logged.rebase(addr)
+	ns.setAddressOwnerLocked(replicaID, owner)
+	return true
+}
+
 // dropSpeculativeAddress removes the records of the speculative addresses of
 // replicaID, whose committed address the caller is about to publish or remove.
 // The caller holds neither lifecycleMu nor nodesMu. A record written after the
 // count is read belongs to a proposal whose rollback sees the caller's change
 // in the committed membership.
 func (ns *nodeState) dropSpeculativeAddress(replicaID uint64) {
-	if ns.speculativeCount.Load() == 0 {
+	if ns.speculativeCount.Load() == 0 && ns.loggedCount.Load() == 0 {
 		return
 	}
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
-	ns.deleteSpeculativeAddressLocked(replicaID)
+	ns.forgetAddressLocked(replicaID)
 }
 
-// deleteSpeculativeAddressLocked removes replicaID's records. The caller holds
+// forgetAddressLocked removes every record of replicaID. The caller holds
 // lifecycleMu.
+func (ns *nodeState) forgetAddressLocked(replicaID uint64) {
+	ns.deleteSpeculativeAddressLocked(replicaID)
+	delete(ns.loggedAddrs, replicaID)
+	ns.loggedCount.Store(int64(len(ns.loggedAddrs)))
+}
+
+// deleteSpeculativeAddressLocked removes replicaID from speculativeAddrs. The
+// caller holds lifecycleMu.
 func (ns *nodeState) deleteSpeculativeAddressLocked(replicaID uint64) {
 	delete(ns.speculativeAddrs, replicaID)
 	ns.speculativeCount.Store(int64(len(ns.speculativeAddrs)))
@@ -7221,9 +7556,23 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 	for replicaID := range ns.speculativeAddrs {
 		h.registry.Remove(shardID, replicaID)
 	}
-	ns.speculativeAddrs = nil
+	for replicaID := range ns.loggedAddrs {
+		h.registry.Remove(shardID, replicaID)
+	}
+	ns.speculativeAddrs, ns.loggedAddrs, ns.pendingAddrs = nil, nil, nil
 	ns.speculativeCount.Store(0)
+	ns.loggedCount.Store(0)
 	ns.lifecycleMu.Unlock()
+	if ns.peer != nil {
+		// A member whose add committed but did not apply has no record any
+		// more and is not in ns.nodes yet.
+		pm := ns.peer.GetMembership()
+		for _, group := range []map[uint64]string{pm.Addresses, pm.Observers, pm.Witnesses} {
+			for replicaID := range group {
+				h.registry.Remove(shardID, replicaID)
+			}
+		}
+	}
 	ns.nodesMu.RLock()
 	for replicaID := range ns.nodes {
 		h.registry.Remove(shardID, replicaID)
@@ -12255,10 +12604,10 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
 	}
-	// A paused replica, or one held on a sealed log write, leads nothing (see
-	// buildShardInfo): its last published progress is stale, so it answers
-	// as a follower does.
-	if engNode.IsSealHeld() {
+	// A paused replica, one held on a sealed log write, or a failed one leads
+	// nothing (see buildShardInfo): its last published progress is stale, so
+	// it answers as a follower does.
+	if engNode.IsSealHeld() || engNode.IsFailed() {
 		return RemotesDiag{Text: "not leader"}, nil
 	}
 	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
@@ -13635,7 +13984,8 @@ func (h *Host) NodeIdentity() string {
 // certificate, in the form Host.NodeIdentity and the membership calls use:
 // "spki:" and the lower-case hex SHA-256 of its SubjectPublicKeyInfo. A
 // PeerVerifier that holds only the chain passed to Verify uses it on the leaf,
-// chain[0], to name the member. It returns "" for a nil certificate.
+// chain[0], to name the member; a PeerAuthenticator uses it on the leaf of
+// PeerConnection.TLS.VerifiedChains[0]. It returns "" for a nil certificate.
 func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
 	return transport.NodeIdentityFromCertificate(leaf)
 }
@@ -13651,12 +14001,13 @@ const (
 // the member that presents identity, in both directions, and returns how many
 // it closed. The member stays a member: its send queue, its registry entry
 // and its shards on this host are untouched. Its next connection, in either
-// direction, runs a new handshake and, with a PeerVerifier, the peer proof
-// again, and is refused if the PeerVerifier now refuses it.
+// direction, runs a new handshake and, with a PeerVerifier or a
+// PeerAuthenticator, peer verification again, and is refused if the hook now
+// refuses it.
 //
-// Order: change what the PeerVerifier answers for the member first, then
+// Order: change what the hook answers for the member first, then
 // call. A connection not yet registered when the call sweeps the connections
-// is not closed; with a PeerVerifier configured, its Verify starts after the
+// is not closed; with a hook configured, its Verify starts after the
 // sweep and sees the new answer. A caller that calls first and changes the
 // answer afterwards can let the member straight back in. A caller that only
 // wants a new proof calls without changing anything.
@@ -14686,9 +15037,10 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// to never receive entries when no subsequent proposals create new log
 	// entries to trigger resends.
 	//
-	// A proposal that fails takes the address back: a stale mapping for a
-	// change that never applied could misdirect later traffic. An add can
-	// target a replica that already has a live entry (observer -> voter
+	// A proposal that fails takes the address back, unless its entry is still in
+	// this replica's log; then the address goes when the entry does. A
+	// stale mapping for a change that never applied could misdirect later
+	// traffic. An add can target a replica that already has a live entry (observer -> voter
 	// promotion), so the rollback restores the prior address instead of
 	// deleting the entry of a replica that is still replicated to, which that
 	// replica could not heal by itself.
@@ -14698,13 +15050,17 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// change is not committed: see preRegisterAddress and
 	// rollbackPreRegisteredAddress. No caller of the failure hook holds
 	// lifecycleMu or nodesMu.
+	//
+	// The key is made first: the record has it before the entry can reach the
+	// log, and the entry finds the record by it (holdLoggedAddressLocked).
+	proposalKey := nextRequestKey()
 	peer := engNode.Peer()
 	rollbackPreRegister := func() {}
 	if cc.Address != "" && (cc.Type == proto.AddNode || cc.Type == proto.AddNonVoting || cc.Type == proto.AddWitness) {
 		if hook := testHookBeforePreRegister; hook != nil {
 			hook(cc)
 		}
-		rec, regErr := h.preRegisterAddress(ns, peer, cc)
+		rec, regErr := h.preRegisterAddress(ns, peer, cc, proposalKey)
 		if regErr != nil {
 			return nil, regErr
 		}
@@ -14721,8 +15077,6 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		rollbackPreRegister()
 		return nil, &HostInitError{Field: "config_change_marshal", Err: marshalErr}
 	}
-
-	proposalKey := nextRequestKey()
 
 	deadline := pendingDeadline(ctx)
 	rs := newRequestState(ns.requestPool, proposalKey, deadline, h.metrics != nil)
@@ -14835,6 +15189,12 @@ func (h *Host) loadNode(shardID uint64) (*nodeState, error) {
 	return ns, nil
 }
 
+// testHookBeforeShardHealth, when non-nil, is called by buildShardInfo after it
+// has read the shard's leadership, follower progress and failure latch, and
+// directly before it decides the reported health. Tests only; nil in
+// production.
+var testHookBeforeShardHealth func(shardID uint64)
+
 // buildShardInfo creates a ShardInfo snapshot from a nodeState.
 func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	ns.nodesMu.RLock()
@@ -14865,20 +15225,33 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// same way until the write is retried after the unseal: it steps, ticks
 	// and campaigns nothing, so its published leadership is as stale as a
 	// paused one's and is reported the same way.
-	frozen := paused || h.shardSealHeld(ns.shardID)
-	if frozen {
-		leaderID, isLeader = 0, false
-	}
+	engNode := h.engine.GetNode(ns.shardID)
+	frozen := paused || (engNode != nil && engNode.IsSealHeld())
 	// A frozen replica's last published follower progress describes a
 	// leadership it no longer exercises, so it reports none.
 	var replicas []ReplicaProgress
 	if !frozen {
-		replicas = h.replicaProgress(ns.shardID)
+		replicas = replicaProgress(engNode)
 	}
 	lastApplied := ns.lastApplied.Load()
+	// A replica whose failure latch has tripped is frozen for good, until the
+	// shard is reloaded. The latch is read once, after the leadership and the
+	// progress, and shardHealth gets that reading: a failure during the report
+	// shows as a failed shard that leads nothing or not at all, never as
+	// ShardError beside a leader.
+	failed := engNode != nil && engNode.IsFailed()
+	if failed {
+		frozen, replicas = true, nil
+	}
+	if frozen {
+		leaderID, isLeader = 0, false
+	}
 	var logMemory uint64
 	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
 		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
+	if testHookBeforeShardHealth != nil {
+		testHookBeforeShardHealth(ns.shardID)
 	}
 
 	return &ShardInfo{
@@ -14894,7 +15267,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		Pending:              pending,
 		LogMemory:            logMemory,
 		Nodes:                nodesCopy,
-		Health:               h.shardHealth(ns, leaderID, lastApplied),
+		Health:               shardHealth(ns, engNode, failed, leaderID, lastApplied),
 		LastApplied:          lastApplied,
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
@@ -14924,8 +15297,7 @@ func (h *Host) shardIsObserver(ns *nodeState) bool {
 // It reads the snapshot the step worker publishes rather than the Peer, so it
 // takes no raft lock: ShardInfo is an operator call and must not be able to
 // queue behind a SaveState.
-func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
-	engNode := h.engine.GetNode(shardID)
+func replicaProgress(engNode *engine.Node) []ReplicaProgress {
 	if engNode == nil {
 		return nil
 	}
@@ -14951,13 +15323,6 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 	return out
 }
 
-// shardSealHeld reports whether shardID's engine node is held on a log write
-// the sealed barrier refused (see engine.Node.IsSealHeld).
-func (h *Host) shardSealHeld(shardID uint64) bool {
-	engNode := h.engine.GetNode(shardID)
-	return engNode != nil && engNode.IsSealHeld()
-}
-
 // shardLaggingThreshold is the number of committed-but-unapplied entries at
 // which a loaded, led shard is reported as ShardLagging. It is deliberately
 // generous: a healthy shard under load carries a small apply backlog, so the
@@ -14970,13 +15335,15 @@ const shardLaggingThreshold uint64 = 1000
 // derived here from the engine node so that a wedged shard is not reported
 // as healthy. Only a stored ShardHealthy is refined — ShardUnloaded is a
 // terminal lifecycle state and must not be overridden.
-func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHealth {
+//
+// failed is the caller's one reading of engNode's failure latch, the same one
+// its leadership fields follow; shardHealth must not read the latch again.
+func shardHealth(ns *nodeState, engNode *engine.Node, failed bool, leaderID, lastApplied uint64) ShardHealth {
 	stored := ShardHealth(ns.health.Load())
 	if stored != ShardHealthy {
 		return stored
 	}
 
-	engNode := h.engine.GetNode(ns.shardID)
 	if engNode == nil {
 		// No engine node to derive live state from; report the stored value.
 		return stored
@@ -14984,7 +15351,7 @@ func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHea
 	// The engine trips node.failed on a Peer.Commit error or an apply gap
 	// (the shard failure latch). The shard is wedged at that point: every
 	// proposal times out, so HealthCheck must report degraded rather than ok.
-	if engNode.IsFailed() {
+	if failed {
 		return ShardError
 	}
 	// A snapshot gate is the most specific answer available: while it is up

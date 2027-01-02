@@ -16,6 +16,7 @@ package buildgates
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -374,6 +375,137 @@ func TestAPICheckGate(t *testing.T) {
 		})
 	}
 
+	// A malformed VERSION or base picks no rule: the check could not run,
+	// whether or not the API changed.
+	for _, version := range []string{
+		"", "1", "1.1", "1.1.", "1.0.-rc.1", "1..0-rc.1", ".1.0", "1.1.0.0", "1.0.0.0-rc.1", "1.x.0", "1.0.0a-rc.1",
+		"1.01.0", "1.0.01-rc.1", "2.0", "2.0.x", "1.1.0-", "1.1.0-rc..1", "1.1.0-rc.", "1.1.0-rc.01", "1.1.0-rc_1",
+		"1.1.0+", "1.1.0-+build", "1.1.0+a+b", "vv2.0.0", "1\n1.0.0", "1.1.0 -rc.1",
+	} {
+		t.Run(fmt.Sprintf("malformed VERSION %q cannot run", version), func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, "v1.0.0-rc.2")
+			r.write("VERSION", version+"\n")
+			code, out := r.run(apidiff)
+			if code != 2 || !strings.Contains(out, "is not MAJOR.MINOR.PATCH") {
+				t.Fatalf("no change: exit %d, want 2 naming the malformed VERSION:\n%s", code, out)
+			}
+			r.removePlanted(version)
+			code, out = r.run(apidiff)
+			if code != 2 || !strings.Contains(out, "is not MAJOR.MINOR.PATCH") {
+				t.Fatalf("removal: exit %d, want 2 naming the malformed VERSION:\n%s", code, out)
+			}
+		})
+	}
+	// The bytes of VERSION count, not the text a shell variable keeps of them.
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"no newline at the end", "1.0.0-rc.3", 0},
+		{"one newline at the end", "1.0.0-rc.3\n", 0},
+		{"an extra blank line", "1.0.0-rc.3\n\n", 2},
+		{"a NUL byte inside", "1.0\x00.0-rc.3\n", 2},
+		{"a NUL byte at the end", "1.0.0-rc.3\x00", 2},
+		{"a NUL byte after the newline", "1.0.0-rc.3\n\x00", 2},
+	} {
+		t.Run("VERSION with "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, "v1.0.0-rc.2")
+			r.write("VERSION", tc.body)
+			wantTagged, wantUntagged := "compatible with v1.0.0-rc.2", "no release tag"
+			if tc.want != 0 {
+				wantTagged = "VERSION is not one line"
+				wantUntagged = wantTagged
+			}
+			code, out := r.run(apidiff)
+			if code != tc.want || !strings.Contains(out, wantTagged) {
+				t.Fatalf("exit %d, want %d with %q:\n%s", code, tc.want, wantTagged, out)
+			}
+			r.git("tag", "-d", "v1.0.0-rc.2")
+			code, out = r.run(apidiff)
+			if code != tc.want || !strings.Contains(out, wantUntagged) {
+				t.Fatalf("no tag: exit %d, want %d with %q:\n%s", code, tc.want, wantUntagged, out)
+			}
+		})
+	}
+
+	// Only a tag is a base. git also looks for refs/tags/NAME below
+	// refs/heads, so a branch can carry even the full name of a tag.
+	for _, branch := range []string{"v1.0.0-rc.1", "refs/tags/v1.0.0-rc.1"} {
+		t.Run("base that is only the branch "+branch+" cannot run", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, "v1.0.0-rc.2")
+			r.git("update-ref", "refs/heads/"+branch, "HEAD")
+			code, out := r.run(apidiff, "API_BASE=v1.0.0-rc.1")
+			if code != 2 || !strings.Contains(out, "base v1.0.0-rc.1 is not a tag") {
+				t.Fatalf("exit %d, want 2 naming the base:\n%s", code, out)
+			}
+		})
+	}
+	t.Run("a tag is compared and not the branch of the same name", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.removePlanted("1.1.1")
+		r.git("commit", "-q", "-a", "-m", "removal")
+		r.git("branch", "v1.1.0")
+		for _, env := range [][]string{nil, {"API_BASE=v1.1.0"}} {
+			code, out := r.run(apidiff, env...)
+			if code != 1 || !strings.Contains(out, "Planted: removed") {
+				t.Fatalf("env %v: exit %d, want 1 naming the removal since the tag:\n%s", env, code, out)
+			}
+		}
+	})
+
+	for _, base := range []string{"v1", "v1.0", "v1.0.-rc.1", "v1.0.0.0-rc.1", "v1.0.x-rc.1", "v1.1.0-", "v0.1"} {
+		t.Run("malformed base "+base+" cannot run", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, base)
+			r.removePlanted("1.1.0-rc.1")
+			code, out := r.run(apidiff)
+			if code != 2 || !strings.Contains(out, "base '"+base+"' is not MAJOR.MINOR.PATCH") {
+				t.Fatalf("exit %d, want 2 naming the malformed base:\n%s", code, out)
+			}
+		})
+	}
+	t.Run("a base that is not a version tag cannot run", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.0.0-rc.2")
+		r.removePlanted("1.1.0-rc.1")
+		code, out := r.run(apidiff, "API_BASE=HEAD")
+		if code != 2 || !strings.Contains(out, "base 'HEAD' is not MAJOR.MINOR.PATCH") {
+			t.Fatalf("exit %d, want 2 naming the base:\n%s", code, out)
+		}
+	})
+	t.Run("no reachable tag", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.0.0-rc.2")
+		r.git("tag", "-d", "v1.0.0-rc.2")
+		code, out := r.run(apidiff)
+		if code != 0 || !strings.Contains(out, "no release tag") {
+			t.Fatalf("exit %d, want 0 with nothing to compare:\n%s", code, out)
+		}
+		r.write("VERSION", "1.0.-rc.1\n")
+		code, out = r.run(apidiff)
+		if code != 2 || !strings.Contains(out, "is not MAJOR.MINOR.PATCH") {
+			t.Fatalf("exit %d, want 2 naming the malformed VERSION:\n%s", code, out)
+		}
+	})
+
+	t.Run("one approval frees one change", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.write("apigate.go", "package apigate\n")
+		r.write("VERSION", "1.1.1\n")
+		r.write("scripts/api-approved.txt", approvePlantedStable)
+		code, out := r.run(apidiff)
+		_, unapproved, found := strings.Cut(out, "not approved:\n")
+		if code != 1 || !found || !strings.Contains(unapproved, "example.com/apigate - Kept: removed\n") ||
+			strings.Contains(unapproved, "Planted") {
+			t.Fatalf("exit %d, want 1 with only Kept not approved:\n%s", code, out)
+		}
+	})
+
 	// The first stable version is v1.1.0: a removal is only reported while
 	// VERSION and the base are both pre-releases up to v1.1.0. In every other
 	// case it needs an approval against that base.
@@ -384,6 +516,7 @@ func TestAPICheckGate(t *testing.T) {
 		{"v1.0.0-rc.2", "1.1.0-rc.1", true},
 		{"v1.1.0-rc.1", "1.1.0-rc.2", true},
 		{"v1.0.0-rc.2", "1.0.7-alpha", true},
+		{"v1.0.0-rc.2", "1.1.0-rc.1+build-1", true},
 		{"v1.1.0-rc.1", "1.1.0", false},
 		{"v1.1.0-rc.1", "1.1.0+build-1", false},
 		{"v1.1.0-rc.1", "1.1.1-rc.1", false},

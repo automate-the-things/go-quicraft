@@ -17,6 +17,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,6 +39,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 // snapshotTestSnapshotter is a minimal Snapshotter implementation for
@@ -4310,6 +4313,147 @@ func TestSnapshotPool_SaveSnapshot_NeverWritesPlaintextToCanonicalPath(t *testin
 		t.Fatalf("decrypted artifact is %d bytes, want %d: sealing inline must not "+
 			"change what the state machine wrote", len(roundTripped), len(want))
 	}
+}
+
+// TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted saves a snapshot under
+// a real barrier whose cipher is not the default: the file is a sequence of
+// that cipher's frames without the state in the clear, and it decrypts to what
+// the state machine wrote. A build or process in FIPS mode must refuse the
+// cipher instead.
+func TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted(t *testing.T) {
+	cfg := seal.DefaultBarrierConfig(1)
+	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
+	cfg.Algorithm = seal.AlgChaCha20Poly1305
+	barrier, err := seal.NewBarrier(cfg)
+	if seal.FIPSEnabled() || !chachaCompiledIn {
+		if err == nil {
+			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in a FIPS build or process, want a refusal")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("NewBarrier: %v", err)
+	}
+	t.Cleanup(seal.AllowWeakKDFParams())
+	strategy, err := seal.NewSoftwareStrategyFIPS(context.Background(), []byte("chacha-snapshot"), 1000)
+	if err != nil {
+		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+	}
+	t.Cleanup(func() { strategy.Close() })
+	if err := barrier.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("barrier.Initialize: %v", err)
+	}
+
+	const (
+		shardID   = 11
+		replicaID = 1
+		index     = 100
+	)
+	tmpDir := t.TempDir()
+	stopC := make(chan struct{})
+	defer close(stopC)
+	canary := bytes.Repeat([]byte("PLAINTEXT-STATE-MACHINE-CANARY!!"), 4)
+	filler := bytes.Repeat([]byte{0xA5}, snapshotEncryptChunkSize*2)
+	ss := &canarySnapshotter{lastApplied: index, canary: canary, filler: filler, midSave: func() {}}
+	p := newSnapshotPool(2, newSnapshotTestLogDB(), barrier, nil, nil, stopC, nil)
+	node := NewNode(nil, nil, nil, config.Config{ShardID: shardID, ReplicaID: replicaID, CompactionOverhead: 50}, ss, tmpDir, nil)
+	if _, err := p.saveSnapshot(snapshotRequest{shardID: shardID, replicaID: replicaID, node: node, save: true}); err != nil {
+		t.Fatalf("saveSnapshot: %v", err)
+	}
+
+	dataPath := filepath.Join(snapshotSaveDir(tmpDir, shardID, replicaID, index), snapshotDataFile)
+	sealed, err := os.ReadFile(dataPath)
+	if err != nil {
+		t.Fatalf("read the snapshot: %v", err)
+	}
+	if bytes.Contains(sealed, canary) {
+		t.Fatalf("%s holds the state machine in the clear under a ChaCha20-Poly1305 barrier", snapshotDataFile)
+	}
+	want := append(append(append([]byte{}, canary...), filler...), canary...)
+
+	// Every frame is opened without the barrier, so a barrier that names
+	// ChaCha20-Poly1305 and seals with another cipher does not pass.
+	state := barrier.SealedRootKeyData()
+	epoch := state.Epoch
+	key := chachaEpochKey(t, strategy, state, cfg.DeploymentID)
+	frames := sealedSnapshotFrames(t, sealed)
+	if len(frames) != 3 {
+		t.Fatalf("%s (%d bytes) holds %d frames, want 3 for %d bytes of state", snapshotDataFile, len(sealed), len(frames), len(want))
+	}
+	var opened []byte
+	for i, frame := range frames {
+		// The frame is bound to its snapshot, its ordinal and whether it is the last.
+		position := []byte("QRSNAP1")
+		for _, field := range []uint64{shardID, replicaID, index, uint64(i)} {
+			position = binary.BigEndian.AppendUint64(position, field)
+		}
+		last := byte(0)
+		if i == len(frames)-1 {
+			last = 1
+		}
+		plain, err := openChaChaFrame(key, epoch, frame, append(position, last))
+		if err != nil {
+			t.Fatalf("frame %d of %s: %v", i, snapshotDataFile, err)
+		}
+		opened = append(opened, plain...)
+	}
+	if !bytes.Equal(opened, want) {
+		t.Fatalf("the frames hold %d bytes that differ from the %d bytes the state machine wrote", len(opened), len(want))
+	}
+
+	plainPath, err := p.decryptSnapshotToScratch(filepath.Dir(dataPath), dataPath, shardID, replicaID, index, epoch, barrier)
+	if err != nil {
+		t.Fatalf("decrypt the snapshot: %v", err)
+	}
+	defer func() { _ = os.Remove(plainPath) }()
+	got, err := os.ReadFile(plainPath)
+	if err != nil {
+		t.Fatalf("read the decrypted snapshot: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("the decrypted snapshot is %d bytes and differs from the %d bytes the state machine wrote", len(got), len(want))
+	}
+}
+
+// chachaEpochKey derives the key of the sealed state's epoch from the root key,
+// without the barrier: HKDF-SHA256 over the salt, with the fixed prefix, the
+// deployment number, the epoch, the algorithm and the key length as info.
+func chachaEpochKey(t *testing.T, strategy seal.SealingStrategy, sealed *seal.SealedRootKey, deploymentID uint64) []byte {
+	t.Helper()
+	rootKey, err := strategy.UnsealRootKey(context.Background(), sealed, seal.Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	const keySize = 32
+	info := []byte("quicraft/barrier/v1/")
+	info = binary.BigEndian.AppendUint64(info, deploymentID)
+	info = binary.BigEndian.AppendUint64(info, sealed.Epoch)
+	info = append(info, byte(seal.AlgChaCha20Poly1305), keySize)
+	key, err := hkdf.Key(sha256.New, rootKey, sealed.Salt, string(info), keySize)
+	if err != nil {
+		t.Fatalf("hkdf.Key: %v", err)
+	}
+	return key
+}
+
+// sealedSnapshotFrames splits a snapshot file into its sealed frames, each
+// stored behind its length in four little-endian bytes.
+func sealedSnapshotFrames(t *testing.T, raw []byte) [][]byte {
+	t.Helper()
+	var frames [][]byte
+	for len(raw) > 0 {
+		if len(raw) < 4 {
+			t.Fatalf("%d bytes follow frame %d, too few for a length", len(raw), len(frames))
+		}
+		size := uint64(binary.LittleEndian.Uint32(raw))
+		raw = raw[4:]
+		if size > uint64(len(raw)) {
+			t.Fatalf("frame %d claims %d bytes and %d are left", len(frames), size, len(raw))
+		}
+		frames = append(frames, raw[:size])
+		raw = raw[size:]
+	}
+	return frames
 }
 
 // TestSnapshotPool_MaxSnapshotSize_MeasuresPostCompressionNotCiphertext pins

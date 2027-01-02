@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -25,15 +26,39 @@ const (
 )
 
 // autoSnapWaitBound is how long the polling helpers wait for a condition, and
-// how long one call to the host may take. Each wait and each call gets the
-// whole bound, whatever the ones before it used; the first that reaches it
-// ends the test, well before go test's default 10 minute package limit. The
-// bound guards against a snapshot that never comes, or never completes,
+// how long one call to the host may take, at most. Each wait and each call
+// gets the whole bound, whatever the ones before it used, unless the time
+// limit of the test binary is near: then it ends autoSnapCloseMargin before
+// that limit (see autoSnapDeadline). The first that reaches its end ends the
+// test with a message that names it. The bound guards against a snapshot that never comes, or never completes,
 // hanging the test, not against a slow one: a loaded host can hold a save in
 // its persistence and compaction for many seconds, so the bound is far above
 // that. A passing run does not pay for it, since the helpers return once the
 // condition holds.
 const autoSnapWaitBound = 2 * time.Minute
+
+// autoSnapCloseMargin is the part of the test binary's time limit that the
+// waits leave for the close of the host.
+const autoSnapCloseMargin = 30 * time.Second
+
+// autoSnapDeadline returns when a wait that starts at now ends: after
+// autoSnapWaitBound, or autoSnapCloseMargin before binary if that is earlier.
+// binary is the time limit of the test binary, which has one only if limited
+// is true.
+func autoSnapDeadline(now, binary time.Time, limited bool) time.Time {
+	deadline := now.Add(autoSnapWaitBound)
+	if last := binary.Add(-autoSnapCloseMargin); limited && last.Before(deadline) {
+		return last
+	}
+	return deadline
+}
+
+// autoSnapWaitEnd returns when a wait of t that starts now ends.
+func autoSnapWaitEnd(t *testing.T) time.Time {
+	t.Helper()
+	binary, limited := t.Deadline()
+	return autoSnapDeadline(time.Now(), binary, limited)
+}
 
 // autoSnapSM is a key/value state machine that counts SaveSnapshot calls and
 // records the applied index each one captured. Every command is "key=value".
@@ -160,7 +185,7 @@ func startAutoSnapHost(t *testing.T, walDir, nodeDir string, s *autoSnapSM, snap
 // its own.
 func proposeAutoSnapCmd(t *testing.T, h *Host, i int, cmd []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
 		t.Fatalf("SyncPropose %d: %v", i, err)
@@ -175,15 +200,29 @@ func proposeAutoSnap(t *testing.T, h *Host, from, to int) {
 	}
 }
 
-// waitAutoSnap polls cond until it holds or autoSnapWaitBound has passed.
+// autoSnapPollInterval is the pause between two looks at a condition.
+const autoSnapPollInterval = 5 * time.Millisecond
+
+// pollAutoSnap polls cond until it holds or deadline has come, and reports
+// whether it held before the deadline. It does not look at cond from the
+// deadline on, and a look that ends only then does not count.
+func pollAutoSnap(deadline time.Time, cond func() bool) bool {
+	for time.Now().Before(deadline) {
+		holds := cond()
+		left := time.Until(deadline)
+		if holds {
+			return left > 0
+		}
+		time.Sleep(min(autoSnapPollInterval, left))
+	}
+	return false
+}
+
+// waitAutoSnap polls cond until it holds or the wait ends (autoSnapWaitEnd).
 func waitAutoSnap(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(autoSnapWaitBound)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
+	if !pollAutoSnap(autoSnapWaitEnd(t), cond) {
+		t.Fatalf("timed out waiting for %s", what)
 	}
 }
 
@@ -207,27 +246,97 @@ func settleAutoSnap(t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64
 	if node == nil {
 		t.Fatalf("shard %d has no engine node", autoSnapShardID)
 	}
-	deadline := time.Now().Add(autoSnapWaitBound)
-	for {
-		saves := s.saveIndices()
-		if len(saves) >= minSaves &&
-			(len(saves) == 0 || node.LastSnapshotIndex() >= saves[len(saves)-1]) &&
-			node.TryStartSnapshot() {
-			node.ClearSnapshotting()
-			return saves
+	var saves []uint64
+	if !pollAutoSnap(autoSnapWaitEnd(t), func() bool {
+		saves = s.saveIndices()
+		if len(saves) < minSaves ||
+			(len(saves) > 0 && node.LastSnapshotIndex() < saves[len(saves)-1]) ||
+			!node.TryStartSnapshot() {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d completed snapshots: saves %v, last "+
-				"snapshot index %d, applied %d", minSaves, saves,
-				node.LastSnapshotIndex(), s.lastApplied())
-		}
-		time.Sleep(5 * time.Millisecond)
+		node.ClearSnapshotting()
+		return true
+	}) {
+		t.Fatalf("timed out waiting for %d completed snapshots: saves %v, last "+
+			"snapshot index %d, applied %d", minSaves, s.saveIndices(),
+			node.LastSnapshotIndex(), s.lastApplied())
+	}
+	return saves
+}
+
+// TestPollAutoSnap_NothingIsAcceptedAfterTheDeadline checks that a condition
+// counts only if it holds before the deadline, and that the wait ends at the
+// deadline and not one poll interval after it. It runs on synctest's clock,
+// which moves only while the test waits, so the times are exact.
+func TestPollAutoSnap_NothingIsAcceptedAfterTheDeadline(t *testing.T) {
+	const wait = 2*autoSnapPollInterval + autoSnapPollInterval/2
+	for _, tc := range []struct {
+		name  string
+		wait  time.Duration
+		holds time.Duration // the condition holds from then on
+		slow  bool          // each look at the condition lasts until the deadline
+		want  bool
+		ends  time.Duration
+		looks int
+	}{
+		{"holds at once", wait, 0, false, true, 0, 1},
+		{"holds at a later look", wait, autoSnapPollInterval, false, true, autoSnapPollInterval, 2},
+		{"never holds", wait, time.Hour, false, false, wait, 3},
+		{"holds from the deadline on", wait, wait, false, false, wait, 3},
+		{"the look ends at the deadline", wait, 0, true, false, wait, 1},
+		{"the wait is over at its start", 0, 0, false, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				deadline := start.Add(tc.wait)
+				ctx, cancel := context.WithDeadline(t.Context(), deadline)
+				defer cancel()
+				looks := 0
+				got := pollAutoSnap(deadline, func() bool {
+					looks++
+					if tc.slow {
+						<-ctx.Done()
+					}
+					return time.Since(start) >= tc.holds
+				})
+				if took := time.Since(start); got != tc.want || took != tc.ends || looks != tc.looks {
+					t.Errorf("pollAutoSnap = %v after %v and %d looks, want %v after %v and %d looks",
+						got, took, looks, tc.want, tc.ends, tc.looks)
+				}
+			})
+		})
 	}
 }
 
 // TestAutoSnapshot_TriggersAtSnapshotEntries checks (a): fewer than
 // SnapshotEntries applied entries take no snapshot; SnapshotEntries more take
 // one on their own, with no RequestSnapshot call.
+// TestAutoSnapDeadline_EndsBeforeTheTestBinary checks that a wait ends at its
+// own bound or autoSnapCloseMargin before the limit of the test binary,
+// whichever is first, so that a slow host ends the test with its own message
+// and not with the stack dump of the binary's time limit.
+func TestAutoSnapDeadline_EndsBeforeTheTestBinary(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		binary  time.Time
+		limited bool
+		want    time.Time
+	}{
+		{"no limit", time.Time{}, false, now.Add(autoSnapWaitBound)},
+		{"limit an hour away", now.Add(time.Hour), true, now.Add(autoSnapWaitBound)},
+		{"limit a minute away", now.Add(time.Minute), true, now.Add(time.Minute - autoSnapCloseMargin)},
+		{"limit nearer than the margin", now.Add(autoSnapCloseMargin / 2), true, now.Add(-autoSnapCloseMargin / 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := autoSnapDeadline(now, tc.binary, tc.limited); !got.Equal(tc.want) {
+				t.Errorf("the wait ends %v after its start, want %v", got.Sub(now), tc.want.Sub(now))
+			}
+		})
+	}
+}
+
 func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, autoSnapEntries)
@@ -341,7 +450,7 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 
 	r := &autoSnapSM{}
 	h = startAutoSnapHost(t, walDir, nodeDir, r, autoSnapEntries)
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	var got interface{}
 	var err error
@@ -380,7 +489,7 @@ func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 		t.Fatalf("SnapshotsDisabled shard took %d snapshots %v on its own, want none",
 			len(saves), saves)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	ctx, cancel := context.WithDeadline(context.Background(), autoSnapWaitEnd(t))
 	defer cancel()
 	index, err := h.SyncRequestSnapshot(ctx, autoSnapShardID, SnapshotOption{})
 	if err != nil {

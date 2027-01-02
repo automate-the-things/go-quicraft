@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.3. The version, the tag and the GitHub release of
+# release-publish: v1.9. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -37,6 +37,24 @@
 # next code commit, does it.
 # A tag without that subject (a hand tag, an older workflow's tag) is never
 # resumed; it only counts as the highest version.
+# A release candidate tag (vX.Y.Z-rc.N) does not move the count: the alphas stay in the line below the next stable version. "The highest
+# tag" is everywhere here the highest one that is not a candidate, and a VERSION
+# that names a candidate is no floor. Only that exact form is a candidate; any
+# other suffix counts by its X.Y.Z. A commit that a candidate or a stable tag
+# (exactly vX.Y.Z) names or contains gets no alpha, also when its green run ends
+# after the tag. `publish` reads the tags twice for this: before the draft and
+# again just before it tags. When the second reading refuses, it deletes the draft.
+# GitHub refuses the job's token a tag on a commit whose files under
+# .github/workflows/ are not those of main. When they differ already, `plan`
+# gives the commit it chose no tag, so no gate and no build runs for it. When
+# main's workflow files changed while the gates or the upload ran, `publish`
+# makes no tag and keeps no draft of its own. Both end with a notice and exit 0,
+# and the run of a newer commit on main publishes under the same number. A
+# release whose tags exist is never stopped.
+# A workflow change that lands between the last comparison and the push still
+# fails the run, and the next run replaces the draft.
+# VERSION must be a whole version, X.Y.Z with an optional leading v, pre-release
+# and build part; anything else ends `plan` and `publish`.
 #
 # Environment:
 #   HEAD_SHA         finish, plan: the commit whose CI run on main was green
@@ -44,12 +62,18 @@
 #   RELEASE_SHA      publish: plan's `sha`
 #   RELEASE_MODULES  nested Go modules tagged in lockstep ("sdk/go test/x")
 #   RELEASE_IMAGES   images without a tag; build pushed each as :sha-<commit>
+#   GITHUB_OUTPUT    the step's output file. publish writes published=true, or
+#                    published=false when it stopped, and works without the file
 #   GH_TOKEN         the job's token (plan: actions: read, for the lookup above)
 set -euo pipefail
 # Without this a failed git or gh inside $( ) would read as "no such tag".
 shopt -s inherit_errexit
 
 NUM='(0|[1-9][0-9]*)'
+# release-candidate.mk's form, without the v. [.] and not \., which awk -v would unescape.
+STABLE="${NUM}[.]${NUM}[.]${NUM}"
+CANDIDATE="$STABLE-rc[.][1-9][0-9]*"
+IDS='[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*'   # a pre-release or build part
 SUBJECT='release-on-push:'
 DOCS_ONLY_PATTERN='(\.md$|^docs/)'   # as in ci.yml
 read -r -a MODULES <<<"${RELEASE_MODULES:-}"
@@ -57,14 +81,25 @@ read -r -a IMAGES <<<"${RELEASE_IMAGES:-}"
 
 fail() { echo "::error::$*" >&2; exit 1; }
 
+# Every root tag but the release candidates, the highest first.
+counted_tags() { # [git tag options]
+  git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname "$@" | awk -v rc="^v$CANDIDATE\$" '$0 !~ rc'
+}
+
 highest_tag() {
   local all
-  all=$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname)
+  all=$(counted_tags)
   printf '%s' "${all%%$'\n'*}"
 }
 
+# A candidate or stable tag that names or contains this commit, or nothing.
+named_release() { # commit
+  git tag --list 'v*' --contains "$1" | awk -v rc="^v$CANDIDATE\$" -v stable="^v$STABLE\$" '($0 ~ rc || $0 ~ stable) && !n++'
+}
+
 # The next version: the highest tag with PATCH + 1, or VERSION when that is
-# above it. VERSION is only the floor; nothing here writes it.
+# above it. VERSION is only the floor, and no floor when it names a release
+# candidate; nothing here writes it.
 next_tag() {
   local highest core next='' floor
   highest=$(highest_tag)
@@ -74,8 +109,16 @@ next_tag() {
     next="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
   fi
   [ -f VERSION ] || fail "this commit has no VERSION file"
-  floor=$(tr -d '[:space:]' < VERSION); floor=${floor#v}; floor=${floor%%-*}
-  [[ $floor =~ ^$NUM\.$NUM\.$NUM$ ]] || fail "VERSION does not name an X.Y.Z version"
+  # Space around the version goes; a second line stays and fails the form check.
+  floor=$(<VERSION)
+  floor=${floor#"${floor%%[![:space:]]*}"}
+  floor=${floor%"${floor##*[![:space:]]}"}
+  if [[ $floor =~ ^v?$CANDIDATE$ ]]; then
+    [ -n "$next" ] || fail "VERSION names the release candidate $floor and no alpha or stable tag exists: there is no number to count from"
+    printf 'v%s-alpha' "$next"; return
+  fi
+  [[ $floor =~ ^v?($STABLE)(-$IDS)?([+]$IDS)?$ ]] || fail "VERSION does not name an X.Y.Z version"
+  floor=${BASH_REMATCH[1]}
   if [ -z "$next" ] || [ "$(printf '%s\n%s\n' "$next" "$floor" | sort -V | tail -n 1)" != "$next" ]; then
     next=$floor
   fi
@@ -91,6 +134,22 @@ tag_names() { # tag: the root tag and one per lockstep module
   local m
   printf '%s\n' "$1"
   for m in "${MODULES[@]}"; do printf '%s/%s\n' "$m" "$1"; done
+}
+
+# Ends the script unless $1 is still the number for commit $2.
+still_next() { # tag commit
+  local highest at named next
+  highest=$(highest_tag)
+  if [ -n "$highest" ]; then
+    at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
+    if [ "$at" = "$2" ] || ! git merge-base --is-ancestor "$at" "$2"; then
+      fail "$highest was tagged on $at while the gates ran: $2 gets no version"
+    fi
+  fi
+  named=$(named_release "$2")
+  [ -z "$named" ] || fail "$named, tagged while the gates ran, contains $2: it gets no alpha"
+  next=$(next_tag)
+  [ "$next" = "$1" ] || fail "$1 is no longer the next version: $next is"
 }
 
 # none | <commit> on the remote; an unreadable remote ends the script.
@@ -123,6 +182,18 @@ release_state() {
 on_main() { # commit
   git fetch -q --tags origin refs/heads/main
   git merge-base --is-ancestor "$1" FETCH_HEAD || fail "commit $1 is not on main"
+}
+
+# True, with a notice, when any workflow file of this commit is not the one main
+# has now: for `plan` and `publish`. It is called in an `if`, where a failed command does
+# not end the script, so each one says so itself.
+stopped_by_workflows() { # tag commit
+  local changed
+  git fetch -q --no-tags origin refs/heads/main || fail "cannot read main to compare the workflow files of $2"
+  changed=$(git diff --name-only --no-renames "$2" FETCH_HEAD -- ':/.github/workflows') ||
+    fail "cannot compare the workflow files of $2 with main"
+  [ -n "$changed" ] || return 1
+  echo "::notice::$2 is not released as $1: main has other workflow files now (${changed//$'\n'/, }), and GitHub refuses this token a tag on such a commit. The release run of a newer commit on main publishes."
 }
 
 # The last two steps of a release whose tags are pushed: safe to repeat.
@@ -182,13 +253,15 @@ docs_only() { # commit
 # For a documentation commit: the commit whose green CI run tested the newest
 # code since the highest tag, or nothing. A failed lookup ends the script.
 tested_code() { # documentation commit, highest tag's commit or empty
-  local commit list code='' runs
+  local commit list code='' runs named
   list=$(git rev-list --first-parent "$1" ${2:+"^$2"})
   while IFS= read -r commit; do
     [ -n "$commit" ] || continue
     if ! docs_only "$commit"; then code=$commit; break; fi
   done <<<"$list"
   [ -n "$code" ] || return 0
+  named=$(named_release "$code")
+  [ -z "$named" ] || return 0
   list=$(git rev-list --first-parent --reverse "$code..$1")
   while IFS= read -r commit; do
     # A run's conclusion is empty until it has ended.
@@ -202,7 +275,7 @@ tested_code() { # documentation commit, highest tag's commit or empty
 
 plan() {
   : "${HEAD_SHA:?}" "${GITHUB_OUTPUT:?}"
-  local highest at tag sha name state got
+  local highest at tag sha name state got named
   [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || fail "the checkout is not $HEAD_SHA"
   on_main "$HEAD_SHA"
   highest=$(highest_tag)
@@ -226,6 +299,8 @@ plan() {
       fail "$highest and $HEAD_SHA have divergent histories"
     fi
   fi
+  named=$(named_release "$HEAD_SHA")
+  if [ -n "$named" ]; then echo "$HEAD_SHA is contained in $named: nothing to release"; return; fi
   sha=$HEAD_SHA
   if docs_only "$HEAD_SHA"; then
     sha=$(tested_code "$HEAD_SHA" "${at:-}")
@@ -239,13 +314,14 @@ plan() {
     got=$(remote_commit "$name")
     [ "$got" = none ] || fail "$name already exists on $got"
   done < <(tag_names "$tag")
+  if stopped_by_workflows "$tag" "$sha"; then return; fi
   echo "$sha becomes $tag when its release gates pass (highest tag: ${highest:-none})"
   printf 'tag=%s\nversion=%s\nsha=%s\n' "$tag" "${tag#v}" "$sha" >> "$GITHUB_OUTPUT"
 }
 
 notes() { # tag commit
   local previous
-  previous=$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname --merged "$2" | grep -vxF -- "$1" | sed -n 1p || true)
+  previous=$(counted_tags --merged "$2" | awk -v tag="$1" '$0 != tag && !n++')
   echo "Commit $2, every release gate green."
   echo
   git log --no-merges --format='- %s' "${previous:+$previous..}$2"
@@ -253,7 +329,7 @@ notes() { # tag commit
 
 publish() {
   : "${RELEASE_TAG:?}" "${RELEASE_SHA:?}"
-  local tag=$RELEASE_TAG sha=$RELEASE_SHA dir=${1:?the assets directory} name got state have=0 all=0 highest at
+  local tag=$RELEASE_TAG sha=$RELEASE_SHA dir=${1:?the assets directory} name got state have=0 all=0
   [ "$(git rev-parse HEAD)" = "$sha" ] || fail "the checkout is not $sha"
   on_main "$sha"
 
@@ -274,14 +350,7 @@ publish() {
     esac
   done < <(tag_names "$tag")
   if [ "$have" -eq 0 ]; then
-    highest=$(highest_tag)
-    if [ -n "$highest" ]; then
-      at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
-      if [ "$at" = "$sha" ] || ! git merge-base --is-ancestor "$at" "$sha"; then
-        fail "$highest was tagged on $at while the gates ran: $sha gets no version"
-      fi
-    fi
-    [ "$(next_tag)" = "$tag" ] || fail "$tag is no longer the next version: $(next_tag) is"
+    still_next "$tag" "$sha"
   elif [ "$have" -ne "$all" ] || ! own_tag "$tag"; then
     fail "$tag exists and this workflow did not make it whole: a person must look"
   fi
@@ -290,10 +359,18 @@ publish() {
   if [ "$state" = published ]; then
     # A person published it; without our tag set that is not ours to finish.
     [ "$have" -eq "$all" ] || fail "release $tag is published without its tags"
-    echo "$tag is already published"; return
+    echo "$tag is already published"
+    echo published=true >> "${GITHUB_OUTPUT:-/dev/null}"; return
   fi
   # Tags are pushed only behind a complete draft: that draft is the release.
-  if [ "$state" = draft ] && [ "$have" -eq "$all" ]; then publish_draft "$tag" "$sha"; return; fi
+  if [ "$state" = draft ] && [ "$have" -eq "$all" ]; then
+    publish_draft "$tag" "$sha"
+    echo published=true >> "${GITHUB_OUTPUT:-/dev/null}"; return
+  fi
+  if [ "$have" -eq 0 ] && stopped_by_workflows "$tag" "$sha"; then
+    echo published=false >> "${GITHUB_OUTPUT:-/dev/null}" || fail "cannot write the output"
+    return
+  fi
   # Any other draft is incomplete or may hold another build's assets.
   [ "$state" = none ] || gh release delete "$tag" --yes
 
@@ -311,6 +388,17 @@ publish() {
   gh release edit "$tag" --title "$tag"
 
   if [ "$have" -eq 0 ]; then
+    # The upload took time: a candidate or a higher tag may have come since.
+    # An exit here leaves no tag, so the draft made above goes with it.
+    DROP_DRAFT=$tag
+    trap 'gh release delete "$DROP_DRAFT" --yes || echo "::warning::the draft of $DROP_DRAFT could not be deleted" >&2' EXIT
+    on_main "$sha"
+    still_next "$tag" "$sha"
+    if stopped_by_workflows "$tag" "$sha"; then   # the trap deletes the draft
+      echo published=false >> "${GITHUB_OUTPUT:-/dev/null}" || fail "cannot write the output"
+      return
+    fi
+    trap - EXIT
     local refs=()
     while IFS= read -r name; do
       git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
@@ -322,6 +410,7 @@ publish() {
   fi
 
   publish_draft "$tag" "$sha"
+  echo published=true >> "${GITHUB_OUTPUT:-/dev/null}"
 }
 
 case ${1:-} in

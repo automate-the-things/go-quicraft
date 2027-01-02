@@ -15,6 +15,7 @@
 package server
 
 import (
+	"math"
 	"sync"
 	"testing"
 )
@@ -398,8 +399,8 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 		rl.Tick()
 	}
 
-	// At exactly 70: limitedBy returns maxSz >= maxSize*7/10
-	// which is 70 >= 70 = true, so we should still be limited.
+	// At exactly 70 the size is not below 70 percent of 100, so the limiter
+	// stays limited (BelowRelease).
 	rl.Set(70)
 	if !rl.RateLimited() {
 		t.Fatal("expected still rate limited at exactly 70% (>= threshold)")
@@ -410,10 +411,48 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 		rl.Tick()
 	}
 
-	// At 69: 69 >= 70 is false, so we should exit rate limiting.
+	// 69 is below 70 percent of 100, so the limiter is released.
 	rl.Set(69)
 	if rl.RateLimited() {
 		t.Fatal("expected not rate limited at 69%")
+	}
+}
+
+// TestInMemRateLimiter_ReleaseLevelIsExact pins that a size counts as released
+// exactly when it is below 70 percent of the limit: also when 70 percent of
+// the limit is not a whole number of bytes, and when the limit is so large
+// that seven times it does not fit in a uint64.
+func TestInMemRateLimiter_ReleaseLevelIsExact(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+		below uint64 // the largest size below 70 percent of limit
+	}{
+		{"70 percent is whole", 1000, 699},
+		{"70 percent is 700.7", 1001, 700},
+		{"70 percent is 706.3", 1009, 706},
+		{"70 percent is 0.7", 1, 0},
+		{"70 percent is 1.4", 2, 1},
+		{"largest limit that divides by ten", math.MaxUint64 - 5, 12912720851596686126},
+		{"largest limit", math.MaxUint64, 12912720851596686130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, size := range []struct {
+				held     uint64
+				released bool
+			}{{tc.below, true}, {tc.below + 1, false}} {
+				rl := NewInMemRateLimiter(tc.limit)
+				if got := rl.BelowRelease(size.held); got != size.released {
+					t.Errorf("BelowRelease(%d) with limit %d = %t, want %t", size.held, tc.limit, got, size.released)
+				}
+				// The limiter itself applies the same level.
+				rl.LimitNow()
+				rl.Set(size.held)
+				if got := rl.RateLimited(); got == size.released {
+					t.Errorf("a limited limiter holding %d of %d bytes: limited = %t, want %t", size.held, tc.limit, got, !size.released)
+				}
+			}
+		})
 	}
 }
 
@@ -444,6 +483,49 @@ func TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce(t *testing.T) {
 	rl.Set(150)
 	if !rl.RateLimited() {
 		t.Fatal("an oversized entry inside the release's debounce window was admitted")
+	}
+}
+
+// TestInMemRateLimiter_ReleaseWithFiveTickReports pins the first tick a leader
+// admits on when its followers report every five ticks, an election timeout
+// shorter than the limiter's minimum time in one state: the tick after the
+// report below the release level, and never before the eleventh tick after it
+// began to refuse, because the minimum must be passed and not only reached.
+func TestInMemRateLimiter_ReleaseWithFiveTickReports(t *testing.T) {
+	const interval = 5
+	for _, tc := range []struct {
+		name        string
+		room        int // ticks after the limit at which the report names room
+		wantRelease int
+	}{
+		{"room in the first report", interval, 11},
+		{"room in the second report", 2 * interval, 11},
+		{"room in the third report", 3 * interval, 3*interval + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := NewInMemRateLimiter(100)
+			rl.SetReportInterval(interval)
+			rl.Tick()
+			rl.SetFollowerState(2, 1000)
+			if !rl.RateLimited() {
+				t.Fatal("not limited by a full follower")
+			}
+			// As the raft goroutine does: tick, evaluate, then take the
+			// reports that arrived.
+			for tick := 1; tick <= tc.wantRelease; tick++ {
+				rl.Tick()
+				if limited, want := rl.RateLimited(), tick < tc.wantRelease; limited != want {
+					t.Fatalf("limited = %t %d ticks after the limit, want the release at tick %d", limited, tick, tc.wantRelease)
+				}
+				if tick%interval == 0 {
+					size := uint64(1000)
+					if tick >= tc.room {
+						size = 10
+					}
+					rl.SetFollowerState(2, size)
+				}
+			}
+		})
 	}
 }
 

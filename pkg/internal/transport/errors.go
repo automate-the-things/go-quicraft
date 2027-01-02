@@ -49,6 +49,11 @@ var (
 	// refused by the peer-verification exchange (peerproof.go).
 	ErrPeerVerification = errors.New("transport: peer verification failed")
 
+	// ErrPeerHookConflict is returned for a Config that sets both
+	// PeerVerifier and PeerAuthenticator: a connection runs one version of
+	// the exchange, and a peer must not choose which.
+	ErrPeerHookConflict = errors.New("transport: PeerVerifier and PeerAuthenticator are both set")
+
 	// ErrPeerIdentityMismatch is returned when an inbound message batch
 	// carries a DeploymentID other than the configured one.
 	ErrPeerIdentityMismatch = errors.New("transport: peer identity mismatch")
@@ -112,6 +117,10 @@ var (
 	// ErrNodeIdentityChanged is the sentinel form of
 	// NodeIdentityChangedError, for errors.Is() matching.
 	ErrNodeIdentityChanged = errors.New("transport: reloaded certificate changes the node identity")
+
+	// ErrNoRevAvailContradiction is the sentinel form of
+	// NoRevAvailContradictionError, for errors.Is() matching.
+	ErrNoRevAvailContradiction = errors.New("transport: peer certificate contradicts its noRevAvail extension")
 
 	// ErrInvalidMaxStreamsPerConnection is returned when MaxStreamsPerConnection < 1.
 	ErrInvalidMaxStreamsPerConnection = errors.New("transport: max streams per connection must be >= 1")
@@ -181,7 +190,7 @@ const (
 	// QUICErrPeerProof closes a connection, from either end, whose
 	// peer-verification exchange failed: no proof, a proof the hook refused,
 	// a malformed proof frame, a hook error or a timeout. See
-	// verifyPeerOutbound and verifyPeerInbound (peerproof.go).
+	// QUICTransport.verifyPeer.
 	QUICErrPeerProof quic.ApplicationErrorCode = 0xA
 
 	// QUICErrMemberClosed closes every connection, inbound, outbound, draining
@@ -466,19 +475,22 @@ type PeerVerificationReason uint8
 const (
 	// PeerVerificationNoProof means the peer sent no peer-proof frame, another
 	// frame first, an empty proof or a malformed frame, or the stream ended
-	// before the proof did. It is also the reason when the proof stream cannot
+	// before the proof did. In the second version (peerauth.go) a request or
+	// an authenticator is meant, here and below. It is also the reason when the proof stream cannot
 	// be opened, accepted, read, written or closed.
 	PeerVerificationNoProof PeerVerificationReason = iota + 1
 	// PeerVerificationHookRefused means this node's hook refused the peer's proof.
 	PeerVerificationHookRefused
 	// PeerVerificationProveFailed means this node's hook returned an error, an
-	// empty proof or one longer than MaxPeerProofSize when asked to prove.
+	// empty message or one over its limit when asked for one to send, or failed
+	// to begin.
 	PeerVerificationProveFailed
 	// PeerVerificationProofTooLarge means the peer's proof frame declares a proof
-	// longer than MaxPeerProofSize.
+	// longer than its limit: MaxPeerProofSize, or MaxPeerRequestSize and
+	// MaxPeerAuthenticatorSize in the second version.
 	PeerVerificationProofTooLarge
 	// PeerVerificationUnknownVersion means the peer's proof frame carries a proof
-	// version this build does not know.
+	// version other than the one this node's hook speaks.
 	PeerVerificationUnknownVersion
 	// PeerVerificationTimedOut means the exchange did not finish within its bound.
 	PeerVerificationTimedOut
@@ -489,7 +501,8 @@ const (
 	// it keep their numbers.
 	_
 	// PeerVerificationNoBinding means the connection's TLS state gives no
-	// exporter value or no verified peer chain.
+	// exporter value or no verified peer chain, or, in the second version,
+	// names no local certificate.
 	PeerVerificationNoBinding
 )
 
@@ -1003,6 +1016,31 @@ func (e *NodeIdentityChangedError) Error() string {
 // Is reports whether target matches the sentinel ErrNodeIdentityChanged.
 func (e *NodeIdentityChangedError) Is(target error) bool {
 	return target == ErrNodeIdentityChanged
+}
+
+// NoRevAvailContradictionError reports a certificate in a peer's verified chain
+// that says it has no revocation information (noRevAvail, RFC 9608) and is also
+// a CA certificate or names a place to get that information. RFC 9608 Section 3
+// makes such a certificate invalid, so the handshake is refused. The remedy is
+// to re-issue the certificate without one of the two.
+type NoRevAvailContradictionError struct {
+	// Serial is the serial number of the certificate in hexadecimal. It can
+	// be that of an intermediate certificate.
+	Serial string
+	// Conflict names what contradicts noRevAvail, for example "CA flag" or
+	// "OCSP location".
+	Conflict string
+}
+
+// Error returns a human-readable description of the contradiction.
+func (e *NoRevAvailContradictionError) Error() string {
+	return fmt.Sprintf("transport: peer certificate with serial %s is invalid: "+
+		"it has the noRevAvail extension and also: %s (RFC 9608 Section 3)", e.Serial, e.Conflict)
+}
+
+// Is reports whether target matches the sentinel ErrNoRevAvailContradiction.
+func (e *NoRevAvailContradictionError) Is(target error) bool {
+	return target == ErrNoRevAvailContradiction
 }
 
 // PromiscuousPeerCertificateError reports that an inbound peer's verified leaf

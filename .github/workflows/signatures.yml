@@ -1,4 +1,12 @@
-# signatures-template: v2.3 (ci-template v1.87.0) — the commit signature gate.
+# signatures-template: v2.4 (ci-template v1.87.0) — the commit signature gate.
+#
+# v2.4 (2026-12-29): an edit of a pull request's title or body no longer
+# cancels a run. `edited` stays a trigger, because a change of the base branch
+# is an edit too; an edit that leaves the base alone now runs in a group of its
+# own (Signatures-<number>-edit-<run id>), so it cancels nothing and nothing
+# cancels it. A new commit and a base change still share Signatures-<number>.
+# No job is skipped: a skipped required check reads as passed and would cover
+# an earlier failure on the same head.
 #
 # v2.3 (2026-12-26): a push to main that changes documentation
 # only starts no run. The pull request run (pull_request_target) still checks
@@ -49,12 +57,13 @@ on:
   push:
     branches: [main]
     # A push that changes documentation only starts no run
-    # (2026-12-26). The same rule as ci.yml's DOCS_ONLY_PATTERN;
+    # (2026-12-26). The same rule as ci.yml's DOCS_PUSH_PATTERN;
     # testdata/ci-docs-push-tests.py compares the two.
     paths-ignore: ['**.md', 'docs/**']
 
+# An edit without a base change (title, body) gets its own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}${{ (github.event.action == 'edited' && !github.event.changes.base) && format('-edit-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:

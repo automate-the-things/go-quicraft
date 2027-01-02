@@ -496,6 +496,10 @@ type QUICTransport struct {
 	// outstanding calls, or nil without a hook.
 	peerVerifier PeerVerifier
 
+	// peerAuthenticator is Config.PeerAuthenticator bounded likewise, or nil.
+	// At most one of the two hooks is set (Config.Validate).
+	peerAuthenticator PeerAuthenticator
+
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
 	// rate by one authenticated peer, and slog's default handler writes
@@ -754,6 +758,7 @@ func NewQUICTransport(
 	t.snapshotRecv.metrics = cfg.Metrics
 	t.revocationChecker = checker
 	t.peerVerifier = boundPeerVerifier(cfg.PeerVerifier, maxPeerHookCalls)
+	t.peerAuthenticator = boundPeerAuthenticator(cfg.PeerAuthenticator, maxPeerHookCalls)
 
 	return t, nil
 }
@@ -1673,8 +1678,9 @@ func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth)
 	return o.MessageHandler.HandleMessage(batch, peer)
 }
 
-// netFaultKey hashes what the wire carries of m, so the sender and the
-// receiver of one message compute the same key. Origin never crosses the
+// netFaultKey hashes what the wire carries of m. Only the sending side uses it:
+// offer files the identity of a queued message under this key, and take finds it
+// again when the queue's worker takes the message. Origin never crosses the
 // wire and is left out.
 func netFaultKey(m *proto.Message) uint64 {
 	h := fnv.New64a()

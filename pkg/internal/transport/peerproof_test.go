@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -322,6 +323,210 @@ func TestPeerProofFrame_HeaderRefused(t *testing.T) {
 	if _, err := readPeerProofFrame(bytes.NewReader(raw), DefaultWireWindow()); !errors.As(err, &fv) {
 		t.Fatalf("bad frame version err = %v, want *FrameVersionError", err)
 	}
+}
+
+// openProofStream opens the proof stream of a new connection and returns the
+// exchange of the named end with the peer's connection and stream. The
+// exchange is bounded as the transport bounds it: on the acceptor also by the
+// life of the connection.
+func openProofStream(t *testing.T, dialer bool) (x *peerExchange, peer *quic.Conn, peerStream *quic.Stream) {
+	t.Helper()
+	dialConn, acceptConn := connWithStreamLimit(t, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	t.Cleanup(cancel)
+	dialed, err := dialConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open the proof stream: %v", err)
+	}
+	// The acceptor learns of the stream with the first byte on it.
+	if _, err := dialed.Write([]byte{0}); err != nil {
+		t.Fatalf("write the first byte: %v", err)
+	}
+	accepted, err := acceptConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatalf("accept the proof stream: %v", err)
+	}
+	if _, err := accepted.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("read the first byte: %v", err)
+	}
+	if dialer {
+		return &peerExchange{ctx: ctx, conn: dialConn, win: DefaultWireWindow(), stream: dialed}, acceptConn, accepted
+	}
+	inbound, stop := context.WithTimeout(acceptConn.Context(), peerProofTestDeadline)
+	t.Cleanup(stop)
+	return &peerExchange{ctx: inbound, conn: acceptConn, inbound: true, win: DefaultWireWindow(), stream: accepted}, dialConn, dialed
+}
+
+// eachFrameVersion runs test for each end and the frame of each version.
+func eachFrameVersion(t *testing.T, test func(t *testing.T, dialer bool, version byte, limit uint32)) {
+	t.Helper()
+	for _, v := range []struct {
+		name    string
+		version byte
+		limit   uint32
+	}{
+		{"version 1", PeerProofVersion, MaxPeerProofSize},
+		{"version 2", PeerAuthenticatorVersion, MaxPeerAuthenticatorSize},
+	} {
+		for _, dialer := range []bool{true, false} {
+			t.Run(v.name+"/"+sideName(dialer), func(t *testing.T) { test(t, dialer, v.version, v.limit) })
+		}
+	}
+}
+
+// TestPeerProofFrame_FramingErrorSurvivesClose: a malformed frame that was read
+// completely refuses the peer with its own reason, also when the peer closed
+// the connection normally before the failure is classified.
+func TestPeerProofFrame_FramingErrorSurvivesClose(t *testing.T) {
+	eachFrameVersion(t, func(t *testing.T, dialer bool, version byte, limit uint32) {
+		good := func() []byte { return peerProofFrameBytes(FlagPeerProof, 2, []byte{version, 'p'}) }
+		badMagic, badVersion := good(), good()
+		badMagic[0] ^= 0xFF
+		badVersion[2] = 0xEE
+		for _, tc := range []struct {
+			name  string
+			frame []byte
+			want  PeerVerificationReason
+		}{
+			{"bytes after the last frame", append(good(), 0), PeerVerificationNoProof},
+			{"bad magic", badMagic, PeerVerificationNoProof},
+			{"unsupported frame version", badVersion, PeerVerificationNoProof},
+			{"bad flags", peerProofFrameBytes(FlagPeerProof|FlagCompressed, 2, []byte{version, 'p'}), PeerVerificationNoProof},
+			{"no payload", peerProofFrameBytes(FlagPeerProof, 0, nil), PeerVerificationNoProof},
+			{"no message", peerProofFrameBytes(FlagPeerProof, 1, []byte{version}), PeerVerificationNoProof},
+			{"over the limit", peerProofFrameBytes(FlagPeerProof, limit+2, nil), PeerVerificationProofTooLarge},
+			{"unknown version", peerProofFrameBytes(FlagPeerProof, 2, []byte{0xEE, 'p'}), PeerVerificationUnknownVersion},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				x, peer, stream := openProofStream(t, dialer)
+				if _, err := stream.Write(tc.frame); err != nil {
+					t.Fatalf("write the frame: %v", err)
+				}
+				_, err := readPeerFrame(x.stream, x.win, version, limit)
+				if err == nil {
+					err = readPeerStreamEnd(x.stream)
+				}
+				if err == nil {
+					t.Fatal("the malformed frame was read")
+				}
+				_ = peer.CloseWithError(0, "going away")
+				<-x.conn.Context().Done()
+				wantReason(t, sideName(dialer), x.fail(PeerVerificationNoProof, err), tc.want)
+			})
+		}
+	})
+}
+
+// takenReader passes reads on to r and closes taken when it is asked for more
+// after it has handed out want bytes.
+type takenReader struct {
+	r     io.Reader
+	want  int
+	taken chan struct{}
+}
+
+func (r *takenReader) Read(p []byte) (int, error) {
+	if r.want == 0 {
+		r.want = -1
+		close(r.taken)
+	}
+	n, err := r.r.Read(p)
+	r.want -= n
+	return n, err
+}
+
+// cutFrames returns the starts of a frame of version that end inside it: in the
+// header, right after it, and in the first and in a later piece of the payload.
+func cutFrames(version byte) map[string][]byte {
+	later := make([]byte, peerFrameScratch+100)
+	later[0] = version
+	return map[string][]byte{
+		"part of the header":        {MagicByte0, MagicByte1},
+		"header alone":              peerProofFrameBytes(FlagPeerProof, 9, nil),
+		"part of the payload":       peerProofFrameBytes(FlagPeerProof, 9, []byte{version, 'p'}),
+		"part of a longer payload":  peerProofFrameBytes(FlagPeerProof, 2*peerFrameScratch, later),
+		"whole pieces of a payload": peerProofFrameBytes(FlagPeerProof, 2*peerFrameScratch, later[:peerFrameScratch]),
+	}
+}
+
+// TestPeerProofFrame_CutShortIsConnectionLost: a frame the end of the
+// connection cut short was never read completely, so nothing is refused. The
+// connection ends only once the reader has taken what was sent of the frame and
+// waits for the rest.
+func TestPeerProofFrame_CutShortIsConnectionLost(t *testing.T) {
+	eachFrameVersion(t, func(t *testing.T, dialer bool, version byte, limit uint32) {
+		cases := cutFrames(version)
+		cases["nothing sent"] = nil
+		for name, sent := range cases {
+			t.Run(name, func(t *testing.T) {
+				x, peer, stream := openProofStream(t, dialer)
+				if _, err := stream.Write(sent); err != nil {
+					t.Fatalf("write the start of the frame: %v", err)
+				}
+				r := &takenReader{r: x.stream, want: len(sent), taken: make(chan struct{})}
+				read := make(chan error, 1)
+				go func() {
+					_, err := readPeerFrame(r, x.win, version, limit)
+					read <- err
+				}()
+				select {
+				case <-r.taken:
+				case err := <-read:
+					t.Fatalf("the read ended before the connection did: %v", err)
+				case <-x.ctx.Done():
+					t.Fatal("the reader never took the start of the frame")
+				}
+				_ = peer.CloseWithError(0, "going away")
+				if err := x.fail(PeerVerificationNoProof, <-read); !errors.Is(err, errPeerProofConnLost) {
+					t.Fatalf("err = %v, want errPeerProofConnLost", err)
+				}
+			})
+		}
+	})
+}
+
+// readEndedStream has the peer send sent and end its stream, reads a frame, and
+// then ends the connection before it returns what the exchange reports.
+func readEndedStream(t *testing.T, dialer bool, version byte, limit uint32, sent []byte) error {
+	t.Helper()
+	x, peer, stream := openProofStream(t, dialer)
+	if _, err := stream.Write(sent); err != nil {
+		t.Fatalf("write the start of the frame: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("end the stream: %v", err)
+	}
+	_, err := readPeerFrame(x.stream, x.win, version, limit)
+	if err == nil {
+		t.Fatal("the cut frame was read")
+	}
+	_ = peer.CloseWithError(0, "going away")
+	<-x.conn.Context().Done()
+	return x.fail(PeerVerificationNoProof, err)
+}
+
+// TestPeerProofFrame_CutShortByTheStreamIsRefused: a peer that ends its stream
+// inside a frame has sent a malformed one, also when the connection has ended
+// by the time the failure is classified.
+func TestPeerProofFrame_CutShortByTheStreamIsRefused(t *testing.T) {
+	eachFrameVersion(t, func(t *testing.T, dialer bool, version byte, limit uint32) {
+		for name, sent := range cutFrames(version) {
+			t.Run(name, func(t *testing.T) {
+				wantReason(t, sideName(dialer), readEndedStream(t, dialer, version, limit, sent), PeerVerificationNoProof)
+			})
+		}
+	})
+}
+
+// TestPeerProofFrame_StreamEndedBeforeAFrame: a stream that ends where a frame
+// would start holds no malformed frame. A host without a hook that stops ends
+// the stream so, and then the connection: that is a lost connection.
+func TestPeerProofFrame_StreamEndedBeforeAFrame(t *testing.T) {
+	eachFrameVersion(t, func(t *testing.T, dialer bool, version byte, limit uint32) {
+		if err := readEndedStream(t, dialer, version, limit, nil); !errors.Is(err, errPeerProofConnLost) {
+			t.Fatalf("err = %v, want errPeerProofConnLost", err)
+		}
+	})
 }
 
 // TestValidateFrameHeader_StillRefusesProofFlag checks that the message and

@@ -381,9 +381,10 @@ func trimClaims() {
 // socket and closes it again; the caller gets the address, not the descriptor.
 //
 // A ZERO ListenConfig, deliberately: no Control hook, so the probe carries no
-// socket options of its own. For UDP that is the bind the QUIC transport makes,
-// which a live holder refuses, and that refusal is how a host another process
-// already started is detected. A reuse option on the probe would only widen
+// socket options of its own. For UDP, like the QUIC transport's bind, it sets
+// no address-reuse option, so a live holder refuses it, and that refusal is how
+// a host another process already started is detected (the transport also sizes
+// the socket buffers first). A reuse option on the probe would only widen
 // what it can bind through (on Windows, SO_REUSEADDR binds over a live holder).
 // For TCP, Go sets SO_REUSEADDR on a listener by default, and SO_REUSEADDR
 // permits binding over a socket in TIME_WAIT, never over a LIVE listener; two

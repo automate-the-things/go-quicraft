@@ -206,7 +206,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 
 	// Stop the leading full replica: the survivor needs the witness's vote to
 	// become leader and its ack to commit.
-	stopped := leaderWithCaughtUpPeer(t, nodes, leader)
+	stopped := leaderWithCaughtUpPeer(t, nodes)
 	survivor := 1 - stopped
 	nodes[stopped].host.Close()
 	nodes[stopped].host = nil
@@ -271,54 +271,286 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 // the witness has the newer log and refuses its vote to the survivor, and a
 // witness never campaigns: the shard has no leader until the stopped replica
 // returns.
-func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode, leader func() int) int {
+func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode) int {
 	t.Helper()
-	var (
-		lead                       int
-		leaderApplied, peerApplied uint64
-		lastErr                    error
-	)
-	if waitUntil(witnessReplicaWait, func() bool {
-		lead = leader()
-		h, peer := nodes[lead].host, nodes[1-lead].host
-		// The read returns once the leader has applied an entry of its own
-		// term, so the index below covers all it inherited or appended on
-		// its election.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, lastErr = h.SyncRead(ctx, witnessReplicaShard, "k"); lastErr != nil {
-			return false
-		}
-		before, err := h.ShardInfo(witnessReplicaShard)
-		if err != nil {
-			lastErr = err
-			return false
-		}
-		leaderApplied = before.LastApplied
-		// stillLeads reports whether the replica has led since the read of
-		// its applied index. When it has not, the choice is made again.
-		stillLeads := func() bool {
-			now, err := h.ShardInfo(witnessReplicaShard)
-			return err == nil && before.IsLeader && now.IsLeader && now.Term == before.Term
-		}
-		caughtUp := false
-		waitUntil(witnessReplicaWait, func() bool {
-			info, err := peer.ShardInfo(witnessReplicaShard)
+	info := func(i int) (*ShardInfo, error) {
+		return engineView(nodes[i].host, witnessReplicaShard)
+	}
+	read := func(ctx context.Context, i int) error {
+		_, err := nodes[i].host.SyncRead(ctx, witnessReplicaShard, "k")
+		return err
+	}
+	lead, applied, err := caughtUpLeader(witnessReplicaWait, info, read)
+	if lead < 0 {
+		t.Fatalf("no full replica became leader (last error: %v)", err)
+	}
+	if err != nil {
+		t.Fatalf("full replica %d applied index %d, the leader, replica %d, applied %d: the replicas never agreed under one leader (last error: %v)",
+			2-lead, applied[1-lead], lead+1, applied[lead], err)
+	}
+	return lead
+}
+
+// engineView returns h's report of the shard with the leader and the term of
+// the raft peer. The host's own report takes both from a cached view that the
+// engine's listener updates some time after the peer has changed, so it can
+// still show a term, or a leadership, that is over.
+func engineView(h *Host, shardID uint64) (*ShardInfo, error) {
+	v, err := h.ShardInfo(shardID)
+	if err != nil {
+		return nil, err
+	}
+	node := h.engine.GetNode(shardID)
+	if node == nil {
+		return nil, fmt.Errorf("shard %d has no engine node", shardID)
+	}
+	v.LeaderID, v.Term = node.LeaderAndTerm()
+	v.IsLeader = v.LeaderID == v.ReplicaID
+	return v, nil
+}
+
+// caughtUpLeader chooses between the full replicas 0 and 1: it returns the one
+// that leads once the other has applied all the leader had applied after a
+// linearizable read, with both applied indexes. info reports a replica's view
+// of the shard and read runs the read on it. Nothing is accepted once wait is
+// over: no attempt starts then, and one that is still running fails. The error
+// is then that of the last attempt, and the replica is -1 if none ever led.
+//
+// The read returns once the leader has applied an entry of its own term, so
+// its applied index then covers all it inherited or appended on its election.
+// That holds for the term the read ran in. The term is therefore taken before
+// the read, and an attempt counts only if the replica still leads in it after
+// the last comparison: a replica that lost the leadership and won it again has
+// appended an entry that the applied index may not cover.
+func caughtUpLeader(wait time.Duration, info func(replica int) (*ShardInfo, error),
+	read func(ctx context.Context, replica int) error) (lead int, applied [2]uint64, err error) {
+	deadline := time.Now().Add(wait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	attempt := func() error {
+		var term uint64
+		found := false
+		noLeader := errors.New("no full replica leads the shard")
+		for i := range applied {
+			v, err := info(i)
 			if err != nil {
-				lastErr = err
+				noLeader = err
+				continue
+			}
+			if v.IsLeader {
+				lead, term, found = i, v.Term, true
+				break
+			}
+		}
+		if !found {
+			return noLeader
+		}
+		// leads returns the leader's view while it leads in that term.
+		leads := func() (*ShardInfo, error) {
+			v, err := info(lead)
+			if err != nil {
+				return nil, err
+			}
+			if !v.IsLeader || v.Term != term {
+				return nil, fmt.Errorf("replica %d no longer leads in term %d", lead+1, term)
+			}
+			return v, nil
+		}
+
+		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+		defer rcancel()
+		if err := read(rctx, lead); err != nil {
+			return err
+		}
+		v, err := leads()
+		if err != nil {
+			return err
+		}
+		applied[lead] = v.LastApplied
+
+		var stop error
+		if !waitUntil(time.Until(deadline), func() bool {
+			p, err := info(1 - lead)
+			if err != nil {
+				stop = err
 				return true
 			}
-			peerApplied = info.LastApplied
-			caughtUp = peerApplied >= leaderApplied
-			return caughtUp || !stillLeads()
-		})
-		return caughtUp && stillLeads()
-	}) {
-		return lead
+			applied[1-lead] = p.LastApplied
+			_, stop = leads()
+			return stop != nil || p.LastApplied >= applied[lead]
+		}) {
+			return errors.New("the other full replica stayed behind")
+		}
+		if stop != nil {
+			return stop
+		}
+		// waitUntil calls its condition before it reads the clock.
+		if !time.Now().Before(deadline) {
+			return errors.New("the other full replica was seen caught up only after the deadline")
+		}
+		return nil
 	}
-	t.Fatalf("full replica %d applied index %d, the leader, replica %d, applied %d: the replicas never agreed under one leader (last error: %v)",
-		2-lead, peerApplied, lead+1, leaderApplied, lastErr)
-	return -1
+
+	lead = -1
+	waitUntil(wait, func() bool {
+		if !time.Now().Before(deadline) {
+			if err == nil {
+				err = errors.New("no attempt started before the deadline")
+			}
+			return true
+		}
+		err = attempt()
+		return err == nil
+	})
+	return lead, applied, err
+}
+
+// TestCaughtUpLeader_TermChangeStartsANewAttempt checks that a replica that
+// wins the leadership again during an attempt is not taken as caught up with
+// its peer: its applied index is then still the one of the earlier term, while
+// its log holds the first entry of the new one.
+func TestCaughtUpLeader_TermChangeStartsANewAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringRead bool
+	}{
+		{"before the read's index is taken", true},
+		{"before the peer is compared", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Replica 0 leads in term 3 and both have applied index 10. The
+			// election in term 4 appends index 11, which the second read
+			// finds applied.
+			term, applied, reads := uint64(3), uint64(10), 0
+			info := func(i int) (*ShardInfo, error) {
+				if i == 1 && !tc.duringRead {
+					term = 4
+				}
+				return &ShardInfo{IsLeader: i == 0, Term: term, LastApplied: applied}, nil
+			}
+			read := func(context.Context, int) error {
+				reads++
+				if reads > 1 {
+					applied = 11
+				} else if tc.duringRead {
+					term = 4
+				}
+				return nil
+			}
+			lead, got, err := caughtUpLeader(time.Minute, info, read)
+			if err != nil {
+				t.Fatalf("caughtUpLeader: %v", err)
+			}
+			if reads != 2 {
+				t.Fatalf("the leader was accepted after %d reads, want 2: one per attempt", reads)
+			}
+			if want := [2]uint64{11, 11}; lead != 0 || got != want {
+				t.Fatalf("caughtUpLeader = replica %d, applied %v, want replica 0, applied %v", lead, got, want)
+			}
+		})
+	}
+}
+
+// TestCaughtUpLeader_NothingIsAcceptedAfterTheDeadline checks both places
+// where caughtUpLeader compares its deadline with the clock: no attempt starts
+// once the wait is over, and an attempt whose read used up the wait fails,
+// although the replicas agree when it is compared.
+func TestCaughtUpLeader_NothingIsAcceptedAfterTheDeadline(t *testing.T) {
+	infos, reads := 0, 0
+	info := func(i int) (*ShardInfo, error) {
+		infos++
+		return &ShardInfo{IsLeader: i == 0, Term: 3, LastApplied: 10}, nil
+	}
+	t.Run("the wait is over before the first attempt", func(t *testing.T) {
+		infos, reads = 0, 0
+		lead, _, err := caughtUpLeader(-time.Second, info, func(context.Context, int) error {
+			reads++
+			return nil
+		})
+		if err == nil || lead != -1 {
+			t.Errorf("caughtUpLeader = replica %d, error %v; want replica -1 and an error", lead, err)
+		}
+		if infos != 0 || reads != 0 {
+			t.Errorf("an attempt started after the deadline: %d calls of info and %d of read, want none", infos, reads)
+		}
+	})
+	t.Run("the read ends at the deadline", func(t *testing.T) {
+		lead, _, err := caughtUpLeader(time.Second, info, func(ctx context.Context, _ int) error {
+			<-ctx.Done()
+			return nil
+		})
+		if err == nil {
+			t.Fatalf("caughtUpLeader accepted replica %d after the deadline, want an error", lead)
+		}
+	})
+}
+
+// TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice checks that engineView
+// reports the leader and the term the raft peer has, while the host's own view
+// still shows the term before the election, with another leader or with none.
+// It also checks what that is for: an
+// attempt of caughtUpLeader that began in the older term is not accepted, and
+// the next one, in the engine's term, is.
+func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
+	h := newTestHost(t)
+	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(autoSnapShardID, autoSnapReplicaID)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	// No report of the election may arrive after the store below. Not
+	// waitForLeader: it stores the host's view by hand, with term 0, and the
+	// report that the leader is read-ready is then refused.
+	waitForLeaderReport(t, h, autoSnapShardID)
+	leaderID, term := h.engine.GetNode(autoSnapShardID).LeaderAndTerm()
+	if leaderID != autoSnapReplicaID {
+		t.Fatalf("the engine reports leader %d in term %d, want replica %d", leaderID, term, autoSnapReplicaID)
+	}
+
+	for _, oldLeader := range []uint64{autoSnapReplicaID + 1, 0} {
+		h.updateNodeLeader(autoSnapShardID, oldLeader, term-1)
+		cached, err := h.ShardInfo(autoSnapShardID)
+		if err != nil {
+			t.Fatalf("ShardInfo: %v", err)
+		}
+		if cached.LeaderID != oldLeader || cached.Term != term-1 || cached.IsLeader {
+			t.Fatalf("the host's view = leader %d, term %d, IsLeader %v; want the older leader %d, term %d, IsLeader false",
+				cached.LeaderID, cached.Term, cached.IsLeader, oldLeader, term-1)
+		}
+		v, err := engineView(h, autoSnapShardID)
+		if err != nil {
+			t.Fatalf("engineView: %v", err)
+		}
+		if v.LeaderID != leaderID || v.Term != term || !v.IsLeader {
+			t.Fatalf("host's view with leader %d: engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
+				oldLeader, v.LeaderID, v.Term, v.IsLeader, leaderID, term)
+		}
+	}
+
+	reads := 0
+	info := func(i int) (*ShardInfo, error) {
+		v, err := engineView(h, autoSnapShardID)
+		if err != nil {
+			return nil, err
+		}
+		if i == 1 {
+			v.IsLeader = false
+		} else if reads == 0 {
+			v.Term = term - 1
+		}
+		return v, nil
+	}
+	read := func(context.Context, int) error {
+		reads++
+		return nil
+	}
+	lead, _, err := caughtUpLeader(witnessReplicaWait, info, read)
+	if err != nil {
+		t.Fatalf("caughtUpLeader: %v", err)
+	}
+	if lead != 0 || reads != 2 {
+		t.Fatalf("caughtUpLeader = replica %d after %d reads, want replica 0 after 2: one per term", lead, reads)
+	}
 }
 
 // requireWitnessRefusesLocalReads checks that every local read on the running
