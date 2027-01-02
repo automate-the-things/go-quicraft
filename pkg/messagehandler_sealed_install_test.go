@@ -298,6 +298,9 @@ func (f *sealedInstallFixture) requireRecorded(t *testing.T) {
 	if _, err := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); err != nil {
 		t.Errorf("the directory of the recorded snapshot: %v", err)
 	}
+	waitRearm(t, "the log floor at the recorded snapshot", func() bool {
+		return f.db.compactedTo() == sealedInstallIndex
+	})
 }
 
 // TestHandleSnapshot_SealBeforeInstallIsSteppedReturnsAndRecovers: the barrier
@@ -336,4 +339,66 @@ func TestHandleSnapshot_SealBeforeInstallIsSteppedReturnsAndRecovers(t *testing.
 		t.Fatalf("HandleSnapshot after the unseal: %v", err)
 	}
 	f.requireInstalled(t)
+}
+
+// sealedWaitEnds are the ways a shard goes away while a receive waits for a
+// sealed barrier.
+var sealedWaitEnds = []struct {
+	name string
+	end  func(f *sealedInstallFixture) error
+}{
+	{"stop", func(f *sealedInstallFixture) error { f.node.Stop(); return nil }},
+	{"unload", func(f *sealedInstallFixture) error { f.host.engine.UnloadNode(sealedInstallShard); return nil }},
+	{"host close", func(f *sealedInstallFixture) error { return f.host.Close() }},
+}
+
+// endWithin runs end and fails the test if it does not return in time.
+func (f *sealedInstallFixture) endWithin(t *testing.T, end func(*sealedInstallFixture) error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- end(f) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("the end of the shard: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the shard did not end within 30s while the barrier is sealed")
+	}
+}
+
+// TestHandleSnapshot_ShardEndsDuringSealedInstallWait: a stop, an unload and a
+// host close end the wait for a held install at once, before any check for the
+// seal, and keep the artifact.
+func TestHandleSnapshot_ShardEndsDuringSealedInstallWait(t *testing.T) {
+	for _, tt := range sealedWaitEnds {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSealedInstallFixture(t)
+			f.handler.sealCheckInterval = time.Hour
+			f.deliver.beforeInstall = func() { f.sealWithHeldWrite(t) }
+			delivered := make(chan struct{})
+			f.deliver.afterInstall = func() { close(delivered) }
+
+			recvC := make(chan error, 1)
+			go func() { recvC <- f.handler.HandleSnapshot(f.chunks(), authorizeAllSenders) }()
+			select {
+			case <-delivered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the install was not delivered within 30s")
+			}
+			f.endWithin(t, tt.end)
+			select {
+			case err := <-recvC:
+				var recvErr *SnapshotReceiveError
+				if !errors.As(err, &recvErr) || recvErr.Op != "install" {
+					t.Errorf("HandleSnapshot = %v, want the abandoned install reported", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("the receive did not return within 30s of the end of its shard")
+			}
+			if _, err := os.Stat(f.node.SnapshotSaveDir(sealedInstallIndex)); err != nil {
+				t.Errorf("the artifact of an abandoned install: %v", err)
+			}
+		})
+	}
 }

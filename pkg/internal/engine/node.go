@@ -381,7 +381,9 @@ type Node struct {
 	// InstallSnapshot is waiting on, keyed by snapshot index. See
 	// AwaitInstallVerdict.
 	installMu       sync.Mutex
-	installVerdicts map[uint64]chan InstallVerdict
+	installVerdicts map[uint64]installWait
+	// lastInstallToken is the token of the newest wait, under installMu.
+	lastInstallToken uint64
 
 	// leaseMu admits the durable writes a snapshot receive or save makes on this
 	// incarnation's behalf — publishing its directory, recording an adopted
@@ -635,9 +637,12 @@ func (n *Node) DrainReadIndex(buf []uint64) []uint64 {
 // The caller should pass the previously returned slice (reset to length
 // 0) to reuse its backing array and avoid allocation.
 //
+// An install whose wait has ended is removed, so raft never steps an install
+// whose receive has been answered; see InstallWaitToken.
+//
 // DrainInbox must only be called by the step worker (single consumer).
 func (n *Node) DrainInbox(buf []proto.Message) []proto.Message {
-	return n.inboxQ.Swap(buf)
+	return n.dropEndedInstalls(n.inboxQ.Swap(buf))
 }
 
 // ShardID returns the shard identifier.
@@ -1503,10 +1508,11 @@ const (
 	InstallRefused
 	// InstallSuperseded means the install was dropped before it was stepped:
 	// a newer install for the shard displaced it, a paused shard discarded it,
-	// or a recovered step-worker panic lost it from the inbox batch. Raft never
-	// saw it. It is also the answer to a wait that a second
-	// AwaitInstallVerdict at the same index replaced; raft may still step that
-	// install.
+	// a recovered step-worker panic lost it from the inbox batch, or its
+	// receive withdrew it with WithdrawHeldInstall. Raft never saw it. It is
+	// also the answer to a wait that a second AwaitInstallVerdict at the same
+	// index replaced; raft does not step that install either if it carries its
+	// InstallWaitToken.
 	InstallSuperseded
 	// InstallAbandoned means the node stopped or failed, or a recovered
 	// step-worker panic interrupted the install's own step, so no verdict will
@@ -1522,6 +1528,13 @@ type InstallVerdict struct {
 	Err     error
 }
 
+// installWait is one caller waiting for the verdict on an install. token is
+// never zero and names this wait among all waits of the node.
+type installWait struct {
+	verdictC chan InstallVerdict
+	token    uint64
+}
+
 // AwaitInstallVerdict registers interest in raft's verdict on the
 // InstallSnapshot at index, which the caller is about to inject with
 // DeliverLocal. The snapshot receive path makes a received snapshot durable —
@@ -1530,7 +1543,8 @@ type InstallVerdict struct {
 // that passed the host's own checks. Exactly one verdict is delivered on the
 // returned channel, which is buffered, so the step worker never blocks on a
 // caller that has gone away. A caller whose delivery fails must call
-// CancelInstallVerdict.
+// CancelInstallVerdict. A caller that may end its wait early stamps the install
+// with InstallWaitToken before it delivers it.
 func (n *Node) AwaitInstallVerdict(index uint64) <-chan InstallVerdict {
 	ch := make(chan InstallVerdict, 1)
 	n.installMu.Lock()
@@ -1544,13 +1558,78 @@ func (n *Node) AwaitInstallVerdict(index uint64) <-chan InstallVerdict {
 		return ch
 	}
 	if n.installVerdicts == nil {
-		n.installVerdicts = make(map[uint64]chan InstallVerdict)
+		n.installVerdicts = make(map[uint64]installWait)
 	}
 	if prev, ok := n.installVerdicts[index]; ok {
-		prev <- InstallVerdict{Outcome: InstallSuperseded}
+		prev.verdictC <- InstallVerdict{Outcome: InstallSuperseded}
 	}
-	n.installVerdicts[index] = ch
+	n.lastInstallToken++
+	n.installVerdicts[index] = installWait{verdictC: ch, token: n.lastInstallToken}
 	return ch
+}
+
+// InstallWaitToken returns the token of the wait registered for index, or 0
+// when it has been answered already. The caller puts it in the Hint of the
+// InstallSnapshot it delivers, which binds the install to the wait: once the
+// wait is answered, replaced or cancelled, DrainInbox drops the install. Raft
+// does not read the Hint of an install, and an install without one, such as
+// the re-delivery of a recorded snapshot, is bound to no wait.
+func (n *Node) InstallWaitToken(index uint64) uint64 {
+	n.installMu.Lock()
+	defer n.installMu.Unlock()
+	return n.installVerdicts[index].token
+}
+
+// WithdrawHeldInstall ends the wait for the install at index when a sealed
+// barrier holds the shard's log write (see SealHold): the node steps nothing
+// until the unseal, so no verdict comes before it. It answers
+// InstallSuperseded and reports true. An install bound to the wait with
+// InstallWaitToken is then never stepped, and its artifact can be discarded.
+// It reports false, and changes nothing, when no write is held or the wait has
+// been answered.
+//
+// The step worker alone sets commitPending, after it has stepped its batch and
+// answered the installs in it. So with commitPending set, an install that is
+// still awaited is in the inbox or among the deferred installs, and both reach
+// raft only through DrainInbox, which takes installMu.
+func (n *Node) WithdrawHeldInstall(index uint64) bool {
+	n.installMu.Lock()
+	defer n.installMu.Unlock()
+	wait, ok := n.installVerdicts[index]
+	if !ok || !n.sealHeld.Load() || !n.commitPending.Load() {
+		return false
+	}
+	delete(n.installVerdicts, index)
+	wait.verdictC <- InstallVerdict{Outcome: InstallSuperseded}
+	return true
+}
+
+// dropEndedInstalls removes from msgs, in place, every local install that is
+// bound to a wait that has ended.
+func (n *Node) dropEndedInstalls(msgs []proto.Message) []proto.Message {
+	kept := 0
+	for i := range msgs {
+		if n.installWaitEnded(&msgs[i]) {
+			continue
+		}
+		if kept != i {
+			msgs[kept] = msgs[i]
+		}
+		kept++
+	}
+	clear(msgs[kept:])
+	return msgs[:kept]
+}
+
+// installWaitEnded reports whether msg is a local install bound to a wait
+// that is no longer registered.
+func (n *Node) installWaitEnded(msg *proto.Message) bool {
+	if msg.Type != proto.InstallSnapshot || msg.Origin != proto.OriginLocal || msg.Hint == 0 {
+		return false
+	}
+	n.installMu.Lock()
+	defer n.installMu.Unlock()
+	return n.installVerdicts[msg.Snapshot.Index].token != msg.Hint
 }
 
 // CancelInstallVerdict withdraws the registration for index without a
@@ -1567,9 +1646,9 @@ func (n *Node) CancelInstallVerdict(index uint64) {
 func (n *Node) signalInstallVerdict(index uint64, v InstallVerdict) {
 	n.installMu.Lock()
 	defer n.installMu.Unlock()
-	if ch, ok := n.installVerdicts[index]; ok {
+	if wait, ok := n.installVerdicts[index]; ok {
 		delete(n.installVerdicts, index)
-		ch <- v
+		wait.verdictC <- v
 	}
 }
 
@@ -1586,8 +1665,8 @@ func (n *Node) awaitingInstall(index uint64) bool {
 func (n *Node) abandonInstallVerdicts() {
 	n.installMu.Lock()
 	defer n.installMu.Unlock()
-	for index, ch := range n.installVerdicts {
+	for index, wait := range n.installVerdicts {
 		delete(n.installVerdicts, index)
-		ch <- InstallVerdict{Outcome: InstallAbandoned}
+		wait.verdictC <- InstallVerdict{Outcome: InstallAbandoned}
 	}
 }

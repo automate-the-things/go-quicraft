@@ -97,6 +97,10 @@ type hostMessageHandler struct {
 	// shorten them.
 	recoveryRetryAttempts int
 	recoveryRetryBackoff  time.Duration
+
+	// sealCheckInterval is how often a receive that waits for a sealed barrier
+	// looks again. Zero takes the default; tests change it.
+	sealCheckInterval time.Duration
 }
 
 // recoveryDeferrer is the engine's DeferSnapshotRecovery, which
@@ -108,6 +112,8 @@ type recoveryDeferrer interface {
 const (
 	defaultRecoveryRetryAttempts = 100
 	defaultRecoveryRetryBackoff  = 50 * time.Millisecond
+
+	defaultSealCheckInterval = time.Second
 )
 
 // snapshotRecvKey identifies one in-flight snapshot receive by the node it
@@ -1998,8 +2004,15 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// StopShard/StartShard during this receive would hand the install to the
 	// NEW node, which adopts it while this receive waits on the old one.
 	verdictC := node.AwaitInstallVerdict(snapshotIndex)
+	// Bound to this wait, so raft does not step the install once the wait has
+	// ended and the artifact may be gone. A wait answered already has no token,
+	// and its install is not delivered; the verdict below says why.
+	installMsg.Hint = node.InstallWaitToken(snapshotIndex)
 	if !deliverWithRetry(
-		func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
+		func() bool {
+			answered := installMsg.Hint == 0 && !node.IsStopped()
+			return answered || h.engine.DeliverLocalTo(node, installMsg)
+		},
 		func() { h.engine.NotifyWork(shardID) },
 		node.StopC(),
 	) {
@@ -2028,12 +2041,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			Err:       ErrSystemBusy,
 		}
 	}
-	var verdict engine.InstallVerdict
-	select {
-	case verdict = <-verdictC:
-	case <-node.StopC():
-		verdict = engine.InstallVerdict{Outcome: engine.InstallAbandoned}
-	}
+	verdict, sealed := h.awaitInstall(node, snapshotIndex, verdictC)
 	switch verdict.Outcome {
 	case engine.InstallAdopted:
 	case engine.InstallDeclined:
@@ -2053,14 +2061,20 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			Err:       verdict.Err,
 		}
 	case engine.InstallSuperseded:
-		// Dropped before it was stepped — evicted for a newer install, or
-		// lost to a recovered step-worker panic: raft never saw it, so the
-		// unrecorded artifact is discarded.
+		// Dropped before it was stepped — evicted for a newer install, lost
+		// to a recovered step-worker panic, or withdrawn because a sealed
+		// barrier holds the shard: raft never saw it and never will, so the
+		// unrecorded artifact is discarded. The leader sends the snapshot
+		// again.
+		installErr := ErrSystemBusy
+		if sealed {
+			installErr = ErrSnapshotBarrierSealed
+		}
 		return &SnapshotReceiveError{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
 			Op:        "install",
-			Err:       ErrSystemBusy,
+			Err:       installErr,
 		}
 	default: // InstallAbandoned: the shard stopped or failed, or its step panicked
 		// No verdict will come, and that does NOT prove the install was never
@@ -2266,6 +2280,34 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// snapshot state.
 
 	return nil
+}
+
+// awaitInstall waits for raft's verdict on the install at index, or for the
+// node's stop. While a sealed barrier holds the shard's log write raft steps
+// nothing, so the install is withdrawn at the next check instead of keeping
+// the transfer and its buffers until the unseal. It reports that with true.
+func (h *hostMessageHandler) awaitInstall(node *engine.Node, index uint64, verdictC <-chan engine.InstallVerdict) (engine.InstallVerdict, bool) {
+	ticker := time.NewTicker(h.sealCheckEvery())
+	defer ticker.Stop()
+	for {
+		select {
+		case verdict := <-verdictC:
+			return verdict, false
+		case <-node.StopC():
+			return engine.InstallVerdict{Outcome: engine.InstallAbandoned}, false
+		case <-ticker.C:
+			if node.WithdrawHeldInstall(index) {
+				return <-verdictC, true
+			}
+		}
+	}
+}
+
+func (h *hostMessageHandler) sealCheckEvery() time.Duration {
+	if h.sealCheckInterval > 0 {
+		return h.sealCheckInterval
+	}
+	return defaultSealCheckInterval
 }
 
 // requestRecoveryWithRetry queues state-machine recovery for a persisted,
