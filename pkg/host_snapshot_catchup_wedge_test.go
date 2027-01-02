@@ -292,7 +292,7 @@ func TestSnapshotReceive_FloorAdvanceFailureKeepsTheCommittedSnapshot(t *testing
 	f := newRecvFixture(t, createTestBarrier(t))
 	f.host.logdb = &floorFailLogDB{LogDB: f.ldb, err: errors.New("test: WAL refused the floor advance")}
 
-	if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+	if err := f.handler.HandleSnapshot(receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot failed on a NON-FATAL floor-advance error: %v; the "+
 			"snapshot is durably recorded and installed, so failing here makes the leader "+
 			"re-send work that already succeeded", err)

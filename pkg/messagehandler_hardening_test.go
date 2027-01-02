@@ -58,7 +58,7 @@ func TestHandleSnapshot_RejectsForeignTargetReplica(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot accepted a snapshot addressed to a different replica")
 	}
@@ -174,7 +174,7 @@ func TestHandleSnapshot_FailedInstallDeliveryFailsReceive(t *testing.T) {
 		},
 	}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot reported success despite a failed InstallSnapshot delivery")
 	}
@@ -253,7 +253,7 @@ func TestHandleSnapshot_RaftRefusalLeavesNothingDurable(t *testing.T) {
 		Membership: proto.Membership{Addresses: voters},
 	}}
 
-	err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+	err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 	var recvErr *SnapshotReceiveError
 	if !errors.As(err, &recvErr) || recvErr.Op != "install" {
 		t.Fatalf("HandleSnapshot = %v, want a SnapshotReceiveError with Op \"install\" (raft's refusal)", err)

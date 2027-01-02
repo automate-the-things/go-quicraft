@@ -151,7 +151,7 @@ func TestSnapshotSend_CorruptPlaintextWithholdsFinalChunk(t *testing.T) {
 			}
 
 			if len(emitted) > 0 {
-				if hsErr := handler.HandleSnapshot(emitted, authorizeAllSenders); hsErr == nil {
+				if hsErr := handler.HandleSnapshot(receivedChunks(emitted), authorizeAllSenders); hsErr == nil {
 					t.Fatal("the receiver accepted a transfer missing its final chunk")
 				}
 			}
@@ -185,7 +185,7 @@ func TestSnapshotSend_IntactPlaintextIsDeliveredWhole(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("streamed %d bytes, want the %d-byte artifact", len(got), len(payload))
 	}
-	if err := handler.HandleSnapshot(emitted, authorizeAllSenders); err != nil {
+	if err := handler.HandleSnapshot(receivedChunks(emitted), authorizeAllSenders); err != nil {
 		t.Fatalf("receiver refused an intact transfer: %v", err)
 	}
 	ss, err := h.logdb.GetSnapshot(shardID, localReplicaID)

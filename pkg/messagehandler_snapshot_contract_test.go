@@ -94,7 +94,7 @@ func (s *snapshotRecvSpy) RequestSnapshotRecovery(shardID, replicaID uint64, nod
 func receiveSnapshotWithin(t *testing.T, handler *hostMessageHandler, chunks []proto.SnapshotChunk) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- handler.HandleSnapshot(chunks, authorizeAllSenders) }()
+	go func() { done <- handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders) }()
 	select {
 	case err := <-done:
 		return err

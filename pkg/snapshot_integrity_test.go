@@ -77,7 +77,7 @@ func TestHandleSnapshot_PersistsOnDiskFileSize(t *testing.T) {
 				ShardID: shardID, ReplicaID: localReplicaID, From: fromReplicaID,
 				Index: snapIndex, Term: 6, ChunkID: 0, ChunkCount: 1, Data: payload,
 			}}
-			if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+			if err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 				t.Fatalf("HandleSnapshot: %v", err)
 			}
 
@@ -126,14 +126,14 @@ func TestHandleSnapshot_DedupReDeliveryCannotSendEmptySnapshot(t *testing.T) {
 
 	// First delivery: raft adopts the snapshot and the receive records it.
 	first := &hostMessageHandler{engine: eng, host: h}
-	if err := first.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := first.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("first HandleSnapshot: %v", err)
 	}
 
 	// Leader re-send: the dedup branch answers it from the persisted snapshot.
 	capEng := &capturingEngineDeliverer{engineDeliverer: eng}
 	second := &hostMessageHandler{engine: capEng, host: h}
-	if err := second.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+	if err := second.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 		t.Fatalf("dedup re-delivery failed: %v", err)
 	}
 

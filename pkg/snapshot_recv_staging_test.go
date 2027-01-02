@@ -86,7 +86,7 @@ func TestSnapshotReceive_FailedTransferDoesNotDestroyTheExistingArtifact(t *test
 	f.fs.failOnce(opWrite, "snapshot.dat", errInjected)
 
 	err := f.handler.HandleSnapshot(
-		f.chunks(index, term, bytes.Repeat([]byte("incoming"), 32)), authorizeAllSenders)
+		receivedChunks(f.chunks(index, term, bytes.Repeat([]byte("incoming"), 32))), authorizeAllSenders)
 	if err == nil {
 		t.Fatal("HandleSnapshot reported success although the write failed")
 	}
@@ -122,7 +122,7 @@ func TestSnapshotReceive_PublishesAtomicallyOverAnUnrecordedDirectory(t *testing
 
 	payload := bytes.Repeat([]byte("the-real-snapshot-payload"), 16)
 	if err := f.handler.HandleSnapshot(
-		f.chunks(index, term, payload), authorizeAllSenders); err != nil {
+		receivedChunks(f.chunks(index, term, payload)), authorizeAllSenders); err != nil {
 		t.Fatalf("HandleSnapshot over an unrecorded directory failed: %v. A leader "+
 			"re-send is normal operation; refusing it leaves the follower behind", err)
 	}
@@ -188,7 +188,7 @@ func TestSnapshotReceive_RefusesToPublishOverTheRecordedSnapshot(t *testing.T) {
 	}
 
 	err := f.handler.HandleSnapshot(
-		f.chunks(index, term, bytes.Repeat([]byte("incoming"), 32)), authorizeAllSenders)
+		receivedChunks(f.chunks(index, term, bytes.Repeat([]byte("incoming"), 32))), authorizeAllSenders)
 	if !errors.Is(err, ErrSnapshotDestinationRecorded) {
 		t.Fatalf("HandleSnapshot = %v, want ErrSnapshotDestinationRecorded", err)
 	}

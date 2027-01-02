@@ -35,7 +35,7 @@ func TestSnapshotReceive_ValidationCausesAreTyped(t *testing.T) {
 			{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 2, FileSize: 100, Data: []byte("abc")},
 			{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 1, ChunkCount: 2, FileSize: 100, Data: []byte("def")},
 		}
-		err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+		err := handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 		var recv *SnapshotReceiveError
 		if !errors.As(err, &recv) || recv.Op != "validate" {
 			t.Fatalf("want *SnapshotReceiveError{Op: validate}, got %T: %v", err, err)
@@ -81,7 +81,7 @@ func TestSnapshotReceive_ValidationCausesAreTyped(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateSnapshotChunks(tc.chunks)
+			_, err := orderChunks(receivedChunks(tc.chunks))
 			var recv *SnapshotReceiveError
 			if !errors.As(err, &recv) || recv.Op != "validate" {
 				t.Fatalf("want *SnapshotReceiveError{Op: validate}, got %T: %v", err, err)

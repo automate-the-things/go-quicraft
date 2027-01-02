@@ -106,7 +106,7 @@ func TestHandleSnapshot_SealedBarrierFailsClosed(t *testing.T) {
 		// Errorf, not Fatalf: the persistence assertions below are the
 		// substance of the finding and must be reported even when the
 		// receive wrongly succeeds.
-		err := f.handler.HandleSnapshot(chunks, authorizeAllSenders)
+		err := f.handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders)
 		if !errors.Is(err, ErrSnapshotBarrierSealed) {
 			t.Errorf("HandleSnapshot error = %v, want ErrSnapshotBarrierSealed", err)
 		}
@@ -127,7 +127,7 @@ func TestHandleSnapshot_SealedBarrierFailsClosed(t *testing.T) {
 		chunks := snapshotChunkFor(1, 2, 1, 500, 10,
 			map[uint64]string{1: "127.0.0.1:6002", 2: "127.0.0.1:6001"}, []byte(payload))
 
-		if err := f.handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+		if err := f.handler.HandleSnapshot(receivedChunks(chunks), authorizeAllSenders); err != nil {
 			t.Fatalf("HandleSnapshot with a live barrier: %v", err)
 		}
 		snap, getErr := f.logdb.GetSnapshot(1, 2)
@@ -197,7 +197,7 @@ func TestHandleSnapshot_JoiningShardAcceptsBootstrapSnapshot(t *testing.T) {
 	// A holder of a valid cluster certificate that covers the leader's
 	// address but is not the leader's keypair: the shape an address-based
 	// check would let bootstrap a joiner. Refused.
-	err := f.handler.HandleSnapshot(chunks, certCoveringAs(strangerID, leaderAddr))
+	err := f.handler.HandleSnapshot(receivedChunks(chunks), certCoveringAs(strangerID, leaderAddr))
 	var authErr *UnauthorizedMessageError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("a snapshot from a certificate holder the join anchor does not name "+
@@ -209,7 +209,7 @@ func TestHandleSnapshot_JoiningShardAcceptsBootstrapSnapshot(t *testing.T) {
 	}
 
 	// The anchored leader, on a connection carrying its identity.
-	if err := f.handler.HandleSnapshot(chunks, certCoveringAs(leaderID, leaderAddr)); err != nil {
+	if err := f.handler.HandleSnapshot(receivedChunks(chunks), certCoveringAs(leaderID, leaderAddr)); err != nil {
 		t.Fatalf("joining replica rejected its own bootstrap snapshot: %v", err)
 	}
 	if _, getErr := f.logdb.GetSnapshot(1, 2); getErr != nil {
@@ -249,7 +249,7 @@ func TestHandleSnapshot_NonJoiningShardRequiresCommittedMembership(t *testing.T)
 	chunks := snapshotChunkFor(1, 2, 3, 500, 10,
 		map[uint64]string{2: "127.0.0.1:7002", 3: strangerAddr}, []byte("data"))
 
-	err := f.handler.HandleSnapshot(chunks, certCovering(strangerAddr))
+	err := f.handler.HandleSnapshot(receivedChunks(chunks), certCovering(strangerAddr))
 	var authErr *UnauthorizedMessageError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("HandleSnapshot error = %T (%v), want *UnauthorizedMessageError", err, err)
