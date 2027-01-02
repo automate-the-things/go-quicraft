@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"time"
+	"weak"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -166,7 +169,38 @@ const (
 )
 
 // leadershipClasses holds the class of each message type.
-var leadershipClasses = [...]leadershipClass{}
+var leadershipClasses = [...]leadershipClass{
+	proto.LocalTick:          claimByTerm,
+	proto.Election:           claimByTerm,
+	proto.LeaderHeartbeat:    claimByTerm,
+	proto.ConfigChangeEvent:  claimByTerm,
+	proto.NoOP:               claimByTerm,
+	proto.Ping:               claimByTerm,
+	proto.Pong:               claimByTerm,
+	proto.Propose:            claimByTerm,
+	proto.SnapshotStatus:     claimByTerm,
+	proto.Unreachable:        claimByTerm,
+	proto.CheckQuorum:        claimByTerm,
+	proto.BatchedReadIndex:   claimByTerm,
+	proto.Replicate:          claimAlways,
+	proto.ReplicateResp:      claimByTerm,
+	proto.RequestVote:        claimAlways,
+	proto.RequestVoteResp:    claimByTerm,
+	proto.InstallSnapshot:    claimAlways,
+	proto.Heartbeat:          claimAlways,
+	proto.HeartbeatResp:      claimByTerm,
+	proto.ReadIndex:          claimByTerm,
+	proto.ReadIndexResp:      claimAlways,
+	proto.Quiesce:            claimAlways,
+	proto.SnapshotReceived:   claimByTerm,
+	proto.LeaderTransfer:     claimByTerm,
+	proto.TimeoutNow:         claimAlways,
+	proto.RequestPreVote:     claimAlways,
+	proto.RequestPreVoteResp: claimByTerm,
+	proto.RateLimit:          claimWhenMemoryFull,
+	proto.LeaderExec:         claimByTerm,
+	proto.LeaderExecResp:     claimAlways,
+}
 
 // leadershipClassOf returns the class of a message type, and 0 for none.
 func leadershipClassOf(msgType uint64) leadershipClass {
@@ -225,26 +259,109 @@ func forwarderRole(ms proto.Membership, replicaID uint64, identity string) Repli
 // replica has applied more than the view shows.
 const memberViewMaxAge = 100 * time.Millisecond
 
-// memberView is a shard's membership as the Leader check last read it.
+// memberView is a shard's membership as the Leader check last read it. It names
+// its node weakly: a stopped node is not kept for it.
 type memberView struct {
+	node    weak.Pointer[engine.Node]
+	applied uint64 // the configuration is at least as new as this index
+	readAt  time.Time
 	members proto.Membership
 }
 
-// newMemberView reads the membership node has applied.
-func newMemberView(node *engine.Node, _ time.Time) *memberView {
-	return &memberView{members: node.Peer().GetMembership()}
+// newMemberView reads the membership node has applied. The index is read first:
+// see raft.Peer.ConfigFoldedThrough.
+func newMemberView(node *engine.Node, now time.Time) *memberView {
+	applied := node.Peer().ConfigFoldedThrough()
+	return &memberView{
+		node:    weak.Make(node),
+		applied: applied,
+		readAt:  now,
+		members: node.Peer().GetMembership(),
+	}
 }
 
 // usable reports whether v can answer for node, which has applied the
-// configuration through index applied, at now.
-func (v *memberView) usable(_ *engine.Node, _ uint64, _ time.Time) bool {
-	return false
+// configuration through index applied, at now. The index moves with every entry
+// a shard applies, so a view it has passed is used for memberViewMaxAge more.
+func (v *memberView) usable(node *engine.Node, applied uint64, now time.Time) bool {
+	return v.node.Value() == node && (v.applied == applied || now.Sub(v.readAt) < memberViewMaxAge)
 }
 
-// claimantRole returns the role of the member that sent a message the Leader
-// check is asked about.
-func (h *hostMessageHandler) claimantRole(node *engine.Node, _, from uint64, identity string) ReplicaRole {
-	return forwarderRole(newMemberView(node, time.Time{}).members, from, identity)
+// claimantRole returns the role of a member the Leader check is asked about, as
+// forwarderRole does, from the shard's memberView: heartbeats come here, and
+// GetMembership copies every map.
+func (h *hostMessageHandler) claimantRole(node *engine.Node, shardID, from uint64, identity string) ReplicaRole {
+	now := time.Now()
+	var last *memberView
+	if v, ok := h.memberViews.Load(shardID); ok {
+		last = v.(*memberView)
+		if last.usable(node, node.Peer().ConfigFoldedThrough(), now) {
+			return forwarderRole(last.members, from, identity)
+		}
+	}
+	view := newMemberView(node, now)
+	h.memberViews.Store(shardID, view)
+	if last == nil || last.node != view.node {
+		h.forgetMemberViewWith(node, shardID)
+	}
+	return forwarderRole(view.members, from, identity)
+}
+
+// forgetMemberViewWith takes the shard's view out once node is gone, unless a
+// later node of the shard has one by then. The handler leads to its nodes, so
+// the cleanup must not hold it.
+func (h *hostMessageHandler) forgetMemberViewWith(node *engine.Node, shardID uint64) {
+	handler := weak.Make(h)
+	runtime.AddCleanup(node, func(shardID uint64) {
+		h := handler.Value()
+		if h == nil {
+			return
+		}
+		if v, ok := h.memberViews.Load(shardID); ok && v.(*memberView).node.Value() == nil {
+			h.memberViews.CompareAndDelete(shardID, v)
+		}
+	}, shardID)
+}
+
+// raisesOrLeads reports whether the Leader check is asked about msg: whether
+// only a candidate or a leader sends it, or its term is above the one node is
+// in. Raft takes a higher term from a message of any type. The term read here
+// can be behind Raft's and only grows, so a message at or below it raises none.
+func raisesOrLeads(node *engine.Node, msg *proto.Message) bool {
+	switch leadershipClassOf(msg.Type) {
+	case claimByTerm:
+	case claimWhenMemoryFull:
+		if raft.IsFreeOrder(msg) {
+			return true
+		}
+	default:
+		return true
+	}
+	return msg.Term > node.Peer().Term()
+}
+
+// admitLeadership asks the host's Leader check about msg, whose sender the
+// caller has bound to peer, when it is one to ask about. It reports whether msg
+// may go on; a refusal is counted and logged here.
+//
+// The check runs on a helper goroutine for the reason askEntries gives.
+func (h *hostMessageHandler) admitLeadership(node *engine.Node, msg *proto.Message, peer transport.PeerAuth) bool {
+	if !raisesOrLeads(node, msg) {
+		return true
+	}
+	claim := LeadershipClaim{
+		ShardID:   msg.ShardID,
+		ReplicaID: msg.From,
+		Role:      h.claimantRole(node, msg.ShardID, msg.From, peer.Identity),
+		Peer:      peer.Certificate,
+	}
+	err := errCheckNoReturn // stands when the check does not return
+	supervise.RunEachQuiet(1, func(int) { err = askCheck(h.admitLeader, claim) })
+	if err == nil {
+		return true
+	}
+	h.refuseByCheck("rejected message: ", dropRefusedLeader, msg, claim.Role, err)
+	return false
 }
 
 // admitForwardedEntries asks the host's Entry check about each entry of msg, a
