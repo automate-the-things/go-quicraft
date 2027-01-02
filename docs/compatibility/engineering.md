@@ -188,12 +188,24 @@ Retired bytes are left unallocated, not named, so `replayRecord`'s default case
 refuses them. The next layout change takes `0x12`.
 
 A build of v1.0.0-rc.2 or earlier does not know `0x0f` and refuses a log that
-holds one with `ErrUnknownPayloadType`: the replica's data directory then has to
-be replaced. No code path of the host writes a hold yet; only a caller of
-`logdb.LogHoldStore` does. The same build refuses `0x10` the same way;
+holds one with `ErrUnknownPayloadType`, as it refuses any byte it does not know,
+so going back to rc.2 after a hold was written is a cold downgrade: the
+replica's data directory has to be replaced. This build writes a hold when a
+WAL shard lost records it acknowledged (the acknowledged mark, below), so it is
+the boundary. The same build refuses `0x10` the same way;
 `Host.RelocateReplica` writes one for each replica it relocates. It refuses
 `0x11` the same way, which the first segment written by a build with the segment
 link holds.
+
+The acknowledged mark is new after rc.2 too: an `ACKED` file in each WAL shard
+directory and an `ACKMARKS` file in the WAL root. An rc.2 build ignores both
+files. The first `Open` of an rc.2 directory writes a mark for every shard
+directory that has segments, at the end it recovers, and publishes `ACKMARKS`
+last, so it holds nothing; a crash in between is finished by the next `Open`.
+**Going back to rc.2 and forward again is not supported once `ACKMARKS`
+exists**: rc.2 may create a shard directory with segments and no mark, and the
+next `Open` of this build reads that as a lost mark and holds every replica of
+that WAL shard. To go back, replace the data directory.
 
 The remedy for every fatal error is the same: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The corruption and `WALFORMAT` errors say so; the unknown-payload-type,

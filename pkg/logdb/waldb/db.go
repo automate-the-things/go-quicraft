@@ -508,6 +508,9 @@ func (db *DB) gate(stage gateStage) error {
 // are only ever taken under mu and/or dataMu. dataMu is never held across any
 // I/O — no write, fsync, rotation, directory scan or segment deletion.
 type walShard struct {
+	// acked is the shard's acknowledged mark (see acked.go). Guarded by mu.
+	acked ackedState
+
 	mu sync.Mutex
 
 	// dataMu guards the in-memory maps only. See the Locking section above
@@ -1136,6 +1139,14 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 		shard.diskMon = db.diskMon
 		db.shards[i] = shard
 	}
+	// Before anything else writes: a shard whose log ends before its
+	// acknowledged mark holds every replica in it (see acked.go).
+	if err := db.settleAckedMarks(dir); err != nil {
+		for j := range db.shards {
+			db.shards[j].closeAfterFailedOpen()
+		}
+		return &DBOpenError{Dir: dir, Err: err}
+	}
 	// Before anything can compact: a merged state not yet written is held
 	// only by the records it was merged from (persistMergedStates).
 	for i, shard := range db.shards {
@@ -1614,6 +1625,7 @@ func (s *walShard) recover() error {
 		}
 	}
 	sort.Slice(segIDs, func(i, j int) bool { return segIDs[i] < segIDs[j] })
+	s.reserveAckedSegment()
 
 	// Replay each segment to rebuild all in-memory state. highest is the
 	// highest-numbered segment that survives recovery on disk: the last one
@@ -2075,6 +2087,7 @@ func (s *walShard) replaySegment(segID uint64) (int64, error) {
 	}
 
 	records, cleanEnd, readErr := readSeg.ReadAll()
+	s.acked.noteEnd(segID, readSeg.dataEnd)
 
 	// Close the file handle directly without segment.Close() which
 	// would attempt Truncate on a read-only file.
@@ -3306,6 +3319,15 @@ func (s *walShard) ensureActiveSegment() error {
 			return &DBOpenError{Dir: s.dir, Err: errors.Join(ErrDBPoisoned, err)}
 		}
 	}
+	// A new shard directory gets its flushed mark before its first segment,
+	// so a mark missing beside a segment always means a lost mark. A failure
+	// is fail-stop, as for the WAL root above: it may be the directory's sync.
+	if err := s.ensureAckedFile(); err != nil {
+		if s.poison != nil {
+			s.poison(err)
+		}
+		return errors.Join(ErrDBPoisoned, err)
+	}
 
 	segID := s.nextSegmentID
 	seg, preallocFailed, err := createSegment(s.fs, s.dir, segID, s.opts.blockSize, s.opts.maxFileSize)
@@ -3379,6 +3401,7 @@ func (s *walShard) rotateSegment() error {
 		if err != nil {
 			return err
 		}
+		closing := s.activeSegment
 		if err := s.closeActiveSegment(true); err != nil {
 			// segment.Close marks the segment closed before it can fail,
 			// so keeping it installed would wedge the shard: every later
@@ -3397,6 +3420,20 @@ func (s *walShard) rotateSegment() error {
 				"error", err,
 			)
 			return err
+		}
+		// The closed segment's mark is flushed now (see acked.go). Inside a
+		// batch the mark stays where it is: the batch may still roll back.
+		var ackErr error
+		if s.batchMode {
+			ackErr = s.syncAcked()
+		} else {
+			ackErr = s.ackedAt(s.activeSegmentID, closing.genStart, true)
+		}
+		if ackErr != nil {
+			if s.poison != nil {
+				s.poison(ackErr)
+			}
+			return ackErr
 		}
 	}
 	return s.ensureActiveSegment()
@@ -3752,6 +3789,17 @@ func (s *walShard) appendRecord(data []byte, sealed *recordLanding) (recordLandi
 			return landing, syncErr
 		}
 		s.pendingFsync = append(s.pendingFsync, fsyncLatency)
+		// The record is durable: move the acknowledged mark before the
+		// caller acknowledges it. A failed mark write is fail-stop too.
+		if ackErr := s.advanceAcked(); ackErr != nil {
+			s.commitEpoch(landing)
+			landing.pinnedEpoch = 0 // consumed by commitEpoch
+			sealed.pinnedEpoch = 0
+			if s.poison != nil {
+				s.poison(ackErr)
+			}
+			return landing, ackErr
+		}
 	}
 	return landing, nil
 }
@@ -3859,10 +3907,17 @@ func (s *walShard) close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.releaseHeldPins()
+	var err error
 	if s.activeSegment != nil {
-		return s.closeActiveSegment(false)
+		// closeActiveSegment drops the segment from the shard.
+		seg := s.activeSegment
+		err = s.closeActiveSegment(false)
+		if err == nil {
+			// The closing Sync may have moved the acknowledged end.
+			err = s.ackedAt(s.activeSegmentID, seg.genStart, true)
+		}
 	}
-	return nil
+	return errors.Join(err, s.closeAcked())
 }
 
 // closeActiveSegment drops the active segment from the shard and closes it.
@@ -3939,6 +3994,10 @@ func (s *walShard) closeAfterFailedOpen() {
 	// An earlier shard of this open may already hold seal pins: the merged
 	// states it wrote (persistMergedStates) took them.
 	s.releaseHeldPins()
+	if err := s.closeAcked(); err != nil {
+		slog.Debug("waldb: closing the acknowledged mark failed during failed-open cleanup",
+			"shard_index", s.shardIdx, "dir", s.dir, "error", err)
+	}
 	if s.activeSegment != nil {
 		if err := s.activeSegment.Close(); err != nil {
 			slog.Debug("waldb: shard close failed during failed-open cleanup",
@@ -4266,6 +4325,15 @@ func (db *DB) writeBatchLocked(
 		return errors.Join(ErrDBPoisoned, err)
 	}
 
+	// Phase 2b: every shard of the batch is flushed, so move each one's
+	// acknowledged mark before the batch takes effect (see acked.go). Nothing
+	// rolls the batch back from here on. A failed mark write is fail-stop.
+	if err := advanceDirtyShardsLocked(&dirtyShards); err != nil {
+		db.poison(err)
+		db.commitPendingEpochs(pending)
+		return errors.Join(ErrDBPoisoned, err)
+	}
+
 	// Phase 3: Apply in-memory updates now that all WAL data is durable. This
 	// is the commit point — reads see these changes only after the data is
 	// safely persisted. The shard mu locks are still held, so this commit is
@@ -4555,6 +4623,13 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 		err = errors.Join(ErrDBPoisoned, err)
 	}()
 
+	// No rollback may cut below the acknowledged mark: lower it first.
+	if cp.valid {
+		if err := ds.ackedNotAbove(cp.segID, cp.fileOffset+int64(cp.blockOffset)); err != nil {
+			return err
+		}
+	}
+
 	// No rotation: the active segment is the checkpoint segment.
 	if ds.activeSegment != nil && (cp.seg == nil || ds.activeSegment == cp.seg) {
 		return ds.activeSegment.DiscardPending(cp.fileOffset, cp.blockOffset, cp.recordCount)
@@ -4664,6 +4739,21 @@ type shardSyncResult struct {
 	latency time.Duration
 	synced  bool
 	err     error
+}
+
+// advanceDirtyShardsLocked moves the acknowledged mark of every shard in
+// dirtyShards and stops at the first failure, which the caller treats as
+// fail-stop. The caller holds each shard's mu and has synced it.
+func advanceDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard) error {
+	for i := range dirtyShards {
+		if dirtyShards[i] == nil {
+			continue
+		}
+		if err := dirtyShards[i].advanceAcked(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // syncDirtyShardsLocked fsyncs every dirty shard's active segment to stable
@@ -5617,6 +5707,7 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// is held here, so mu alone already excludes them. dataMu exists only to
 	// exclude the lock-free readers, which mutate nothing.
 	comp := newCompactor(shard.fs, shard.dir, shard.opts.blockSize)
+	comp.beforeRemove = shard.ackedBeforeRemove
 	liveSegments := make(map[uint64]bool)
 	for _, idx := range shard.indexes {
 		for segID := range idx.AllSegmentIDs() {
@@ -5834,9 +5925,11 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 			append([]any{"shard_dir", s.dir, "error", err}, logAttrs...)...)
 		return
 	}
+	comp := newCompactor(s.fs, s.dir, s.opts.blockSize)
+	comp.beforeRemove = s.ackedBeforeRemove
 	// A reclaim recomputes the floor even when it unlinks nothing.
 	s.floorRecomputeOwed = true
-	res := s.collectSegmentsLocked(newCompactor(s.fs, s.dir, s.opts.blockSize), liveSegments)
+	res := s.collectSegmentsLocked(comp, liveSegments)
 	if res.gcErr != nil {
 		slog.Warn("waldb: garbage collection failed after "+op,
 			append([]any{"shard_dir", s.dir, "error", res.gcErr}, logAttrs...)...)

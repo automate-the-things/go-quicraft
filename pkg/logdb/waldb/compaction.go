@@ -33,6 +33,9 @@ type compactor struct {
 	// blockSize is the WAL block size used when opening segments for
 	// verification during garbage collection.
 	blockSize int
+	// beforeRemove, when set, runs before each segment is deleted; an error
+	// stops the collection with that segment kept.
+	beforeRemove func(segID uint64) error
 	// survivors, when non-nil, receives the ID of every segment file the
 	// pass leaves on disk. It is complete only when GarbageCollect returns
 	// no error.
@@ -100,7 +103,13 @@ func (c *compactor) GarbageCollect(liveSegments map[uint64]bool, maxLiveID, maxC
 			continue
 		}
 
-		// Safe to delete.
+		// Safe to delete, once the hook (the shard's acknowledged mark, see
+		// acked.go) no longer names it.
+		if c.beforeRemove != nil {
+			if err := c.beforeRemove(segID); err != nil {
+				return deleted, err
+			}
+		}
 		path := filepath.Join(c.dir, name)
 		if err := c.fs.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return deleted, &CompactionDeleteError{Path: path, Err: err}
