@@ -565,32 +565,36 @@ func TestEngineView_LostLeadershipDoesNotWaitForTheHostNotice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*transferWait)
 	defer cancel()
 
-	leads := func() bool {
-		id, _ := node.LeaderAndTerm()
-		return id == oldLeader
+	// A paused replica takes no step, so the leader and the term read after the
+	// pause stay as they are. They must name a successor: the engine reports no
+	// new term while it knows no leader before and now, so the wait for the
+	// report below could not end. Only the engine's node is paused: of a shard
+	// paused by the host, ShardInfo reports no leader.
+	var leaderID, term uint64
+	namesSuccessor := func() bool {
+		leaderID, term = node.LeaderAndTerm()
+		return leaderID != 0 && leaderID != oldLeader
 	}
-	// A paused replica takes no step, so once it is paused without the
-	// leadership its peer stays as it is. Only the engine's node is paused: of a
-	// shard paused by the host, ShardInfo reports no leader.
 	if !waitUntil(transferWait, func() bool {
-		if leads() {
-			_ = h.RequestLeaderTransfer(ctx, transferShard, oldLeader%3+1)
+		if !namesSuccessor() {
+			if leaderID == oldLeader {
+				_ = h.RequestLeaderTransfer(ctx, transferShard, oldLeader%3+1)
+			}
 			return false
 		}
 		if err := h.engine.PauseNode(ctx, node); err != nil {
 			t.Fatalf("PauseNode: %v", err)
 		}
-		if !leads() {
+		if namesSuccessor() {
 			return true
 		}
 		h.engine.ResumeNode(node)
 		return false
 	}) {
-		t.Fatalf("replica %d never gave up the leadership", oldLeader)
+		t.Fatalf("replica %d never gave up the leadership to a successor it knows", oldLeader)
 	}
 	// No report may arrive after the store below: the last one is that of the
 	// pair the peer now keeps.
-	leaderID, term := node.LeaderAndTerm()
 	ns := testLoadNode(h, transferShard)
 	if !waitUntil(transferWait, func() bool {
 		id, tm, _, _ := ns.leaderTermReady()
