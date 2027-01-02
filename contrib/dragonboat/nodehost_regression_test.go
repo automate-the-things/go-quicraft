@@ -1408,19 +1408,20 @@ func TestProposeSession_StopInsideRegistration(t *testing.T) {
 // call: the call returns a request, and ResultC delivers RequestTerminated.
 // The replaced lookup asks the real host and stops the shard before it returns
 // the host's answer, so a second lookup after it would meet the stopped shard
-// and return ErrShardNotFound. The count of its calls shows that ProposeSession
-// uses it, and uses it once.
+// and return ErrShardNotFound. Every nh.host.ShardInfo call goes through it, so
+// the count, read after the result is delivered, covers the whole operation,
+// with the registration that runs in its own goroutine.
 func TestProposeSession_StopAfterLookup(t *testing.T) {
 	nh := newTestNodeHost(t)
 	startTestShard(t, nh, 1, 1)
 	session := dbClient.NewSession(1, nil)
 	session.PrepareForRegister()
 
-	lookups := 0
-	orig := lookupSessionShard
-	lookupSessionShard = func(h *quicraft.Host, shardID uint64) (*quicraft.ShardInfo, error) {
-		lookups++
-		info, err := orig(h, shardID)
+	var lookups atomic.Int64
+	lookup := nh.host.shardInfo
+	nh.host.shardInfo = func(shardID uint64) (*quicraft.ShardInfo, error) {
+		lookups.Add(1)
+		info, err := lookup(shardID)
 		if err != nil {
 			return nil, err
 		}
@@ -1429,14 +1430,10 @@ func TestProposeSession_StopAfterLookup(t *testing.T) {
 		}
 		return info, nil
 	}
-	t.Cleanup(func() { lookupSessionShard = orig })
 
 	rs, err := nh.ProposeSession(session, 10*time.Second)
-	if lookups != 1 {
-		t.Errorf("ProposeSession looked the shard up %d times, want once", lookups)
-	}
 	if err != nil {
-		t.Fatalf("ProposeSession with a stop after the lookup: %v, want a request", err)
+		t.Fatalf("ProposeSession with a stop after the lookup: %v after %d lookups, want a request", err, lookups.Load())
 	}
 	defer rs.Release()
 
@@ -1447,6 +1444,9 @@ func TestProposeSession_StopAfterLookup(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("ResultC delivered no result")
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Errorf("ProposeSession looked the shard up %d times, want once", got)
 	}
 }
 
