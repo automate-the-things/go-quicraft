@@ -311,3 +311,169 @@ func TestPublish_DirectoryCloseAfterFailedFlush(t *testing.T) {
 		}
 	}
 }
+
+// dirStep is a call on the handle of a directory that a flush makes.
+type dirStep int
+
+const (
+	stepOpen dirStep = iota + 1
+	stepFlush
+	stepClose
+)
+
+// dirStepFS ends one call of the flush of one directory with end, once.
+type dirStepFS struct {
+	FS
+	end func() error
+	// atClose runs before the close of the directory that follows.
+	atClose func()
+
+	mu    sync.Mutex
+	dir   string
+	step  dirStep
+	fired bool
+	// unlinks is the number of files that must be removed from the directory
+	// before the call ends.
+	unlinks int
+}
+
+func (f *dirStepFS) arm(dir string, step dirStep, unlinks int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dir, f.step, f.unlinks, f.fired = dir, step, unlinks, false
+}
+
+func (f *dirStepFS) hasFired() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fired
+}
+
+// at ends the call when it is the armed one.
+func (f *dirStepFS) at(dir string, step dirStep) error {
+	f.mu.Lock()
+	hit := dir == f.dir && step == f.step && f.unlinks <= 0 && !f.fired
+	f.fired = f.fired || hit
+	f.mu.Unlock()
+	if !hit {
+		return nil
+	}
+	return f.end()
+}
+
+func (f *dirStepFS) Open(name string) (File, error) {
+	if err := f.at(name, stepOpen); err != nil {
+		return nil, err
+	}
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &dirStepFile{File: file, name: name, owner: f}, nil
+}
+
+func (f *dirStepFS) Remove(name string) error {
+	err := f.FS.Remove(name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if filepath.Dir(name) == f.dir {
+		f.unlinks--
+	}
+	return err
+}
+
+type dirStepFile struct {
+	File
+	name  string
+	owner *dirStepFS
+}
+
+func (d *dirStepFile) Sync() error {
+	if err := d.owner.at(d.name, stepFlush); err != nil {
+		return err
+	}
+	return d.File.Sync()
+}
+
+func (d *dirStepFile) Close() error {
+	if d.owner.atClose != nil && d.owner.hasFired() {
+		d.owner.atClose()
+	}
+	err := d.File.Close()
+	if stepErr := d.owner.at(d.name, stepClose); stepErr != nil {
+		return stepErr
+	}
+	return err
+}
+
+// openReclaimable opens a store with one closed segment that holds nothing but
+// removed entries of replicaA, and a raised floor no file holds yet.
+func openReclaimable(t *testing.T, dir string, opts ...Option) *DB {
+	t.Helper()
+	db := openReplacedDB(t, dir, opts...)
+	t.Cleanup(func() { _ = db.Close() })
+	mustSave(t, db, replicaA, makeEntries(1, 10, 1))
+	rotateTo(t, db, replacedShardID)
+	mustSave(t, db, replicaB, makeEntries(1, 5, 1))
+	mustRemoveTo(t, db, replicaA, 10)
+	return db
+}
+
+// TestDirectoryFlush_AbnormalEndStopsStore ends the flush of a directory by a
+// panic and by runtime.Goexit. The kernel may have dropped the directory state
+// with it, so the store is stopped before the directory is closed, and no
+// later flush that works raises the epoch floor.
+func TestDirectoryFlush_AbnormalEndStopsStore(t *testing.T) {
+	shardDir := func(db *DB) string { return db.getShard(replacedShardID).dir }
+	rootDir := func(db *DB) string { return db.dir }
+	compact, remove := reclaimPaths[0].run, reclaimPaths[1].run
+	for _, tc := range []struct {
+		name    string
+		dir     func(db *DB) string
+		unlinks int
+		run     func(db *DB) error
+	}{
+		{"collection, Compact", shardDir, 1, compact},
+		{"collection, RemoveNodeData", shardDir, 1, remove},
+		{"floors, Compact", shardDir, 0, compact},
+		{"registry, RemoveNodeData", rootDir, 0, remove},
+	} {
+		for _, exit := range dirCloseExits[1:] {
+			t.Run(tc.name+"/"+exit.name, func(t *testing.T) {
+				barrier := newTestBarrier(t)
+				fsys := &dirStepFS{FS: defaultFS(), end: exit.end}
+				db := openReclaimable(t, t.TempDir(), WithFS(fsys), WithBarrier(barrier))
+				var gateAtClose error
+				fsys.atClose = func() {
+					if gateAtClose == nil {
+						gateAtClose = db.writeGate()
+					}
+				}
+				floor, err := db.MinLiveEpoch()
+				if err != nil {
+					t.Fatalf("MinLiveEpoch: %v", err)
+				}
+				fsys.arm(tc.dir(db), stepFlush, tc.unlinks)
+				returned := false
+				runAbnormal(t, tc.name, func() {
+					_ = tc.run(db)
+					returned = true
+				})
+				if !fsys.hasFired() || returned {
+					t.Fatalf("flush reached: %v, returned: %v; want true, false", fsys.hasFired(), returned)
+				}
+				if !errors.Is(gateAtClose, ErrDBPoisoned) {
+					t.Errorf("write gate at the close = %v, want ErrDBPoisoned", gateAtClose)
+				}
+				assertStopped(t, db, true)
+				if err := db.Compact(replacedShardID, replicaB); !errors.Is(err, ErrDBPoisoned) {
+					t.Errorf("Compact after the flush = %v, want ErrDBPoisoned", err)
+				}
+				assertEpochFloor(t, db, floor)
+				if tc.unlinks > 0 && !db.getShard(replacedShardID).unlinkUnsynced {
+					t.Error("the unlink counts as durable")
+				}
+			})
+		}
+	}
+}
