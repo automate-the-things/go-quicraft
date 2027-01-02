@@ -162,7 +162,9 @@ and those of go-quicraft differ.
   peer of the open connection presented the identity the dial asks for.
   Otherwise the dial is refused while the identity that peer presented is still
   bound to a replica at the address. When it is not, the open connection is
-  closed and the dial opens a new one.
+  closed and the dial opens a new one. A refusal is remembered for one second:
+  in that time, a further dial for the same address and identity can get the same
+  refusal, also when the identity of the open connection is no longer bound.
 
 #### Packet limits
 
