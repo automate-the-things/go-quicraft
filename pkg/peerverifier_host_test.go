@@ -458,13 +458,13 @@ func TestReloadMTLS_NextConnectionProvesAgain(t *testing.T) {
 		}) {
 			t.Fatalf("host 0 and the %s peer did not accept a proof of each other on one connection after the reload", name)
 		}
-		if !bytes.Equal(byHost.leaf, peer) {
-			t.Fatalf("host 0 accepted the proof of the %s peer under another certificate", name)
-		}
 		for _, old := range before {
 			if bytes.Equal(byPeer.binding, old) || bytes.Equal(byHost.binding, old) {
 				t.Fatalf("a proof for the %s peer is over a binding of an earlier connection", name)
 			}
+		}
+		if !bytes.Equal(byHost.leaf, peer) {
+			t.Fatalf("host 0 accepted the proof of the %s peer under another certificate", name)
 		}
 		for _, p := range hook.acceptedProofs() {
 			if !bytes.Equal(p.leaf, second) {
