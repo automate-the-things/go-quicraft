@@ -166,7 +166,7 @@ const waitReadyPollInterval = 5 * time.Millisecond
 // It translates dragonboat types and conventions to quicraft equivalents,
 // enabling drop-in migration from dragonboat to quicraft.
 type NodeHost struct {
-	host   *quicraft.Host
+	host   engineHost
 	config dbConfig.NodeHostConfig
 
 	// removed tracks shard/replica pairs that have been permanently
@@ -205,6 +205,20 @@ type NodeHost struct {
 	// dragonboat's rule that ConfigChangeIndex is ignored unless
 	// OrderedConfigChange is true.
 	shardConfigs sync.Map // map[uint64]dbConfig.Config
+}
+
+// engineHost is the quicraft host of a NodeHost. Its ShardInfo hides the one
+// of the host, so every nh.host.ShardInfo call goes through shardInfo. That is
+// Host.ShardInfo; a test replaces it to count the lookups, and to order a stop
+// of the shard right after one, which the public API cannot stage.
+type engineHost struct {
+	*quicraft.Host
+	shardInfo func(shardID uint64) (*quicraft.ShardInfo, error)
+}
+
+// ShardInfo looks the shard up at the host.
+func (h engineHost) ShardInfo(shardID uint64) (*quicraft.ShardInfo, error) {
+	return h.shardInfo(shardID)
 }
 
 // SnapshotOption controls per-request snapshot behavior. This mirrors
@@ -448,7 +462,7 @@ func NewNodeHostWithOptions(nhConfig dbConfig.NodeHostConfig, opts ...quicraft.H
 	// A port-0 RaftAddress is resolved to the bound port by the host.
 	nhConfig.RaftAddress = host.RaftAddress()
 	nh := &NodeHost{
-		host:   host,
+		host:   engineHost{Host: host, shardInfo: host.ShardInfo},
 		config: nhConfig,
 	}
 	nh.queryTimeout.Store(int64(defaultQueryTimeout))
@@ -1087,11 +1101,6 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
-// lookupSessionShard is the one shard lookup of ProposeSession. It is
-// Host.ShardInfo; tests replace it to order a stop of the shard right after
-// the lookup found it, which the public API cannot stage.
-var lookupSessionShard = (*quicraft.Host).ShardInfo
-
 // ProposeSession submits a session proposal (registration or
 // unregistration) asynchronously. Returns a RequestState that the caller
 // polls for the result. In dragonboat, this is used to register or
@@ -1131,7 +1140,7 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	// getShard check before the proposal is started. The on-disk rule uses
 	// the same answer: a second lookup could meet a stop that came after the
 	// first, and fail a call whose shard was found.
-	info, err := lookupSessionShard(nh.host, session.ShardID)
+	info, err := nh.host.ShardInfo(session.ShardID)
 	if err != nil {
 		return nil, translateError(err)
 	}

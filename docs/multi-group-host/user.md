@@ -449,6 +449,16 @@ that fills before `SnapshotEntries` more entries apply, or whose snapshots are
 disabled, can stay full until `RequestSnapshot`. A shard that holds nothing
 always takes one entry, however large.
 
+One rule decides when a shard with a `MaxInMemLogSize` is full: it refuses
+proposals once it holds more than the limit, and takes them again when it holds
+less than 70 percent of it, the release level. The leader applies the rule to
+its own log and to the size each follower reports, so one follower that cannot
+compact makes the whole shard refuse. A follower reports once per election
+timeout, and the leader forgets a report after two election timeouts without a
+new one. In a quiesced shard only a follower that went above the limit reports:
+it goes on until it holds less than the release level, sends that report twice
+in case one is lost, and is then silent. These reports do not wake the shard.
+
 A follower forwards a proposal to the leader, and the leader checks it against
 its own limits too. When the leader refuses it, the caller's `Propose` on the
 follower ends at its deadline (`ErrTimeout`, which also matches
