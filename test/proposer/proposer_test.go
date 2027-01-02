@@ -43,6 +43,15 @@ func postDeliveryNotLeader() error {
 	return &quicraft.MaybeAppliedError{Err: &quicraft.NotLeaderError{ShardID: 1, LeaderID: 2}}
 }
 
+// possiblyAppliedTransfer is what the host returns for a committed command whose
+// state machine failed with ErrTransferInProgress, for example because its
+// Update asked another shard. The leader did not refuse this command.
+func possiblyAppliedTransfer() error {
+	return &quicraft.MaybeAppliedError{
+		Err: &quicraft.ApplyError{ShardID: 1, ReplicaID: 1, Err: quicraft.ErrTransferInProgress},
+	}
+}
+
 // countingResolver returns host every time and counts how often it is asked.
 func countingResolver(calls *int) Resolver {
 	return func(uint64) *quicraft.Host {
@@ -340,7 +349,9 @@ func TestReadRefusal(t *testing.T) {
 }
 
 // TestProposalRefusal is the home of the edges of the rule of Try: the
-// not-leader rejection and ErrTransferInProgress in, everything else out.
+// not-leader rejection and ErrTransferInProgress in, everything else out. An
+// ErrTransferInProgress inside an error that reports a possibly applied command
+// is out, while a not-leader rejection in that form (post-delivery) is in.
 // ErrReadIndexNotReady is out because no proposal is refused with it.
 func TestProposalRefusal(t *testing.T) {
 	for _, tc := range []struct {
@@ -354,6 +365,8 @@ func TestProposalRefusal(t *testing.T) {
 		{"post-delivery", postDeliveryNotLeader(), true},
 		{"transfer in progress", quicraft.ErrTransferInProgress, true},
 		{"wrapped transfer in progress", fmt.Errorf("propose: %w", quicraft.ErrTransferInProgress), true},
+		{"transfer in progress, possibly applied", possiblyAppliedTransfer(), false},
+		{"wrapped transfer in progress, possibly applied", fmt.Errorf("propose: %w", possiblyAppliedTransfer()), false},
 		{"read index not ready", quicraft.ErrReadIndexNotReady, false},
 		{"timeout", quicraft.ErrTimeout, false},
 		{"system busy", quicraft.ErrSystemBusy, false},
