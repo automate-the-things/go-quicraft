@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,7 +59,16 @@ func (o *tripOnce) onLog(t *testing.T, prefix string) {
 // returns is the result of the call. It pre-allocates nothing.
 type hookFile struct {
 	File
-	writeAt, sync func() error
+	writeAt, sync, truncate func() error
+}
+
+func (f *hookFile) Truncate(size int64) error {
+	if f.truncate != nil {
+		if err := f.truncate(); err != nil {
+			return err
+		}
+	}
+	return f.File.Truncate(size)
 }
 
 func (f *hookFile) WriteAt(p []byte, off int64) (int, error) {
@@ -263,6 +273,83 @@ func TestWrite_AbnormalExitInRollbackStopsStore(t *testing.T) {
 				runWriteAbnormal(t, db, w, trip)
 				assertStoppedAndReopens(t, db, dir)
 			})
+		}
+	}
+}
+
+// TestSaveState_UnfinishedRollbackLeavesNoRecord fails a batch part-way and
+// ends its rollback early: in the truncation, in the sync of it or in the log
+// call after it. Close runs on what the rollback left, and a reopened store
+// holds no record of the batch.
+func TestSaveState_UnfinishedRollbackLeavesNoRecord(t *testing.T) {
+	inTruncate := func(f *hookFile, end func() error) { f.truncate = end }
+	inSync := func(f *hookFile, end func() error) { f.sync = end }
+	for _, tc := range []struct {
+		name string
+		arm  func(f *hookFile, end func() error) // nil: the log call
+	}{{"truncation", inTruncate}, {"sync", inSync}, {"log call", nil}} {
+		for _, exit := range []abnormalExit{0, exitPanic, exitGoexit} {
+			if exit == 0 && tc.arm == nil {
+				continue // a log call returns no error
+			}
+			for failWrite := 1; failWrite <= 2; failWrite++ {
+				name := tc.name + "/error"
+				if exit != 0 {
+					name = tc.name + "/" + exit.String()
+				}
+				t.Run(name+"/write "+strconv.Itoa(failWrite), func(t *testing.T) {
+					trip := &tripOnce{exit: exit}
+					dir := t.TempDir()
+					db := openReplacedDB(t, dir)
+					defer func() { _ = db.Close() }()
+					if err := db.SaveEntries(1, 1, abnormalEntries(1, abnormalAcked, 16)); err != nil {
+						t.Fatalf("SaveEntries: %v", err)
+					}
+					f := hookSegment(db, 1)
+					var writes int
+					f.writeAt = func() error {
+						if writes++; writes == failWrite {
+							return errAbnormalFault
+						}
+						return nil
+					}
+					if tc.arm == nil {
+						trip.onLog(t, msgRepreallocate)
+					} else {
+						tc.arm(f, func() error {
+							if exit == 0 {
+								if trip.fired.CompareAndSwap(false, true) {
+									return errAbnormalFault
+								}
+								return nil
+							}
+							trip.trip()
+							return nil
+						})
+					}
+					returned := false
+					runAbnormal(t, "SaveState", func() {
+						_ = db.SaveState([]logdb.Update{
+							{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(6, 6, 16)},
+							{ShardID: 1, ReplicaID: 1, Entries: abnormalEntries(7, 7, 3000)},
+						})
+						returned = true
+					})
+					if !trip.fired.Load() || returned != (exit == 0) {
+						t.Fatalf("call reached: %v, returned: %v; want true, %v", trip.fired.Load(), returned, exit == 0)
+					}
+					if !db.poisoned.Load() {
+						t.Error("the store still takes writes")
+					}
+					runAbnormal(t, "Close", func() { _ = db.Close() })
+
+					reopened := openReplacedDB(t, dir)
+					defer func() { _ = reopened.Close() }()
+					if _, last, err := reopened.EntryRange(1, 1); err != nil || last != abnormalAcked {
+						t.Errorf("last entry after the reopen = %d, %v; want %d, nil", last, err, abnormalAcked)
+					}
+				})
+			}
 		}
 	}
 }
